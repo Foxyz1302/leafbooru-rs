@@ -188,10 +188,6 @@ impl AppState {
         None
     }
 
-    fn cached(&self, id: PostId, variant: MediaVariant) -> Option<(MediaData, PathBuf)> {
-        self.cached_with(id, variant, self.is_video(id))
-    }
-
     fn fetch_with(
         &self,
         id: PostId,
