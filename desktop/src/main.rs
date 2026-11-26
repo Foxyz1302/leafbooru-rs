@@ -5,7 +5,7 @@ use std::time::Instant;
 use eframe::egui;
 use eframe::egui::{PaintCallbackInfo, OutputCommand};
 use eframe::egui_wgpu::{self, Callback, CallbackTrait};
-use leafbooru_core::{AppState, DiskCache, FixtureSource, Post, PostId, TagKind};
+use leafbooru_core::{AppState, DiskCache, FixtureSource, Post, PostId, TagKind, contain_size};
 use leafbooru_renderer::{
     BlitPipeline, FrameSource, GpuTexture, MpvFrameSource, MpvSoftwareFrameSource, VideoFrame,
     WgpuContext,
@@ -15,6 +15,28 @@ use mpv_engine::{Engine, PlaybackEvent};
 const SPACING: f32 = 4.0;
 const MAX_TILE_EXTENT: f32 = 280.0;
 const PREFETCH: usize = 5;
+
+fn fitted_rect(rect: egui::Rect, aspect: f32) -> egui::Rect {
+    let (width, height) = contain_size(rect.width(), rect.height(), aspect);
+    egui::Rect::from_center_size(rect.center(), egui::vec2(width, height))
+}
+
+fn cover_uv(texture: egui::Vec2, target: egui::Vec2) -> egui::Rect {
+    if texture.x <= 0.0 || texture.y <= 0.0 || target.x <= 0.0 || target.y <= 0.0 {
+        return egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    }
+    let texture_aspect = texture.x / texture.y;
+    let target_aspect = target.x / target.y;
+    if target_aspect > texture_aspect {
+        let visible = texture_aspect / target_aspect;
+        let inset = (1.0 - visible) * 0.5;
+        egui::Rect::from_min_max(egui::pos2(0.0, inset), egui::pos2(1.0, 1.0 - inset))
+    } else {
+        let visible = target_aspect / texture_aspect;
+        let inset = (1.0 - visible) * 0.5;
+        egui::Rect::from_min_max(egui::pos2(inset, 0.0), egui::pos2(1.0 - inset, 1.0))
+    }
+}
 
 struct TexturePaint {
     pipeline: Arc<BlitPipeline>,
@@ -239,7 +261,9 @@ impl App {
                     let response = ui.put(
                         rect,
                         egui::Image::new(texture)
+                            .uv(cover_uv(texture.size_vec2(), rect.size()))
                             .fit_to_exact_size(rect.size())
+                            .maintain_aspect_ratio(false)
                             .sense(egui::Sense::click()),
                     );
                     if response.clicked() {
@@ -410,7 +434,11 @@ impl App {
             if ui.button("Next →").clicked() && index + 1 < self.state.post_count() {
                 self.select_detail(index + 1, ctx);
             }
-            ui.label(format!("Post {} of {}", post.id, self.state.post_count()));
+            ui.label(format!(
+                "Post {} of {}",
+                post.source_id,
+                self.state.post_count()
+            ));
         });
 
         let media_width = ui.available_width().min(900.0);
@@ -434,10 +462,17 @@ impl App {
                     self.detail_id = Some(post.id);
                 }
                 self.poll_video(ctx, &post, &gpu, &blit);
+                let aspect = self
+                    .video
+                    .as_ref()
+                    .and_then(|v| v.frame.as_ref())
+                    .map(|f| f.width as f32 / f.height.max(1) as f32)
+                    .unwrap_or(post.width as f32 / post.height.max(1) as f32);
+                let content_rect = fitted_rect(rect, aspect);
                 let binding = self.video.as_ref().and_then(|v| v.binding.clone());
                 if let Some(binding) = binding {
                     ui.painter().add(Callback::new_paint_callback(
-                        rect,
+                        content_rect,
                         TexturePaint {
                             pipeline: blit,
                             bind_group: binding,
@@ -476,9 +511,15 @@ impl App {
                         Err(err) => self.status = err.to_string(),
                     }
                 }
+                let aspect = self
+                    .detail_texture
+                    .as_ref()
+                    .map(|t| t.width as f32 / t.height.max(1) as f32)
+                    .unwrap_or(post.width as f32 / post.height.max(1) as f32);
+                let content_rect = fitted_rect(rect, aspect);
                 if let Some(binding) = self.detail_binding.clone() {
                     ui.painter().add(Callback::new_paint_callback(
-                        rect,
+                        content_rect,
                         TexturePaint {
                             pipeline: blit,
                             bind_group: binding,
@@ -601,12 +642,17 @@ impl App {
         }
 
         ui.horizontal(|ui| {
-            if ui.button("Save full image").clicked() {
-                match self.state.full_bytes(post.id) {
-                    Ok(bytes) => {
-                        let out = std::env::temp_dir().join(format!("post_{}.png", post.id));
-                        match std::fs::write(&out, bytes) {
-                            Ok(()) => self.status = format!("saved {}", out.display()),
+            if ui.button("Save full file").clicked() {
+                match self.state.full_path(post.id) {
+                    Ok(src) => {
+                        let extension = src
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .unwrap_or(if post.is_video() { "mp4" } else { "png" });
+                        let out = std::env::temp_dir()
+                            .join(format!("post_{}.{}", post.id, extension));
+                        match std::fs::copy(&src, &out) {
+                            Ok(_) => self.status = format!("saved {}", out.display()),
                             Err(err) => self.status = err.to_string(),
                         }
                     }
