@@ -27,6 +27,9 @@ Flutter reference durations: grid image fade 150 ms; detail sheet snap 220 ms ea
 - Grid thumbnail fade-in 150 ms.
 - Hover/press style transitions (120–150 ms) on buttons, cards, badges, chips.
 - Tile hover no longer changes border width (layout shift); constant transparent 2 px border with animated colour.
+- Spinners: an embedded SVG arc rotated draw-only (`svg().data(...)` + `Transformation::rotate`) at 20 fps for search, paging, sign-in, detail image/video loading, video buffering.
+- Indeterminate progress bar under the status bar while searching/paging (static 35% segment under reduce motion).
+- Static `overflow_fade` edges on the grid, detail sheet and settings content.
 
 ## Do NOT animate (cost-based, not capability-based)
 

@@ -13,9 +13,10 @@ use gpui::{
     Animation, AnimationExt, App, Bounds, ClipboardItem, Context, ElementInputHandler,
     EntityInputHandler, FocusHandle, Focusable as _, ImageSource, IntoElement, KeyDownEvent,
     ObjectFit, Pixels, Point, Render, ScrollHandle, SpringAnimation, Subscription, SurfaceSource,
-    Task,
+    Task, Transformation,
     UTF16Selection, Window, WindowOptions, canvas, div, ease_out_quint, img, millis,
-    prelude::*, px, rgb, rgba, spring, surface, utf16_to_utf8_offset, utf8_to_utf16_offset,
+    prelude::*, px, radians, rgb, rgba, spring, surface, svg, utf16_to_utf8_offset,
+    utf8_to_utf16_offset,
 };
 use gpui_ce_elements::editable_text::{
     EditableTextState, StringStorage, TextChanged,
@@ -39,6 +40,95 @@ const THUMBNAIL_LIMIT: usize = 80;
 const THUMB_WORKERS: usize = 4;
 const TOAST_LIFETIME: Duration = Duration::from_millis(3000);
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+
+/// A 270° arc over a faint full ring. GPUI rasterizes it as an alpha mask and
+/// tints it with the element's `text_color`, so the two stroke opacities keep
+/// their contrast after tinting.
+const SPINNER_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="9" fill="none" stroke="#ffffff" stroke-opacity="0.18" stroke-width="3"/><path d="M21 12a9 9 0 1 1-9 9" fill="none" stroke="#ffffff" stroke-width="3" stroke-linecap="round"/></svg>"##;
+
+/// A small rotating ring. `id` must be unique and stable per call site.
+///
+/// Each visible spinner schedules its own frames (capped at 20 fps), and every
+/// animation frame re-renders the whole Root view. Keep spinners few and small;
+/// never put one in every tile. Under reduce motion the repeating animation
+/// rests at its start progress, which still draws the static ring.
+fn spinner(id: &'static str, size: f32, color: gpui::Rgba) -> gpui::AnyElement {
+    svg()
+        .data(SPINNER_SVG)
+        .size(px(size))
+        .flex_none()
+        .text_color(color)
+        .with_animation(
+            id,
+            Animation::new(millis(900))
+                .repeat_synced()
+                .with_max_fps(20.),
+            |icon, delta| {
+                // Draw-only rotation: layout and hitbox stay put.
+                icon.with_transformation(Transformation::rotate(radians(360.0 * delta)))
+            },
+        )
+        .into_any_element()
+}
+
+/// An overflow fade that only softens the requested vertical edges.
+fn vertical_overflow_fade(top: f32, bottom: f32) -> gpui::Edges<gpui::AbsoluteLength> {
+    gpui::Edges {
+        top: px(top).into(),
+        right: px(0.0).into(),
+        bottom: px(bottom).into(),
+        left: px(0.0).into(),
+    }
+}
+
+/// Indeterminate 2 px progress bar for the grid. Only the inner runner
+/// animates, so per-frame layout stays inside the bar. A repeating animation
+/// rests at its start progress, which would park the runner off-screen, so
+/// reduce motion gets a static visible segment instead.
+fn grid_progress_bar(reduce_motion: bool) -> gpui::AnyElement {
+    let runner: gpui::AnyElement = if reduce_motion {
+        div()
+            .id("grid-progress-runner")
+            .absolute()
+            .top_0()
+            .left_0()
+            .h_full()
+            .w(gpui::relative(0.35))
+            .bg(rgb(0x3b82f6))
+            .into_any_element()
+    } else {
+        div()
+            .id("grid-progress-runner")
+            .absolute()
+            .top_0()
+            .h_full()
+            .bg(rgb(0x3b82f6))
+            .with_animation(
+                "grid-progress-runner-anim",
+                Animation::new(millis(1100))
+                    .repeat_synced()
+                    .with_max_fps(20.),
+                |runner, delta| {
+                    // The head grows toward the middle of the bar, then
+                    // shrinks again as it reaches the far edge.
+                    let width = 0.15 + 0.35 * (1.0 - (2.0 * delta - 1.0).abs());
+                    let left = -0.25 + 1.25 * delta;
+                    runner.w(gpui::relative(width)).left(gpui::relative(left))
+                },
+            )
+            .into_any_element()
+    };
+    div()
+        .id("grid-progress")
+        .relative()
+        .w_full()
+        .h(px(2.0))
+        .flex_none()
+        .overflow_hidden()
+        .bg(rgb(0x1f2937))
+        .child(runner)
+        .into_any_element()
+}
 
 fn status_has_error(status: &str) -> bool {
     status.contains("failed")
@@ -1899,13 +1989,24 @@ impl Root {
             rgb(0x999999)
         };
 
+        let mut state_line = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .text_sm()
+            .text_color(state_color);
+        if self.signing_in {
+            state_line = state_line.child(spinner("spinner-settings-auth", 12.0, rgb(0x60a5fa)));
+        }
+        let state_line = state_line.child(state_text);
+
         let actions = div()
             .flex()
             .flex_wrap()
             .items_center()
             .justify_end()
             .gap_2()
-            .child(div().text_sm().text_color(state_color).child(state_text))
+            .child(state_line)
             .child(
                 div()
                     .id("sign-in")
@@ -2126,6 +2227,8 @@ impl Root {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            // Content scrolls under the card header and footer.
+            .overflow_fade(vertical_overflow_fade(10.0, 10.0))
             .track_scroll(&self.settings_scroll)
             .flex()
             .flex_col()
@@ -2356,6 +2459,8 @@ impl Root {
             self.grid_view(width, viewport_height, cx)
         };
         let toast = self.toast_banner();
+        let progress_bar = (!detail_mode && (self.searching || self.more_loading))
+            .then(|| grid_progress_bar(cx.reduce_motion()));
 
         let mut root = div()
             .id("root")
@@ -2374,7 +2479,11 @@ impl Root {
         if detail_mode {
             root = root.child(body);
         } else {
-            root = root.children(top).children(status_bar).child(body);
+            root = root
+                .children(top)
+                .children(status_bar)
+                .children(progress_bar)
+                .child(body);
         }
         root.child(settings).children(toast).into_any_element()
     }
@@ -2554,15 +2663,24 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         if self.state.post_count() == 0 {
-            let message = if self.searching {
-                "Searching…".to_owned()
-            } else {
-                format!(
-                    "No posts · {} · “{}”",
-                    self.source_choice.label(),
-                    self.state.query()
-                )
-            };
+            if self.searching {
+                return div()
+                    .id("empty-grid")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .size_full()
+                    .text_color(rgb(0xaaaaaa))
+                    .child(spinner("spinner-grid-search", 18.0, rgb(0x3b82f6)))
+                    .child("Searching…")
+                    .into_any_element();
+            }
+            let message = format!(
+                "No posts · {} · “{}”",
+                self.source_choice.label(),
+                self.state.query()
+            );
             return div()
                 .id("empty-grid")
                 .flex()
@@ -2717,6 +2835,17 @@ impl Root {
             format!("End of results · {} posts", self.state.post_count())
         };
         let footer_action = self.guest_capped || self.more_error.is_some();
+        let footer_content: gpui::AnyElement = if self.more_loading {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(spinner("spinner-grid-more", 12.0, rgb(0x888888)))
+                .child(footer_text)
+                .into_any_element()
+        } else {
+            footer_text.into_any_element()
+        };
         let mut footer = div()
             .id("grid-footer")
             .absolute()
@@ -2733,7 +2862,7 @@ impl Root {
             } else {
                 rgb(0x888888)
             })
-            .child(footer_text);
+            .child(footer_content);
         if footer_action {
             footer = footer
                 .cursor_pointer()
@@ -2770,6 +2899,7 @@ impl Root {
             .w_full()
             .h_full()
             .overflow_y_scroll()
+            .overflow_fade(vertical_overflow_fade(0.0, 10.0))
             .track_scroll(&self.scroll)
             .children(children)
             .into_any_element()
@@ -3017,13 +3147,30 @@ impl Root {
                         .into_any_element(),
                     None => element.into_any_element(),
                 }
+            } else if video.is_some() {
+                // The engine session exists but has not presented its first
+                // frame yet.
+                div()
+                    .id("video-buffering")
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .child(spinner("spinner-detail-buffering", 24.0, rgb(0xbbbbbb)))
+                    .child("Buffering…")
+                    .into_any_element()
             } else {
                 div()
                     .id("video-loading")
                     .size_full()
                     .flex()
+                    .flex_col()
                     .items_center()
                     .justify_center()
+                    .gap_2()
+                    .child(spinner("spinner-detail-video", 24.0, rgb(0xbbbbbb)))
                     .child(pending_label)
                     .into_any_element()
             }
@@ -3076,8 +3223,11 @@ impl Root {
                 .id("still-loading")
                 .size_full()
                 .flex()
+                .flex_col()
                 .items_center()
                 .justify_center()
+                .gap_2()
+                .child(spinner("spinner-detail-still", 24.0, rgb(0xbbbbbb)))
                 .child(pending_label)
                 .into_any_element()
         };
@@ -3732,6 +3882,7 @@ impl Root {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .overflow_fade(vertical_overflow_fade(0.0, 10.0))
                     .track_scroll(&self.detail_scroll)
                     .flex()
                     .flex_col()
