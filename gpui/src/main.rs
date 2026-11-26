@@ -44,14 +44,16 @@ const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 /// A 270° arc over a faint full ring. GPUI rasterizes it as an alpha mask and
 /// tints it with the element's `text_color`, so the two stroke opacities keep
 /// their contrast after tinting.
-const SPINNER_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="9" fill="none" stroke="#ffffff" stroke-opacity="0.18" stroke-width="3"/><path d="M21 12a9 9 0 1 1-9 9" fill="none" stroke="#ffffff" stroke-width="3" stroke-linecap="round"/></svg>"##;
+/// A classic segmented spinner: twelve radial dashes with a fading tail. The
+/// SVG is a single alpha mask, so the opacities survive tinting.
+const SPINNER_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><line x1="17.20" y1="12.00" x2="21.40" y2="12.00" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-opacity="1.00"/><line x1="16.50" y1="14.60" x2="20.14" y2="16.70" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-opacity="0.92"/><line x1="14.60" y1="16.50" x2="16.70" y2="20.14" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-opacity="0.84"/><line x1="12.00" y1="17.20" x2="12.00" y2="21.40" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-opacity="0.76"/><line x1="9.40" y1="16.50" x2="7.30" y2="20.14" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-opacity="0.68"/><line x1="7.50" y1="14.60" x2="3.86" y2="16.70" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-opacity="0.60"/><line x1="6.80" y1="12.00" x2="2.60" y2="12.00" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-opacity="0.52"/><line x1="7.50" y1="9.40" x2="3.86" y2="7.30" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-opacity="0.44"/><line x1="9.40" y1="7.50" x2="7.30" y2="3.86" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-opacity="0.36"/><line x1="12.00" y1="6.80" x2="12.00" y2="2.60" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-opacity="0.28"/><line x1="14.60" y1="7.50" x2="16.70" y2="3.86" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-opacity="0.20"/><line x1="16.50" y1="9.40" x2="20.14" y2="7.30" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-opacity="0.12"/></svg>"##;
 
-/// A small rotating ring. `id` must be unique and stable per call site.
+/// A small rotating spinner. `id` must be unique and stable per call site.
 ///
-/// Each visible spinner schedules its own frames (capped at 20 fps), and every
-/// animation frame re-renders the whole Root view. Keep spinners few and small;
-/// never put one in every tile. Under reduce motion the repeating animation
-/// rests at its start progress, which still draws the static ring.
+/// Each visible spinner schedules display frames, and every animation frame
+/// re-renders the whole Root view. Keep spinners few and small; never put one
+/// in every tile. Under reduce motion the repeating animation rests at its
+/// start progress, which still draws the static segmented ring.
 fn spinner(id: &'static str, size: f32, color: gpui::Rgba) -> gpui::AnyElement {
     svg()
         .data(SPINNER_SVG)
@@ -64,7 +66,7 @@ fn spinner(id: &'static str, size: f32, color: gpui::Rgba) -> gpui::AnyElement {
             // notifies independently of vsync, so two indicators double the
             // renders (and judder on 75 Hz). request_animation_frame is
             // coalesced to one render per display frame.
-            Animation::new(millis(1100)).repeat_synced(),
+            Animation::new(millis(1200)).repeat_synced(),
             |icon, delta| {
                 // Draw-only rotation: layout and hitbox stay put.
                 icon.with_transformation(Transformation::rotate(radians(360.0 * delta)))
@@ -947,6 +949,12 @@ struct Root {
     detail_scroll: ScrollHandle,
     scroll: ScrollHandle,
     last_width: f32,
+    /// Last grid scroll offset and whether the grid is actively moving. Tile
+    /// info/tag overlays are hidden during movement and restored shortly
+    /// after it stops; rebuilding many text chips per frame is a scroll cost.
+    grid_scroll_last: f32,
+    grid_scroll_active: bool,
+    grid_scroll_timer: Option<Task<()>>,
     layout: leafbooru_core::WaterfallLayout,
     layout_aspects: Vec<f32>,
     visible: HashSet<PostId>,
@@ -1013,6 +1021,10 @@ struct Root {
     /// Bottom facts/tags sheet on the detail page. Persists across ←/→ so the
     /// panel stays open while browsing; starts closed on the first open.
     sheet_open: bool,
+    /// While closing, the sheet keeps its content mounted until the spring
+    /// finishes; after that the expensive tag/fact tree is not built at all.
+    sheet_visible_until: Option<Instant>,
+    sheet_hide_timer: Option<Task<()>>,
     options_open: bool,
     hwdec: String,
     forced_software: bool,
@@ -1196,6 +1208,9 @@ impl Root {
             detail_scroll: ScrollHandle::new(),
             scroll: ScrollHandle::new(),
             last_width: 0.0,
+            grid_scroll_last: 0.0,
+            grid_scroll_active: false,
+            grid_scroll_timer: None,
             layout: waterfall_layout(&[], 0.0, MAX_TILE_EXTENT, SPACING),
             layout_aspects: Vec::new(),
             visible: HashSet::new(),
@@ -1220,6 +1235,8 @@ impl Root {
             settings_gen: 0,
             chrome: true,
             sheet_open: false,
+            sheet_visible_until: None,
+            sheet_hide_timer: None,
             options_open: false,
             hwdec: "default".to_owned(),
             forced_software: false,
@@ -1620,6 +1637,37 @@ impl Root {
             return false;
         }
         true
+    }
+
+    /// Open/close the detail sheet. Closing keeps the content mounted for the
+    /// spring's duration, then drops it so the tag/fact tree is not rebuilt on
+    /// every frame while closed (it is the most expensive part of the detail).
+    fn set_sheet_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if open {
+            self.sheet_open = true;
+            self.sheet_visible_until = None;
+            cx.notify();
+            return;
+        }
+        if !self.sheet_open && self.sheet_visible_until.is_none() {
+            return;
+        }
+        self.sheet_open = false;
+        self.sheet_visible_until = Some(Instant::now() + Duration::from_millis(350));
+        self.sheet_hide_timer = Some(cx.spawn(
+            async move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(380))
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if !this.sheet_open {
+                        this.sheet_visible_until = None;
+                        cx.notify();
+                    }
+                });
+            },
+        ));
+        cx.notify();
     }
 
     fn select_detail(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -3076,17 +3124,20 @@ impl Root {
                 "escape" => {
                     // First Esc dismisses the open details sheet; a second
                     // one leaves the detail page.
-                    if self.sheet_open {
-                        self.sheet_open = false;
-                        cx.notify();
+                    if self.sheet_open
+                        || self
+                            .sheet_visible_until
+                            .is_some_and(|until| Instant::now() < until)
+                    {
+                        self.set_sheet_open(false, cx);
                     } else {
                         self.close_detail(cx);
                     }
                     return;
                 }
                 "d" => {
-                    self.sheet_open = !self.sheet_open;
-                    cx.notify();
+                    let open = self.sheet_open;
+                    self.set_sheet_open(!open, cx);
                     return;
                 }
                 "left" => {
@@ -3241,7 +3292,7 @@ impl Root {
                     .gap_2()
                     .size_full()
                     .text_color(rgb(0xaaaaaa))
-                    .child(spinner("spinner-grid-search", 18.0, rgb(0x3b82f6)))
+                    .child(spinner("spinner-grid-search", 22.0, rgb(0x3b82f6)))
                     .child("Searching…")
                     .into_any_element();
             }
@@ -3260,6 +3311,26 @@ impl Root {
                 .child(message)
                 .into_any_element();
         }
+        // Hide tile overlays while the grid is moving; rebuilding many text
+        // chips per frame competes with image uploads. They return ~180 ms
+        // after scrolling stops.
+        let scroll_now = self.scroll.offset().y.as_f32();
+        if (scroll_now - self.grid_scroll_last).abs() > 0.5 {
+            self.grid_scroll_last = scroll_now;
+            self.grid_scroll_active = true;
+            self.grid_scroll_timer = Some(cx.spawn(
+                async move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(180))
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.grid_scroll_active = false;
+                        cx.notify();
+                    });
+                },
+            ));
+        }
+        let show_overlays = tile_overlays_enabled() && !self.grid_scroll_active;
         let tiles: Vec<gpui::AnyElement> = self
             .layout
             .tiles
@@ -3468,7 +3539,7 @@ impl Root {
                 if has_badges {
                     overlay = overlay.child(tag_row);
                 }
-                let overlay = tile_overlays_enabled().then(|| overlay.into_any_element());
+                let overlay = show_overlays.then(|| overlay.into_any_element());
                 Some(
                     div()
                         .id(format!("tile-{id}"))
@@ -4484,7 +4555,15 @@ impl Root {
             div().id("options-hidden")
         };
 
-        let mut grouped: Vec<gpui::AnyElement> = Vec::new();
+        let sheet_visible = self.sheet_open
+            || self
+                .sheet_visible_until
+                .is_some_and(|until| Instant::now() < until);
+        // While the sheet is closed (and its spring has settled) its tag/fact
+        // tree is not built at all; it would otherwise rebuild on every frame
+        // of an unrelated animation (video, spinner).
+        let sheet_content: Option<gpui::AnyElement> = if sheet_visible {
+            let mut grouped: Vec<gpui::AnyElement> = Vec::new();
         for kind in TagKind::group_order() {
             let tags: Vec<String> = post
                 .tags
@@ -4554,6 +4633,27 @@ impl Root {
                     .text_color(rgb(0xbbbbbb))
                     .child(fact)
             }));
+
+            Some(
+                div()
+                    .id("sheet-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .overflow_fade(vertical_overflow_fade(0.0, 10.0))
+                    .track_scroll(&self.detail_scroll)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .px_4()
+                    .pb_4()
+                    .child(facts_row)
+                    .children(grouped)
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
 
         // Video controls (and the playback options above them) overlay the
         // bottom edge of the media instead of taking layout space.
@@ -4714,8 +4814,8 @@ impl Root {
                             "Details"
                         })
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.sheet_open = !this.sheet_open;
-                            cx.notify();
+                            let open = this.sheet_open;
+                            this.set_sheet_open(!open, cx);
                         })),
                 )
                 .child(detail_hint)
@@ -4771,33 +4871,17 @@ impl Root {
                             .hover(|style| style.bg(rgb(0x333333)))
                             .child("⌄")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.sheet_open = false;
+                                this.set_sheet_open(false, cx);
                                 cx.stop_propagation();
-                                cx.notify();
                             })),
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.sheet_open = !this.sheet_open;
+                        let open = this.sheet_open;
+                        this.set_sheet_open(!open, cx);
                         cx.stop_propagation();
-                        cx.notify();
                     })),
             )
-            .child(
-                div()
-                    .id("sheet-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .overflow_fade(vertical_overflow_fade(0.0, 10.0))
-                    .track_scroll(&self.detail_scroll)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .px_4()
-                    .pb_4()
-                    .child(facts_row)
-                    .children(grouped),
-            )
+            .children(sheet_content)
             .with_spring(
                 "detail-sheet",
                 SpringAnimation::new(spring(320., 30., 1.)).to(sheet_target),
