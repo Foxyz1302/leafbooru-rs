@@ -102,6 +102,12 @@ impl AppState {
         self.has_more
     }
 
+    /// Page size the app requests. UI workers that call the source directly
+    /// (instead of `search`/`load_more`) must use this for the first page too.
+    pub fn page_size(&self) -> u32 {
+        self.limit
+    }
+
     pub fn posts(&self) -> &[Post] {
         &self.posts
     }

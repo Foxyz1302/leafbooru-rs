@@ -121,3 +121,52 @@ Next tier: search lifecycle state machine, settings persistence/parity, responsi
 ## 4. Bottom line
 
 The premise that gpui_ce_elements offers buttons, sliders, scroll containers, popovers, tooltips, checkboxes, tabs or menus is not true for 0.3.0 — it ships only editable text and a switch. The search/user inputs already use the right components; the masked key field cannot. The meaningful work is async media/paging, a viewer-over-grid detail experience, Flutter-style tile/detail content, video controls, and explicit loading/error/empty states. Several fixes can be ported from the egui baseline rather than invented.
+
+## 5. Second pass (2026-11-26, after async/paging/nav/video fixes)
+
+Fixed since the first pass and not to be re-reported: async thumbnail workers, generation-guarded paging, grid footer states, no-preview posts, access-order LRU, detail keyboard nav + grid re-alignment, video seek/±10s/speed, extended Post fields, numeric Sankaku tag types, non-retrying 408 handling, page-size source of truth (20).
+
+### 5.1 Detail layout spec (desktop adaptation)
+
+| Region | Spec |
+|---|---|
+| Root | Full-window black; all chrome is an absolute overlay; pass the raw viewport to `detail_view`. |
+| Media stage | `stage_w = window_w - (inspector_open ? 360..420 : 0)`, `stage_h = window_h`; fit with `contain_size(stage - 32, aspect)`, 16 px inset. No 900 px / 62% caps. |
+| Top chrome | Absolute ~48 px translucent bar: Back, Prev/Next, N of M, source, Details toggle, fullscreen. Hidden with chrome. |
+| Video chrome | Absolute bottom of the stage; existing seek/transport; auto-hide ~2.5 s while playing and idle. |
+| Inspector | Wide windows: right panel 360–420 px, full height, collapsed by default, toggle via button / `I`; narrow windows: bottom sheet 45–60%. `overflow_y_scroll`; media never scrolls. |
+| Chrome toggle | Media click toggles all chrome for images and video; reset `chrome = true` per post. |
+| Keyboard | Esc/←/→ already; add `I` inspector, `Space` play/pause, `F` fullscreen, `[`/`]` ±10 s, `M` mute. |
+
+Facts rows (label column 96–110 px): dimensions, type (extension + kind), size, duration, score, rating, posted date, uploader, source URL (copy), source ID, parent/children. Actions row: save, copy file URL, copy post URL, copy source, open in browser.
+
+Tag interaction: click = search tag; Ctrl-click = add; Shift-click = exclude; right-click popover (Add/Exclude/Copy). Keep `Tag.count`; color/group by `TagKind`. Gelbooru stays General until a tag-type cache exists.
+
+### 5.2 Guest browsing limit
+
+Keyset responses advertise `browsing-limit-post: 200` for anonymous clients; later pages return 408. Rules:
+
+- Do not retry 408. Parse `browsing-limit-post` and surface `browsing limit reached (N posts)`.
+- Once hit, stop auto-paging; footer becomes a two-action block: "Guest browsing limit reached (N posts)" + Sign in / Retry (cooldown).
+- Cap unauthenticated auto-paging at N when known (else ~10 pages/200 posts); signed-in clients skip the cap.
+- Sign-in clears `more_error`, the guest cap, and retryable `thumb_failed` entries, then re-requests visible thumbnails and one page.
+- Media fetches should fail fast under a known limit (no 3× retry per thumbnail).
+- Page size is authoritative at 20 across `AppState`, `SearchQuery`, and `HttpBooru`.
+
+### 5.3 Detail media state machine
+
+`DetailMedia::{Loading, Ready(path), Failed{message, retryable}}` keyed by `(detail_gen, PostId)`. Fetch on a worker with `AppState::media_path(id, Full, is_video)`; poll with a 50 ms task; ignore stale generations. Debounce Next/Prev ~120 ms. Never call `full_path`/`video_path`/`media_path` in render. Show thumbnail/sample as a preview while loading; failure shows Retry + "Use sample" (if `sample_url`). Reuse the prepared path for the software video fallback.
+
+### 5.4 Remaining ranked gaps
+
+1. Detail is still a fixed stage until the spec above lands (in progress).
+2. Detail media still fetched synchronously until the state machine lands (in progress).
+3. Guest-limit UX beyond the basic retry gate (sign-in action, cooldown, cap) — partially done.
+4. Tags inert (in progress); facts ignore new Post fields (in progress).
+5. Search keeps stale results and lacks body-level loading/error states.
+6. Detail chrome is global; image clicks do nothing; no auto-hide/fullscreen/mute.
+7. Settings parity/persistence; sign-in is synchronous and only in Settings.
+8. Transient thumbnail errors become permanent until LRU eviction.
+9. Full-resolution thumbnail decode; per-frame O(n) layout scan.
+10. Status errors via substring matching; div buttons lack accessibility roles.
+
