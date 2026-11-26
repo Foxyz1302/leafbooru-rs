@@ -2,7 +2,7 @@ use std::any::Any;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write as _;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -701,6 +701,13 @@ struct VideoSession {
     path: PathBuf,
     /// Software frames presented, also drives the periodic status line.
     frame_no: u64,
+    /// mpv reported render work that has not been pulled yet. The software
+    /// branch only calls `render_sw` and the export branch only calls
+    /// `acquire_frame` while this is set (or before the first frame).
+    frame_pending: bool,
+    /// A paused software load may not signal its first frame; seek to 0 once
+    /// after a grace period to force mpv to decode one.
+    startup_nudged: bool,
     buffer: Vec<u8>,
 }
 
@@ -800,6 +807,9 @@ struct Root {
     hwdec: String,
     forced_software: bool,
     video: Option<VideoSession>,
+    /// Set by mpv's wakeup/render callbacks (never from the mpv threads
+    /// directly) so the 60 Hz timer knows when there is something to do.
+    wake: Arc<AtomicBool>,
     timer: Option<Task<()>>,
     search_job: Option<Receiver<leafbooru_core::Result<ResultPage>>>,
     search_query: String,
@@ -993,6 +1003,7 @@ impl Root {
             hwdec: "default".to_owned(),
             forced_software: false,
             video: None,
+            wake: Arc::new(AtomicBool::new(false)),
             timer: None,
             search_job: None,
             search_query: String::new(),
@@ -1437,21 +1448,70 @@ impl Root {
         self.timer = None;
     }
 
+    /// Poll mpv for new render work and events at display rate. The timer
+    /// never repaints on its own: a frame, an mpv event, or (while the first
+    /// frame is still pending) a slow safety-net tick is the only reason to
+    /// notify, so a paused video leaves the rest of the UI to its own
+    /// animations at full speed.
     fn spawn_video_timer(&mut self, cx: &mut Context<Self>) {
         self.timer = Some(cx.spawn(
             async move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let mut ticks = 0u32;
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(33))
+                    .timer(Duration::from_millis(16))
                     .await;
+                ticks = ticks.wrapping_add(1);
+                // Before the first frame is presented, poll slowly for the
+                // startup nudge / export fallback even if nothing animates.
+                let startup_poll = ticks % 8 == 0;
                 let alive = this
-                    .update(cx, |this, cx| {
-                        if this.video.is_some() {
-                            cx.notify();
-                            true
-                        } else {
-                            false
+                    .update(cx, move |this, cx| {
+                        let Some(video) = this.video.as_mut() else {
+                            return false;
+                        };
+                        let mut changed = video.engine.render_update();
+                        if changed {
+                            video.frame_pending = true;
                         }
+                        // The callbacks only set this flag; drain the event
+                        // queue here, on the UI thread. A wake can also mean
+                        // "a new export frame was published".
+                        if this.wake.swap(false, Ordering::Acquire) {
+                            for event in video.engine.pump_events() {
+                                match event {
+                                    PlaybackEvent::Failed { message, .. } => {
+                                        this.status =
+                                            format!("playback failed: {message}");
+                                        changed = true;
+                                    }
+                                    PlaybackEvent::Ended { .. } => {
+                                        // mpv loops natively with
+                                        // loop-file=inf; a stray Ended while
+                                        // looping must not pause the video.
+                                        if !this.settings.video_loop {
+                                            let _ = video.engine.set_paused(true);
+                                            this.status = "playback ended".to_owned();
+                                            changed = true;
+                                        }
+                                    }
+                                    PlaybackEvent::Loaded => {
+                                        this.status = "video loaded".to_owned();
+                                        changed = true;
+                                    }
+                                    _ => changed = true,
+                                }
+                            }
+                            if video.mode == VideoMode::Export {
+                                video.frame_pending = true;
+                                changed = true;
+                            }
+                        }
+                        let startup = video.source.is_none();
+                        if changed || (startup && startup_poll) {
+                            cx.notify();
+                        }
+                        true
                     })
                     .is_ok();
                 if !alive {
@@ -1489,6 +1549,8 @@ impl Root {
             self.start_software_video(path, width, height, cx);
             return;
         }
+        // A previous session's callbacks must not look like work for this one.
+        self.wake.store(false, Ordering::Release);
         let engine = match Engine::video().build() {
             Ok(engine) => Arc::new(engine),
             Err(err) => {
@@ -1496,14 +1558,22 @@ impl Root {
                 return;
             }
         };
+        let wake = Arc::clone(&self.wake);
+        engine.set_wakeup_callback(move || wake.store(true, Ordering::Release));
+        let wake = Arc::clone(&self.wake);
         if let Err(err) = engine.attach_exported_render(
             ExportOptions::new(width.max(1), height.max(1)),
-            || {},
+            move || wake.store(true, Ordering::Release),
         ) {
             self.status = format!("mpv exported render unavailable: {err}");
             self.forced_software = true;
             self.start_software_video(path, width, height, cx);
             return;
+        }
+        // Pause before the queued load so audio does not start over the
+        // buffering spinner; the first presented frame unpauses.
+        if let Err(err) = engine.set_paused(true) {
+            self.status = format!("mpv pause failed: {err}");
         }
         if let Err(err) = engine.load_when_ready(&path.to_string_lossy()) {
             self.status = format!("mpv load failed: {err}");
@@ -1519,6 +1589,8 @@ impl Root {
             started: Instant::now(),
             path,
             frame_no: 0,
+            frame_pending: false,
+            startup_nudged: false,
             buffer: Vec::new(),
         });
         self.spawn_video_timer(cx);
@@ -1534,6 +1606,7 @@ impl Root {
         // mpv's software renderer and the CPU→GPU upload run on the UI thread;
         // cap the working resolution so 4K sources stay affordable.
         let (width, height) = software_render_size(width, height);
+        self.wake.store(false, Ordering::Release);
         let engine = match Engine::video().build() {
             Ok(engine) => Arc::new(engine),
             Err(err) => {
@@ -1541,9 +1614,17 @@ impl Root {
                 return;
             }
         };
+        let wake = Arc::clone(&self.wake);
+        engine.set_wakeup_callback(move || wake.store(true, Ordering::Release));
+        // The software backend is polled with `render_update` on the timer;
+        // its attach callback has no additional work to signal.
         if let Err(err) = engine.attach_sw_render(|| {}) {
             self.status = format!("mpv software render unavailable: {err}");
             return;
+        }
+        // Pause before the queued load so audio waits for the first frame.
+        if let Err(err) = engine.set_paused(true) {
+            self.status = format!("mpv pause failed: {err}");
         }
         if let Err(err) = engine.load_when_ready(&path.to_string_lossy()) {
             self.status = format!("mpv load failed: {err}");
@@ -1563,30 +1644,27 @@ impl Root {
             started: Instant::now(),
             path,
             frame_no: 0,
+            frame_pending: false,
+            startup_nudged: false,
             buffer: Vec::new(),
         });
         self.spawn_video_timer(cx);
     }
 
+    /// Pull at most one frame. Events are drained by the timer, and the
+    /// engine is only touched while a frame is pending (or the first frame
+    /// is still missing), so redrawing unrelated animations never re-renders
+    /// or uploads an unchanged video frame.
     fn poll_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(video) = self.video.as_mut() else {
             return;
         };
-        for event in video.engine.pump_events() {
-            match event {
-                PlaybackEvent::Failed { message, .. } => {
-                    self.status = format!("playback failed: {message}");
-                }
-                PlaybackEvent::Ended { .. } => {
-                    // Hold on the last frame instead of auto-looping.
-                    let _ = video.engine.set_paused(true);
-                    self.status = "playback ended".to_owned();
-                }
-                _ => {}
-            }
+        let startup = video.source.is_none();
+        if !video.frame_pending && !startup {
+            return;
         }
-        if video.mode == VideoMode::Export && video.source.is_none() {
-            if video.started.elapsed().as_secs() >= 2 {
+        if video.mode == VideoMode::Export {
+            if startup && video.started.elapsed().as_secs() >= 2 {
                 let path = video.path.clone();
                 let (width, height) = video.size;
                 self.forced_software = true;
@@ -1595,8 +1673,12 @@ impl Root {
                 return;
             }
             let Some(frame) = video.engine.acquire_frame().ok().flatten() else {
+                // A wake can be just an event; wait for the next frame wake.
+                video.frame_pending = false;
                 return;
             };
+            video.frame_pending = false;
+            let first_frame = video.source.is_none();
             let (width, height) = (frame.width(), frame.height());
             let fd = match frame.dma_buf_fd().try_clone_to_owned() {
                 Ok(fd) => fd,
@@ -1619,7 +1701,7 @@ impl Root {
                 frame.modifier(),
                 vec![DmaBufPlane {
                     fd,
-                    offset: 0,
+                    offset: frame.plane_offset(),
                     stride: frame.stride(),
                 }],
                 None,
@@ -1657,9 +1739,34 @@ impl Root {
                 texture,
                 size: gpui::size(gpui::DevicePixels(width as i32), gpui::DevicePixels(height as i32)),
             });
+            if first_frame {
+                // The frame is on screen; let the audio track start now.
+                if let Err(err) = video.engine.set_paused(false) {
+                    self.status = err.to_string();
+                }
+            }
         } else if video.mode == VideoMode::Software {
             let (width, height) = video.size;
             if width == 0 || height == 0 {
+                return;
+            }
+            if video.frame_no == 0 && !video.frame_pending {
+                // A paused load can leave mpv with no first frame to signal.
+                // A seek after a grace period forces a decode + update; retry
+                // until it lands, giving up only after a few seconds.
+                if !video.startup_nudged
+                    && video.started.elapsed() >= Duration::from_millis(800)
+                {
+                    match video.engine.seek_absolute(0.0) {
+                        Ok(()) => video.startup_nudged = true,
+                        Err(err) => {
+                            self.status = err.to_string();
+                            if video.started.elapsed() >= Duration::from_secs(3) {
+                                video.startup_nudged = true;
+                            }
+                        }
+                    }
+                }
                 return;
             }
             let Some(context) = WgpuContextHandle::from_window(window) else {
@@ -1689,6 +1796,9 @@ impl Root {
                     view_formats: &[],
                 }));
             }
+            // Clear before drawing: `render_update` obligated this frame, and
+            // a failed draw must not retry on every unrelated animation.
+            video.frame_pending = false;
             if let Err(err) = video.engine.render_sw(width as i32, height as i32, &mut video.buffer) {
                 self.status = format!("mpv software render failed: {err}");
                 return;
@@ -1696,6 +1806,7 @@ impl Root {
             if video.buffer.len() != width as usize * height as usize * 4 {
                 return;
             }
+            let first_frame = video.frame_no == 0;
             let texture = video.texture.as_ref().expect("software texture was just created");
             // Single-buffered on purpose: the write is queued on the same
             // device queue GPUI submits on, so a render pass samples either
@@ -1727,6 +1838,12 @@ impl Root {
                     gpui::DevicePixels(height as i32),
                 ),
             });
+            if first_frame {
+                // The frame is on screen; let the audio track start now.
+                if let Err(err) = video.engine.set_paused(false) {
+                    self.status = err.to_string();
+                }
+            }
             if video.frame_no % 24 == 0 {
                 self.status = format!("software readback · {} frames", video.frame_no);
             }
