@@ -2,6 +2,7 @@ use std::any::Any;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write as _;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -24,7 +25,9 @@ use gpui_ce_elements::editable_text::{
 use gpui_ce_wgpu::WgpuContextHandle;
 use leafbooru_core::{
     AppState, BooruKind, BooruSource, DiskCache, FixtureSource, HttpBooru, MediaVariant,
-    Page as ResultPage, Post, PostId, SearchQuery, SourceCredentials, TagKind, waterfall_layout,
+    Page as ResultPage, Post, PostId, SearchQuery, SourceCredentials, StoredAccount,
+    StoredSettings, TagKind, config_path, load_settings, save_settings, waterfall_layout,
+    SOURCE_FIXTURE, SOURCE_GELBOORU, SOURCE_SANKAKU,
 };
 use mpv_engine::{Engine, ExportOptions, PlaybackEvent};
 use wgpu_external_frame::dma_buf::{DmaBufFormat, DmaBufFrame, DmaBufImporter, DmaBufPlane};
@@ -34,6 +37,8 @@ const MAX_TILE_EXTENT: f32 = 280.0;
 const PREFETCH: usize = 5;
 const THUMBNAIL_LIMIT: usize = 80;
 const THUMB_WORKERS: usize = 4;
+const TOAST_LIFETIME: Duration = Duration::from_millis(3000);
+const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 
 fn friendly_more_error(error: &str) -> String {
     if error.contains("browsing limit")
@@ -159,6 +164,50 @@ impl SourceChoice {
             Self::Sankaku => "Sankaku",
         }
     }
+
+    /// Key used in `StoredSettings` and `HttpBooru::kind().id()`.
+    fn stored(self) -> &'static str {
+        match self {
+            Self::Fixture => SOURCE_FIXTURE,
+            Self::Gelbooru => SOURCE_GELBOORU,
+            Self::Sankaku => SOURCE_SANKAKU,
+        }
+    }
+
+    fn from_stored(source: &str) -> Self {
+        match source {
+            SOURCE_GELBOORU => Self::Gelbooru,
+            SOURCE_SANKAKU => Self::Sankaku,
+            _ => Self::Fixture,
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::Fixture => "Offline synthetic fixtures",
+            Self::Gelbooru => "Gelbooru · paste API link",
+            Self::Sankaku => "Sankaku · username/email + password",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToastKind {
+    Success,
+    Info,
+    Error,
+}
+
+struct Toast {
+    text: String,
+    kind: ToastKind,
+    until: Instant,
+}
+
+/// Inline feedback for the Gelbooru paste box. Never contains the API key.
+struct PasteHint {
+    text: String,
+    success: bool,
 }
 
 struct TextField {
@@ -187,6 +236,14 @@ impl TextField {
     fn masked(mut self) -> Self {
         self.masked = true;
         self
+    }
+
+    /// Programmatic replacement; the caret moves to the end of the new text.
+    fn set_text(&mut self, text: &str) {
+        self.text = text.to_owned();
+        self.cursor = self.text.len();
+        self.anchor = self.cursor;
+        self.marked = None;
     }
 
     fn selected_range(&self) -> Range<usize> {
@@ -473,8 +530,8 @@ impl TextField {
             .id(self.hint)
             .relative()
             .track_focus(&self.focus)
-            .w(px(260.0))
-            .h(px(30.0))
+            .w_full()
+            .h(px(32.0))
             .px_2()
             .rounded_md()
             .bg(rgb(0x2a2a2a))
@@ -579,7 +636,29 @@ struct Root {
     /// results from an older generation are discarded.
     search_gen: u64,
     status: String,
+    settings: StoredSettings,
     settings_open: bool,
+    settings_scroll: ScrollHandle,
+    /// Gelbooru-only unmasked paste box; parsed into the account fields.
+    paste: gpui::Entity<EditableTextState>,
+    paste_hint: Option<PasteHint>,
+    /// Last paste text that successfully produced credentials, so retyping the
+    /// same link does not re-toast on every keystroke.
+    last_parsed_paste: String,
+    toast: Option<Toast>,
+    toast_gen: u64,
+    toast_timer: Option<Task<()>>,
+    sign_in_job: Option<(u64, Receiver<(u64, Result<(), String>)>)>,
+    sign_in_timer: Option<Task<()>>,
+    sign_in_gen: u64,
+    /// Mirrors `sign_in_gen` across threads so a deferred sign-out cleanup
+    /// can tell whether a newer auth attempt has started.
+    auth_epoch: Arc<AtomicU64>,
+    sign_in_silent: bool,
+    signing_in: bool,
+    signing_started: Option<Instant>,
+    save_timer: Option<Task<()>>,
+    save_gen: u64,
     chrome: bool,
     options_open: bool,
     hwdec: String,
@@ -595,15 +674,74 @@ struct Root {
 impl Root {
     fn new(cx: &mut Context<Self>) -> Self {
         let cache_root = std::env::temp_dir().join("leafbooru-gpui-cache");
+        let settings = load_settings();
+        let source_choice = SourceChoice::from_stored(&settings.source);
+        let stored_account = match source_choice {
+            SourceChoice::Fixture => StoredAccount::default(),
+            _ => settings.account(source_choice.stored()).clone(),
+        };
+        let credentials = Arc::new(Mutex::new(SourceCredentials {
+            user: stored_account.user.clone(),
+            key: stored_account.key.clone(),
+            logged_in: false,
+        }));
+        let initial_query = if !settings.query.trim().is_empty() {
+            settings.query.clone()
+        } else if source_choice == SourceChoice::Fixture {
+            "synthetic".to_owned()
+        } else {
+            String::new()
+        };
         let cache = DiskCache::new(&cache_root).expect("cache directory");
-        let source = Arc::new(FixtureSource::new(180).discover_video_path());
-        let mut state = AppState::new(source, cache);
-        state.search("synthetic").ok();
-        let query = cx.new(|cx| EditableTextState::new(StringStorage::from("synthetic"), cx));
-        let user = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
+        let (mut state, http, status) = match source_choice.kind() {
+            Some(kind) => match HttpBooru::new(kind, Arc::clone(&credentials)) {
+                Ok(http) => {
+                    let http = Arc::new(http);
+                    let source: Arc<dyn BooruSource> = http.clone();
+                    let status = if !stored_account.user.trim().is_empty()
+                        && !stored_account.key.trim().is_empty()
+                    {
+                        format!("{} · restoring session…", kind.name())
+                    } else {
+                        format!("{} selected · sign in, then search", kind.name())
+                    };
+                    (AppState::new(source, cache), Some(http), status)
+                }
+                Err(err) => {
+                    let source = Arc::new(FixtureSource::new(180).discover_video_path());
+                    (AppState::new(source, cache), None, err.to_string())
+                }
+            },
+            None => {
+                let source = Arc::new(FixtureSource::new(180).discover_video_path());
+                (
+                    AppState::new(source, cache),
+                    None,
+                    "synthetic fixtures · offline".to_owned(),
+                )
+            }
+        };
+        if source_choice == SourceChoice::Fixture {
+            // Fixtures are generated locally and search synchronously; seeding
+            // the grid is instant and is not a network request.
+            state.search(initial_query.clone()).ok();
+        }
+        let query = cx.new(|cx| EditableTextState::new(StringStorage::from(initial_query), cx));
+        let user = cx.new(|cx| {
+            EditableTextState::new(StringStorage::from(stored_account.user.clone()), cx)
+        });
+        let paste = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
+        let mut key = TextField::new(cx, "API key / password").masked();
+        key.set_text(&stored_account.key);
         let subscriptions = vec![
             cx.subscribe(&query, |_, _, _: &TextChanged, cx| cx.notify()),
-            cx.subscribe(&user, |_, _, _: &TextChanged, cx| cx.notify()),
+            cx.subscribe(&user, |this, _, _: &TextChanged, cx| {
+                this.schedule_save(cx);
+                cx.notify();
+            }),
+            cx.subscribe(&paste, |this, _, _: &TextChanged, cx| {
+                this.on_paste_changed(cx);
+            }),
         ];
         let (thumb_tx, thumb_req_rx) = mpsc::channel::<ThumbRequest>();
         let (thumb_res_tx, thumb_rx) = mpsc::channel::<ThumbResult>();
@@ -639,14 +777,31 @@ impl Root {
             });
         }
         drop(thumb_res_tx);
-        Self {
+        let mut root = Self {
             state,
-            source_choice: SourceChoice::Fixture,
-            credentials: Arc::new(Mutex::new(SourceCredentials::default())),
-            http: None,
+            source_choice,
+            credentials,
+            http,
             query,
             user,
-            key: TextField::new(cx, "API key / password").masked(),
+            key,
+            paste,
+            paste_hint: None,
+            last_parsed_paste: String::new(),
+            settings,
+            settings_scroll: ScrollHandle::new(),
+            toast: None,
+            toast_gen: 0,
+            toast_timer: None,
+            sign_in_job: None,
+            sign_in_timer: None,
+            sign_in_gen: 0,
+            auth_epoch: Arc::new(AtomicU64::new(0)),
+            sign_in_silent: false,
+            signing_in: false,
+            signing_started: None,
+            save_timer: None,
+            save_gen: 0,
             _subscriptions: subscriptions,
             page: Page::Grid,
             detail: None,
@@ -679,7 +834,7 @@ impl Root {
             more_error: None,
             guest_capped: false,
             search_gen: 0,
-            status: "synthetic fixtures · offline".to_owned(),
+            status,
             settings_open: false,
             chrome: true,
             options_open: false,
@@ -691,7 +846,9 @@ impl Root {
             search_query: String::new(),
             search_timer: None,
             searching: false,
-        }
+        };
+        root.maybe_restore_auth(cx);
+        root
     }
 
     /// Discard per-source thumbnail bookkeeping. Results from the previous
@@ -706,7 +863,38 @@ impl Root {
     }
 
     fn switch_source(&mut self, choice: SourceChoice, cx: &mut Context<Self>) {
+        if choice == self.source_choice {
+            return;
+        }
+        // Keep whatever was typed for the source being left behind.
+        self.capture_account(cx);
         self.source_choice = choice;
+        self.settings.source = choice.stored().to_owned();
+
+        // A sign-in from the previous source must not finish into this one.
+        self.bump_auth_epoch();
+        self.sign_in_job = None;
+        self.sign_in_timer = None;
+        self.signing_in = false;
+        self.signing_started = None;
+
+        // Swap the per-source account into a fresh credentials handle. Old
+        // workers keep the old handle, so their late results cannot mark the
+        // newly selected source as authenticated.
+        let account = match choice {
+            SourceChoice::Fixture => StoredAccount::default(),
+            _ => self.settings.account(choice.stored()).clone(),
+        };
+        self.credentials = Arc::new(Mutex::new(SourceCredentials {
+            user: account.user.clone(),
+            key: account.key.clone(),
+            logged_in: false,
+        }));
+        self.set_account_fields(&account.user, &account.key, cx);
+        self.paste.update(cx, |state, cx| state.emplace("", cx));
+        self.paste_hint = None;
+        self.last_parsed_paste.clear();
+
         self.forced_software = false;
         self.stop_video();
         self.search_job = None;
@@ -723,17 +911,21 @@ impl Root {
         if let Some(kind) = choice.kind() {
             match HttpBooru::new(kind, Arc::clone(&self.credentials)) {
                 Ok(http) => {
-                    let source: Arc<dyn BooruSource> = Arc::new(http.clone());
+                    let http = Arc::new(http);
+                    let source: Arc<dyn BooruSource> = http.clone();
                     self.state = AppState::new(source, cache);
-                    self.http = Some(Arc::new(http));
+                    self.http = Some(http);
+                    let stored_query = self.settings.query.clone();
                     self.query
-                        .update(cx, |state, cx| state.emplace("", cx));
-                    self.status = format!(
-                        "{} selected · sign in, then search",
-                        kind.name()
-                    );
+                        .update(cx, |state, cx| state.emplace(&stored_query, cx));
+                    self.status = format!("{} selected · sign in, then search", kind.name());
                 }
-                Err(err) => self.status = err.to_string(),
+                Err(err) => {
+                    let source = Arc::new(FixtureSource::new(180).discover_video_path());
+                    self.state = AppState::new(source, cache);
+                    self.http = None;
+                    self.status = err.to_string();
+                }
             }
         } else {
             let source = Arc::new(FixtureSource::new(180).discover_video_path());
@@ -749,12 +941,26 @@ impl Root {
         self.lru.clear();
         self.reset_thumbnails();
         self.scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+        self.show_toast(
+            format!("Source switched to {}", choice.label()),
+            ToastKind::Info,
+            cx,
+        );
+        self.persist_settings(cx);
+        if !account.user.trim().is_empty()
+            && !account.key.trim().is_empty()
+            && choice.kind().is_some()
+        {
+            self.begin_auth(true, cx);
+        }
         cx.notify();
     }
 
     fn do_search(&mut self, cx: &mut Context<Self>) {
         let query = self.query.read(cx).as_str().trim().to_owned();
         let source_label = self.source_choice.label().to_owned();
+        // Only submitted queries are remembered; typing in the field is not.
+        self.settings.query = query.clone();
         self.forced_software = false;
         self.stop_video();
         self.detail = None;
@@ -802,6 +1008,8 @@ impl Root {
                 }
             },
         ));
+        self.capture_account(cx);
+        self.persist_settings(cx);
         cx.notify();
     }
 
@@ -872,10 +1080,18 @@ impl Root {
             return;
         }
         if self.guest_capped || self.at_guest_limit() {
+            let newly_capped = !self.guest_capped;
             self.guest_capped = true;
-            self.status =
-                "Guest browsing limit reached · sign in to keep browsing".to_owned();
-            cx.notify();
+            if newly_capped {
+                self.status =
+                    "Guest browsing limit reached · sign in to keep browsing".to_owned();
+                self.show_toast(
+                    "Guest limit reached · sign in to keep browsing",
+                    ToastKind::Info,
+                    cx,
+                );
+                cx.notify();
+            }
             return;
         }
         let Some(query) = self.state.next_page_query() else {
@@ -1394,6 +1610,431 @@ impl Root {
         }
     }
 
+    /// Top-center transient feedback, painted above the body and the modal.
+    fn toast_banner(&self) -> Option<gpui::AnyElement> {
+        let toast = self.toast.as_ref()?;
+        let (background, border, text) = match toast.kind {
+            ToastKind::Success => (rgb(0x173b25), rgb(0x22c55e), rgb(0xd1fae5)),
+            ToastKind::Error => (rgb(0x3b1d1d), rgb(0xef4444), rgb(0xfecaca)),
+            ToastKind::Info => (rgb(0x2b2b2b), rgb(0x666666), rgb(0xdddddd)),
+        };
+        Some(
+            div()
+                .id("toast")
+                .absolute()
+                .top(px(64.0))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .bg(background)
+                        .border_1()
+                        .border_color(border)
+                        .text_sm()
+                        .text_color(text)
+                        .child(toast.text.clone()),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn settings_modal(
+        &mut self,
+        viewport_width: f32,
+        viewport_height: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let card_width = (viewport_width - 32.0).min(560.0).max(160.0);
+        let card_max_height = (viewport_height * 0.8).max(200.0);
+
+        let header = div()
+            .flex_none()
+            .flex()
+            .items_start()
+            .justify_between()
+            .gap_3()
+            .px_5()
+            .pt_4()
+            .pb_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child("Settings"),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(0x999999))
+                            .child("Choose a source and sign in — changes save automatically."),
+                    ),
+            )
+            .child(
+                div()
+                    .id("settings-close")
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .bg(rgb(0x333333))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(0x4a4a4a)))
+                    .child("Close")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_settings(window, cx);
+                    })),
+            );
+
+        let mut source_section = div().flex().flex_col().gap_2().child(
+            div()
+                .text_xs()
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(rgb(0x8a8a8a))
+                .child("SOURCE"),
+        );
+        for choice in [
+            SourceChoice::Fixture,
+            SourceChoice::Gelbooru,
+            SourceChoice::Sankaku,
+        ] {
+            let selected = self.source_choice == choice;
+            source_section = source_section.child(
+                div()
+                    .id(format!("source-card-{}", choice.label()))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(if selected { rgb(0x1b2c45) } else { rgb(0x262626) })
+                    .border_1()
+                    .border_color(if selected { rgb(0x3b82f6) } else { rgb(0x3a3a3a) })
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(0x2f2f2f)))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child(choice.label()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if selected { rgb(0xbfdbfe) } else { rgb(0x999999) })
+                            .child(choice.description()),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.source_choice != choice {
+                            this.switch_source(choice, cx);
+                        }
+                    })),
+            );
+        }
+
+        let signed_in = self
+            .http
+            .as_ref()
+            .is_some_and(|http| http.is_authenticated());
+        let state_text = if self.signing_in {
+            let dots = self
+                .signing_started
+                .map(|started| (started.elapsed().as_millis() / 300 % 4) as usize)
+                .unwrap_or(0);
+            format!("Signing in{}", ".".repeat(dots + 1))
+        } else if signed_in {
+            "Signed in".to_owned()
+        } else {
+            "Not signed in".to_owned()
+        };
+        let state_color = if self.signing_in {
+            rgb(0x60a5fa)
+        } else if signed_in {
+            rgb(0x4ade80)
+        } else {
+            rgb(0x999999)
+        };
+
+        let actions = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_end()
+            .gap_2()
+            .child(div().text_sm().text_color(state_color).child(state_text))
+            .child(
+                div()
+                    .id("sign-in")
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .bg(if self.signing_in {
+                        rgb(0x2f4a33)
+                    } else {
+                        rgb(0x2563eb)
+                    })
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(0x3b82f6)))
+                    .child(if self.signing_in {
+                        "Signing in…"
+                    } else {
+                        "Sign in"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| this.sign_in(cx))),
+            )
+            .child(
+                div()
+                    .id("sign-out")
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .bg(rgb(0x7f2f2f))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(0x9f3f3f)))
+                    .child("Sign out")
+                    .on_click(cx.listener(|this, _, _, cx| this.sign_out(cx))),
+            );
+
+        let mut account_section = div().flex().flex_col().gap_3().child(
+            div()
+                .text_xs()
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(rgb(0x8a8a8a))
+                .child("ACCOUNT"),
+        );
+
+        match self.source_choice {
+            SourceChoice::Fixture => {
+                account_section = account_section.child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(0x999999))
+                        .child("Fixtures are generated offline; no account is needed."),
+                );
+            }
+            SourceChoice::Gelbooru => {
+                let key_field = self.key.view(window, cx);
+                let paste_hint = self.paste_hint.as_ref().map(|hint| {
+                    div()
+                        .text_xs()
+                        .text_color(if hint.success {
+                            rgb(0x4ade80)
+                        } else {
+                            rgb(0xa3a3a3)
+                        })
+                        .child(hint.text.clone())
+                });
+                account_section = account_section
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0xa3a3a3))
+                                    .child("Paste API link"),
+                            )
+                            .child(
+                                text_input("gelbooru-paste")
+                                    .state(self.paste.downgrade())
+                                    .placeholder("Paste API URL or &api_key=…&user_id=…")
+                                    .placeholder_color(rgb(0x888888))
+                                    .caret_color(gpui::rgb_to_hsla(rgb(0xdddddd)))
+                                    .caret_blink_interval_500ms()
+                                    .w_full()
+                                    .h(px(32.0))
+                                    .min_h_auto()
+                                    .max_h_auto()
+                                    .whitespace_nowrap()
+                                    .px_2()
+                                    .rounded_md()
+                                    .bg(rgb(0x2a2a2a))
+                                    .border_1()
+                                    .border_color(rgb(0x555555)),
+                            )
+                            .children(paste_hint),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0xa3a3a3))
+                                    .child("User ID"),
+                            )
+                            .child(
+                                text_input("user")
+                                    .state(self.user.downgrade())
+                                    .placeholder("User ID (numbers)")
+                                    .placeholder_color(rgb(0x888888))
+                                    .caret_color(gpui::rgb_to_hsla(rgb(0xdddddd)))
+                                    .caret_blink_interval_500ms()
+                                    .w_full()
+                                    .h(px(32.0))
+                                    .min_h_auto()
+                                    .max_h_auto()
+                                    .whitespace_nowrap()
+                                    .px_2()
+                                    .rounded_md()
+                                    .bg(rgb(0x2a2a2a))
+                                    .border_1()
+                                    .border_color(rgb(0x555555)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0xa3a3a3))
+                                    .child("API key"),
+                            )
+                            .child(
+                                div()
+                                    .id("key-field")
+                                    .w_full()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        window.focus(&this.key.focus, cx);
+                                    }))
+                                    .child(key_field),
+                            ),
+                    )
+                    .child(actions);
+            }
+            SourceChoice::Sankaku => {
+                let key_field = self.key.view(window, cx);
+                account_section = account_section
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0xa3a3a3))
+                                    .child("Username or email"),
+                            )
+                            .child(
+                                text_input("user")
+                                    .state(self.user.downgrade())
+                                    .placeholder("username or email")
+                                    .placeholder_color(rgb(0x888888))
+                                    .caret_color(gpui::rgb_to_hsla(rgb(0xdddddd)))
+                                    .caret_blink_interval_500ms()
+                                    .w_full()
+                                    .h(px(32.0))
+                                    .min_h_auto()
+                                    .max_h_auto()
+                                    .whitespace_nowrap()
+                                    .px_2()
+                                    .rounded_md()
+                                    .bg(rgb(0x2a2a2a))
+                                    .border_1()
+                                    .border_color(rgb(0x555555)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0xa3a3a3))
+                                    .child("Password"),
+                            )
+                            .child(
+                                div()
+                                    .id("key-field")
+                                    .w_full()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        window.focus(&this.key.focus, cx);
+                                    }))
+                                    .child(key_field),
+                            ),
+                    )
+                    .child(actions);
+            }
+        }
+
+        let content = div()
+            .id("settings-content")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.settings_scroll)
+            .flex()
+            .flex_col()
+            .gap_4()
+            .px_5()
+            .pb_4()
+            .child(source_section)
+            .child(account_section);
+
+        let footer = div()
+            .flex_none()
+            .px_5()
+            .py_3()
+            .border_t(px(1.0))
+            .border_color(rgb(0x333333))
+            .text_xs()
+            .text_color(rgb(0x888888))
+            .child(format!(
+                "Settings file: {} · credentials are stored privately (0600)",
+                config_path().display()
+            ));
+
+        let card = div()
+            .id("settings-card")
+            .flex()
+            .flex_col()
+            .w(px(card_width))
+            .max_h(px(card_max_height))
+            .rounded_lg()
+            .bg(rgb(0x1e1e1e))
+            .border_1()
+            .border_color(rgb(0x3f3f3f))
+            .overflow_hidden()
+            .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+            .child(header)
+            .child(content)
+            .child(footer);
+
+        div()
+            .id("settings-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x0000008c))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.close_settings(window, cx);
+            }))
+            .child(card)
+            .into_any_element()
+    }
+
     fn render_root(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let available = window.viewport_size();
         let width = (available.width.as_f32() - 24.0).max(120.0);
@@ -1450,16 +2091,23 @@ impl Root {
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(0x4a4a4a)))
                     .child("Settings")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.settings_open = !this.settings_open;
-                        cx.notify();
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.settings_open {
+                            this.close_settings(window, cx);
+                        } else {
+                            this.settings_open = true;
+                            this.settings_scroll
+                                .set_offset(gpui::point(px(0.0), px(0.0)));
+                            cx.notify();
+                        }
                     })),
             );
 
         let status_is_error = self.status.contains("failed")
             || self.status.contains("unavailable")
             || self.status.contains("rejected")
-            || self.status.contains("error");
+            || self.status.contains("error")
+            || self.status.contains("not saved");
         let status_bar = div()
             .id("status-bar")
             .w_full()
@@ -1474,124 +2122,15 @@ impl Root {
             })
             .child(self.status.clone());
 
-        let settings_backdrop = if self.settings_open {
-            div()
-                .id("settings-backdrop")
-                .absolute()
-                .inset_0()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.settings_open = false;
-                    cx.notify();
-                }))
-                .into_any_element()
-        } else {
-            div().id("settings-backdrop-hidden").into_any_element()
-        };
-
         let settings = if self.settings_open {
-            div()
-                .id("settings")
-                .absolute()
-                .top(px(76.0))
-                .left(px(12.0))
-                .w(px(520.0))
-                .flex()
-                .flex_col()
-                .gap_2()
-                .px_3()
-                .py_2()
-                .rounded_md()
-                .border_1()
-                .border_color(rgb(0x444444))
-                .bg(rgb(0x222222))
-                .child(
-                    text_input("user")
-                        .state(self.user.downgrade())
-                        .placeholder("User ID / username")
-                        .placeholder_color(rgb(0x888888))
-                        .caret_color(gpui::rgb_to_hsla(rgb(0xdddddd)))
-                        .caret_blink_interval_500ms()
-                        .w(px(360.0))
-                        .h(px(30.0))
-                        .min_h_auto()
-                        .max_h_auto()
-                        .whitespace_nowrap()
-                        .px_2()
-                        .rounded_md()
-                        .bg(rgb(0x2a2a2a))
-                        .border_1()
-                        .border_color(rgb(0x555555)),
-                )
-                .child(
-                    div()
-                        .id("key-field")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            window.focus(&this.key.focus, cx);
-                        }))
-                        .child(self.key.view(window, cx)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .children(
-                            [SourceChoice::Fixture, SourceChoice::Gelbooru, SourceChoice::Sankaku]
-                                .into_iter()
-                                .map(|choice| {
-                                    div()
-                                        .id(format!("source-{}", choice.label()))
-                                        .px_2()
-                                        .py_1()
-                                        .rounded_md()
-                                        .bg(if self.source_choice == choice {
-                                            rgb(0x2563eb)
-                                        } else {
-                                            rgb(0x3a3a3a)
-                                        })
-                                        .cursor_pointer()
-                                        .hover(|style| style.bg(rgb(0x4a4a4a)))
-                                        .child(choice.label())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.switch_source(choice, cx);
-                                        }))
-                                }),
-                        )
-                        .child(
-                            div()
-                                .id("login")
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .bg(rgb(0x2f6f3f))
-                                .cursor_pointer()
-                                .hover(|style| style.bg(rgb(0x3f8f4f)))
-                                .child("Sign in")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.sign_in(cx);
-                                })),
-                        )
-                        .child(
-                            div()
-                                .id("logout")
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .bg(rgb(0x7f2f2f))
-                                .cursor_pointer()
-                                .hover(|style| style.bg(rgb(0x9f3f3f)))
-                                .child("Sign out")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(http) = &this.http {
-                                        http.deauthenticate();
-                                        this.status = "signed out".to_owned();
-                                        cx.notify();
-                                    }
-                                })),
-                        ),
-                )
+            self.settings_modal(
+                available.width.as_f32(),
+                available.height.as_f32(),
+                window,
+                cx,
+            )
         } else {
-            div().id("settings-hidden")
+            div().id("settings-hidden").into_any_element()
         };
 
         let body = if self.page == Page::Grid {
@@ -1599,6 +2138,7 @@ impl Root {
         } else {
             self.detail_view(width, viewport_height, cx)
         };
+        let toast = self.toast_banner();
 
         div()
             .id("root")
@@ -1611,8 +2151,7 @@ impl Root {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let key = event.keystroke.key.as_str();
                 if key == "escape" && this.settings_open {
-                    this.settings_open = false;
-                    cx.notify();
+                    this.close_settings(window, cx);
                     return;
                 }
                 if this.page == Page::Detail {
@@ -1657,6 +2196,7 @@ impl Root {
                     let select = event.keystroke.modifiers.shift;
                     let control = event.keystroke.modifiers.control;
                     if let Some(field) = this.active_field_mut(window) {
+                        let mut mutated = false;
                         if control {
                             match key {
                                 "a" => {
@@ -1678,19 +2218,27 @@ impl Root {
                                     if !text.is_empty() {
                                         cx.write_to_clipboard(ClipboardItem::new_string(text));
                                         field.delete_selection();
+                                        mutated = true;
                                     }
                                 }
                                 "v" => {
                                     if let Some(item) = cx.read_from_clipboard() {
                                         if let Some(text) = item.text() {
                                             field.insert(&text);
+                                            mutated = true;
                                         }
                                     }
                                 }
                                 "left" => field.move_word(-1, select),
                                 "right" => field.move_word(1, select),
-                                "backspace" => field.delete_word_back(),
-                                "delete" => field.delete_word_forward(),
+                                "backspace" => {
+                                    field.delete_word_back();
+                                    mutated = true;
+                                }
+                                "delete" => {
+                                    field.delete_word_forward();
+                                    mutated = true;
+                                }
                                 "home" | "end" => {
                                     field.cursor = if key == "home" { 0 } else { field.text.len() };
                                     if !select {
@@ -1701,8 +2249,14 @@ impl Root {
                             }
                         } else {
                             match key {
-                                "backspace" => field.backspace(),
-                                "delete" => field.delete_forward(),
+                                "backspace" => {
+                                    field.backspace();
+                                    mutated = true;
+                                }
+                                "delete" => {
+                                    field.delete_forward();
+                                    mutated = true;
+                                }
                                 "left" => field.move_cursor(-1, select),
                                 "right" => field.move_cursor(1, select),
                                 "home" => {
@@ -1721,6 +2275,9 @@ impl Root {
                             }
                         }
                         cx.notify();
+                        if mutated {
+                            this.schedule_save(cx);
+                        }
                     }
                     return;
                 }
@@ -1736,6 +2293,11 @@ impl Root {
                     .read(cx)
                     .focus_handle(cx)
                     .contains_focused(window, cx)
+                    || this
+                        .paste
+                        .read(cx)
+                        .focus_handle(cx)
+                        .contains_focused(window, cx)
                     || this.key.focus.contains_focused(window, cx)
                 {
                     this.sign_in(cx);
@@ -1744,8 +2306,8 @@ impl Root {
             .child(top)
             .child(status_bar)
             .child(body)
-            .child(settings_backdrop)
             .child(settings)
+            .children(toast)
             .into_any_element()
     }
 
@@ -1928,6 +2490,8 @@ impl Root {
                 .on_click(cx.listener(|this, _, _, cx| {
                     if this.guest_capped {
                         this.settings_open = true;
+                        this.settings_scroll
+                            .set_offset(gpui::point(px(0.0), px(0.0)));
                     } else {
                         this.more_error = None;
                         this.request_more(cx);
@@ -2758,42 +3322,379 @@ impl Root {
             .then_some(&mut self.key)
     }
 
-    fn sign_in(&mut self, cx: &mut Context<Self>) {
-        let Some(kind) = self.source_choice.kind() else {
-            self.status = "fixtures need no sign-in".to_owned();
+    /// Show a transient banner near the top of the window. A new toast
+    /// replaces the previous one and restarts the dismissal timer.
+    fn show_toast(&mut self, text: impl Into<String>, kind: ToastKind, cx: &mut Context<Self>) {
+        let until = Instant::now() + TOAST_LIFETIME;
+        self.toast_gen = self.toast_gen.wrapping_add(1);
+        let generation = self.toast_gen;
+        self.toast = Some(Toast {
+            text: text.into(),
+            kind,
+            until,
+        });
+        let delay = self
+            .toast
+            .as_ref()
+            .map(|toast| toast.until.saturating_duration_since(Instant::now()))
+            .unwrap_or_default();
+        self.toast_timer = Some(cx.spawn(
+            async move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                cx.background_executor().timer(delay).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.toast_gen == generation {
+                        this.toast = None;
+                        cx.notify();
+                    }
+                });
+            },
+        ));
+        cx.notify();
+    }
+
+    /// Parse the Gelbooru paste box and copy `user_id`/`api_key` into the
+    /// masked account fields. The key itself never leaves the paste box or
+    /// the masked field.
+    fn on_paste_changed(&mut self, cx: &mut Context<Self>) {
+        let text = self.paste.read(cx).as_str().trim().to_owned();
+        if text.is_empty() {
+            // Clearing the box right after a successful parse must keep the
+            // confirmation hint; source switches clear `last_parsed_paste`
+            // first so they do clear it.
+            if self.last_parsed_paste.is_empty() {
+                self.paste_hint = None;
+            }
             cx.notify();
             return;
-        };
-        {
-            let mut credentials = self.credentials.lock().unwrap();
-            credentials.user = self.user.read(cx).as_str().to_owned();
-            credentials.key = self.key.text.clone();
         }
-        let http = if let Some(http) = self.http.clone() {
-            http
-        } else {
-            match HttpBooru::new(kind, Arc::clone(&self.credentials)) {
-                Ok(http) => Arc::new(http),
+        match SourceCredentials::from_gelbooru_paste(&text) {
+            Some(credentials) => {
+                let user_changed = self.user.read(cx).as_str() != credentials.user.as_str();
+                if user_changed {
+                    let user = credentials.user.clone();
+                    self.user.update(cx, |state, cx| state.emplace(&user, cx));
+                }
+                if self.key.text != credentials.key {
+                    self.key.set_text(&credentials.key);
+                }
+                self.paste_hint = Some(PasteHint {
+                    text: format!("Parsed user_id {} and API key", credentials.user),
+                    success: true,
+                });
+                if self.last_parsed_paste != text {
+                    self.last_parsed_paste = text;
+                    self.show_toast("Gelbooru API link parsed", ToastKind::Success, cx);
+                }
+                self.schedule_save(cx);
+                // Clear the unmasked paste box once the values are in the
+                // masked fields; the hint above keeps the confirmation.
+                self.paste.update(cx, |state, cx| state.emplace("", cx));
+                cx.notify();
+            }
+            None => {
+                let mentions_fields =
+                    text.contains("api_key") || text.contains("user_id");
+                self.paste_hint = mentions_fields.then(|| PasteHint {
+                    text: "Could not read both user_id and api_key from that text".to_owned(),
+                    success: false,
+                });
+                cx.notify();
+            }
+        }
+    }
+
+    /// Copy the visible account fields into the stored account for the
+    /// current source. Fixtures have no account, and `StoredSettings` maps
+    /// unknown sources to the Gelbooru slot, so they must be skipped.
+    fn capture_account(&mut self, cx: &Context<Self>) {
+        if self.source_choice == SourceChoice::Fixture {
+            return;
+        }
+        let user = self.user.read(cx).as_str().to_owned();
+        let key = self.key.text.clone();
+        let account = self.settings.account_mut(self.source_choice.stored());
+        account.user = user;
+        account.key = key;
+    }
+
+    fn set_account_fields(&mut self, user: &str, key: &str, cx: &mut Context<Self>) {
+        self.user.update(cx, |state, cx| state.emplace(user, cx));
+        self.key.set_text(key);
+    }
+
+    /// Write settings to disk. The toast on failure carries only the I/O
+    /// error, never any credential value.
+    fn persist_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings.source = self.source_choice.stored().to_owned();
+        if let Err(err) = save_settings(&self.settings) {
+            let message = format!("Settings not saved · {err}");
+            self.status = message.clone();
+            self.show_toast(message, ToastKind::Error, cx);
+        }
+    }
+
+    /// Coalesce credential edits into one write roughly 500 ms after typing
+    /// stops.
+    fn schedule_save(&mut self, cx: &mut Context<Self>) {
+        self.save_gen = self.save_gen.wrapping_add(1);
+        let generation = self.save_gen;
+        self.save_timer = Some(cx.spawn(
+            async move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                cx.background_executor().timer(SAVE_DEBOUNCE).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.save_gen != generation {
+                        return;
+                    }
+                    this.capture_account(cx);
+                    this.persist_settings(cx);
+                });
+            },
+        ));
+    }
+
+    fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.settings_open {
+            return;
+        }
+        self.capture_account(cx);
+        self.persist_settings(cx);
+        self.settings_open = false;
+        // Remove focus from the now-hidden account fields so typing cannot
+        // reach the masked key field while the modal is closed.
+        window.blur(cx);
+        cx.notify();
+    }
+
+    /// Restore a stored session once at startup, off the UI thread. Failures
+    /// are informational rather than errors.
+    fn maybe_restore_auth(&mut self, cx: &mut Context<Self>) {
+        if self.source_choice.kind().is_none() {
+            return;
+        }
+        let account = self.settings.account(self.source_choice.stored());
+        if account.user.trim().is_empty() || account.key.trim().is_empty() {
+            return;
+        }
+        self.begin_auth(true, cx);
+    }
+
+    fn begin_auth(&mut self, silent: bool, cx: &mut Context<Self>) {
+        if self.signing_in {
+            return;
+        }
+        let Some(kind) = self.source_choice.kind() else {
+            return;
+        };
+        if !silent {
+            let user = self.user.read(cx).as_str().to_owned();
+            let key = self.key.text.clone();
+            if let Ok(mut credentials) = self.credentials.lock() {
+                credentials.user = user;
+                credentials.key = key;
+                credentials.logged_in = false;
+            }
+        }
+        let http = match self.http.clone() {
+            Some(http) => http,
+            None => match HttpBooru::new(kind, Arc::clone(&self.credentials)) {
+                Ok(http) => {
+                    let http = Arc::new(http);
+                    self.http = Some(http.clone());
+                    http
+                }
                 Err(err) => {
                     self.status = err.to_string();
-                    cx.notify();
+                    self.show_toast(format!("Sign-in failed · {err}"), ToastKind::Error, cx);
                     return;
                 }
-            }
+            },
         };
-        match http.authenticate() {
-            Ok(()) => {
-                self.http = Some(http);
-                // A guest browsing limit and any thumbnails that failed under
-                // it should be retried now that the account is authenticated.
-                self.guest_capped = false;
-                self.more_error = None;
-                self.thumb_failed.clear();
-                self.status = format!("signed in to {}", kind.name());
-            }
-            Err(err) => self.status = format!("Sign-in failed: {err}"),
-        }
+        self.bump_auth_epoch();
+        let generation = self.sign_in_gen;
+        self.sign_in_silent = silent;
+        self.signing_in = true;
+        self.signing_started = Some(Instant::now());
+        self.status = if silent {
+            format!("Restoring {} session…", kind.name())
+        } else {
+            format!("Signing in to {}…", kind.name())
+        };
+        let (tx, rx) = mpsc::channel();
+        self.sign_in_job = Some((generation, rx));
+        std::thread::spawn(move || {
+            let result = http.authenticate().map_err(|err| err.to_string());
+            let _ = tx.send((generation, result));
+        });
+        self.sign_in_timer = Some(cx.spawn(
+            async move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(50))
+                        .await;
+                    let done = this
+                        .update(cx, |this, cx| this.poll_sign_in(cx))
+                        .unwrap_or(true);
+                    if done {
+                        break;
+                    }
+                }
+            },
+        ));
         cx.notify();
+    }
+
+    fn poll_sign_in(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((job_generation, rx)) = self.sign_in_job.take() else {
+            self.signing_in = false;
+            self.signing_started = None;
+            return true;
+        };
+        if job_generation != self.sign_in_gen {
+            self.signing_in = false;
+            self.signing_started = None;
+            return true;
+        }
+        match rx.try_recv() {
+            Ok((generation, result)) => {
+                if generation != self.sign_in_gen {
+                    self.signing_in = false;
+                    self.signing_started = None;
+                    return true;
+                }
+                self.signing_in = false;
+                self.signing_started = None;
+                let silent = self.sign_in_silent;
+                let label = self.source_choice.label();
+                match result {
+                    Ok(()) => {
+                        // A guest browsing limit and thumbnails that failed
+                        // under it should be retried now that the account is
+                        // authenticated.
+                        self.guest_capped = false;
+                        self.more_error = None;
+                        self.thumb_failed.clear();
+                        self.capture_account(cx);
+                        self.status = format!("Signed in to {label}");
+                        self.show_toast(
+                            format!("Signed in to {label}"),
+                            ToastKind::Success,
+                            cx,
+                        );
+                        self.persist_settings(cx);
+                    }
+                    Err(err) => {
+                        // Make sure a failed attempt (or a late success from
+                        // an older attempt) does not leave the source looking
+                        // authenticated.
+                        if let Some(http) = &self.http {
+                            http.deauthenticate();
+                        }
+                        if silent {
+                            // A failed silent restore is not an alarm.
+                            self.status = "Not signed in · sign in".to_owned();
+                            self.show_toast(
+                                format!("Not signed in to {label}"),
+                                ToastKind::Info,
+                                cx,
+                            );
+                        } else {
+                            self.status = format!("Sign-in failed · {err}");
+                            self.show_toast(
+                                format!("Sign-in failed · {err}"),
+                                ToastKind::Error,
+                                cx,
+                            );
+                        }
+                    }
+                }
+                cx.notify();
+                true
+            }
+            Err(TryRecvError::Empty) => {
+                self.sign_in_job = Some((job_generation, rx));
+                // Keep the animated "Signing in…" text moving.
+                cx.notify();
+                false
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.signing_in = false;
+                self.signing_started = None;
+                self.status = "Sign-in failed · the request worker stopped".to_owned();
+                self.show_toast("Sign-in failed · worker stopped", ToastKind::Error, cx);
+                cx.notify();
+                true
+            }
+        }
+    }
+
+    fn sign_in(&mut self, cx: &mut Context<Self>) {
+        if self.signing_in {
+            return;
+        }
+        if self.source_choice.kind().is_none() {
+            self.show_toast("Fixtures need no sign-in", ToastKind::Info, cx);
+            return;
+        }
+        // A failed sign-in keeps the typed values in the fields; the stored
+        // file is only rewritten after success (or by the edit debounce).
+        self.capture_account(cx);
+        self.begin_auth(false, cx);
+    }
+
+    fn sign_out(&mut self, cx: &mut Context<Self>) {
+        let Some(kind) = self.source_choice.kind() else {
+            self.show_toast("Fixtures need no sign-in", ToastKind::Info, cx);
+            return;
+        };
+        // Cancel any in-flight restore/sign-in first.
+        let pending_auth = self.sign_in_job.take();
+        self.sign_in_timer = None;
+        self.signing_in = false;
+        self.signing_started = None;
+        self.bump_auth_epoch();
+        if let Some(http) = &self.http {
+            http.deauthenticate();
+        }
+        // Gelbooru attaches user_id/api_key whenever they are present, so the
+        // shared credentials must be cleared too, not just the login flag.
+        if let Ok(mut credentials) = self.credentials.lock() {
+            credentials.user.clear();
+            credentials.key.clear();
+            credentials.logged_in = false;
+        }
+        *self.settings.account_mut(self.source_choice.stored()) = StoredAccount::default();
+        self.set_account_fields("", "", cx);
+        self.paste.update(cx, |state, cx| state.emplace("", cx));
+        self.paste_hint = None;
+        self.last_parsed_paste.clear();
+        self.status = format!("Signed out of {}", kind.name());
+        self.show_toast(
+            format!("Signed out of {}", kind.name()),
+            ToastKind::Info,
+            cx,
+        );
+        self.persist_settings(cx);
+        // A worker that was already authenticating still finishes; wait for
+        // its result and clear whatever session it established. The epoch
+        // check keeps a newer sign-in from being clobbered.
+        if let Some((_, rx)) = pending_auth {
+            if let Some(http) = self.http.clone() {
+                let sign_out_epoch = self.auth_epoch.load(Ordering::SeqCst);
+                let epoch = Arc::clone(&self.auth_epoch);
+                std::thread::spawn(move || {
+                    let _ = rx.recv();
+                    if epoch.load(Ordering::SeqCst) == sign_out_epoch {
+                        http.deauthenticate();
+                    }
+                });
+            }
+        }
+    }
+
+    /// Bump both the UI generation and its cross-thread mirror.
+    fn bump_auth_epoch(&mut self) {
+        self.sign_in_gen = self.sign_in_gen.wrapping_add(1);
+        self.auth_epoch.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -2872,6 +3773,7 @@ impl EntityInputHandler for Root {
         let end = utf16_to_utf8_offset(&field.text, end);
         field.replace(start..end, text);
         cx.notify();
+        self.schedule_save(cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -2898,6 +3800,7 @@ impl EntityInputHandler for Root {
         field.replace(start..end, new_text);
         field.marked = Some(field.cursor - new_text.len()..field.cursor);
         cx.notify();
+        self.schedule_save(cx);
     }
 
     fn set_selected_text_range(
