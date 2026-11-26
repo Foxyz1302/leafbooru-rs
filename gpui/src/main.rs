@@ -62,7 +62,7 @@ fn spinner(id: &'static str, size: f32, color: gpui::Rgba) -> gpui::AnyElement {
             id,
             Animation::new(millis(900))
                 .repeat_synced()
-                .with_max_fps(20.),
+                .with_max_fps(60.),
             |icon, delta| {
                 // Draw-only rotation: layout and hitbox stay put.
                 icon.with_transformation(Transformation::rotate(radians(360.0 * delta)))
@@ -107,7 +107,7 @@ fn grid_progress_bar(reduce_motion: bool) -> gpui::AnyElement {
                 "grid-progress-runner-anim",
                 Animation::new(millis(1100))
                     .repeat_synced()
-                    .with_max_fps(20.),
+                    .with_max_fps(60.),
                 |runner, delta| {
                     // The head grows toward the middle of the bar, then
                     // shrinks again as it reaches the far edge.
