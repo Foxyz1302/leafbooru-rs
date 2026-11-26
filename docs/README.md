@@ -12,6 +12,7 @@ Start here. These files compress the full context, decisions and research so a n
 8. `AGENT-WORK-REVIEW.md` — full independent audit of the previous port attempt.
 9. `07-UX-AUDIT.md` — GPUI shell vs Flutter UX/UI gap audit and gpui_ce_elements 0.3 widget inventory.
 10. `08-ANIMATION-AUDIT.md` — gpui-ce motion API, what is animated, what must not be, and the reduce-motion policy.
+11. `09-ANDROID-VIABILITY.md` — Android research: gpui-ce 0.3 constraints, stack comparison, mpv-engine fork options, recommended Compose+core path and kill criteria.
 
 ## One-paragraph summary
 
