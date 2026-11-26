@@ -2081,6 +2081,40 @@ impl Root {
                     .child("Search")
                     .on_click(cx.listener(|this, _, _, cx| this.do_search(cx))),
             )
+            .child({
+                let source = self.source_choice.label();
+                let (text, color) = match self.source_choice {
+                    SourceChoice::Fixture => {
+                        (format!("{source} · offline"), rgb(0x888888))
+                    }
+                    _ if self.signing_in => {
+                        (format!("{source} · signing in…"), rgb(0x60a5fa))
+                    }
+                    _ if self
+                        .http
+                        .as_ref()
+                        .is_some_and(|http| http.is_authenticated()) =>
+                    {
+                        (format!("{source} · signed in"), rgb(0x4ade80))
+                    }
+                    _ => (format!("{source} · not signed in"), rgb(0xf59e0b)),
+                };
+                div()
+                    .id("source-badge")
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(rgb(0x2a2a2a))
+                    .text_sm()
+                    .text_color(color)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(0x3a3a3a)))
+                    .child(text)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.settings_open = true;
+                        cx.notify();
+                    }))
+            })
             .child(
                 div()
                     .id("settings-toggle")

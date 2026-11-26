@@ -774,12 +774,20 @@ impl BooruSource for HttpBooru {
             .ok_or_else(|| CoreError::Source("no media URL for post".to_owned()))?;
         let response = self.send_retrying("media", || {
             let mut request = self.client.get(&entry.url);
-            if self.kind == BooruKind::Sankaku {
-                request = request
-                    .header("api-version", "2")
-                    .header("Referer", "https://www.sankakucomplex.com/");
-                if let Ok(Some(token)) = self.token.lock().as_deref() {
-                    request = request.bearer_auth(token);
+            match self.kind {
+                BooruKind::Sankaku => {
+                    request = request
+                        .header("api-version", "2")
+                        .header("Referer", "https://www.sankakucomplex.com/");
+                    if let Ok(Some(token)) = self.token.lock().as_deref() {
+                        request = request.bearer_auth(token);
+                    }
+                }
+                BooruKind::Gelbooru => {
+                    // The CDN 302s to an HTML page without a same-site
+                    // Referer; the app then "fetches" HTML and fails to
+                    // decode it. Flutter sends exactly this header too.
+                    request = request.header("Referer", "https://gelbooru.com/");
                 }
             }
             request
