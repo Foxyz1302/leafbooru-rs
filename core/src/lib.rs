@@ -130,17 +130,17 @@ mod tests {
     fn app_state_search_more_and_selection() {
         let mut s = state();
         s.search("synthetic").unwrap();
-        assert_eq!(s.post_count(), 24);
+        assert_eq!(s.post_count(), 20);
         assert!(s.has_more());
         s.load_more().unwrap();
-        assert_eq!(s.post_count(), 48);
+        assert_eq!(s.post_count(), 40);
         assert_eq!(s.page(), 1);
         s.select(Some(3));
         assert_eq!(s.selected_post().unwrap().id, s.posts()[3].id);
         s.select(Some(usize::MAX));
         assert_eq!(s.selected_index(), None);
         s.search("").unwrap();
-        assert_eq!(s.post_count(), 24);
+        assert_eq!(s.post_count(), 20);
     }
 
     #[test]

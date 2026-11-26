@@ -34,7 +34,7 @@ impl AppState {
             has_more: false,
             selected: None,
             last_error: None,
-            limit: 24,
+            limit: 20,
             next_cursor: None,
         }
     }

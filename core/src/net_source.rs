@@ -82,7 +82,6 @@ pub struct HttpBooru {
     token: Arc<Mutex<Option<String>>>,
     media_urls: Arc<Mutex<HashMap<(PostId, MediaVariant), MediaUrl>>>,
     client: reqwest::blocking::Client,
-    limit: u32,
 }
 
 impl HttpBooru {
@@ -97,7 +96,6 @@ impl HttpBooru {
             token: Arc::new(Mutex::new(None)),
             media_urls: Arc::new(Mutex::new(HashMap::new())),
             client,
-            limit: 20,
         })
     }
 
@@ -183,9 +181,9 @@ impl HttpBooru {
         }
     }
 
-    /// Send a request, retrying transient failures (408/429/5xx and network
-    /// errors) twice with a short backoff. Sankaku answers some browsing-limit
-    /// and throttling conditions with 408, so a single retry often recovers.
+    /// Send a request, retrying transient failures (429/5xx and network errors)
+    /// twice with a short backoff. A 408 on this API usually means the guest
+    /// browsing limit, which retrying cannot fix, so surface it immediately.
     fn send_retrying(
         &self,
         label: &str,
@@ -197,11 +195,20 @@ impl HttpBooru {
             match build().send() {
                 Ok(response) => {
                     let status = response.status();
-                    let retryable = matches!(status.as_u16(), 408 | 429)
-                        || status.is_server_error();
                     if status.is_success() {
                         return Ok(response);
                     }
+                    if let Some(limit) = browsing_limit(&response) {
+                        return Err(CoreError::Source(format!(
+                            "browsing limit reached ({limit} posts)"
+                        )));
+                    }
+                    if status.as_u16() == 408 {
+                        return Err(CoreError::Source(format!(
+                            "{label} rejected: HTTP 408 (possible browsing limit)"
+                        )));
+                    }
+                    let retryable = status.as_u16() == 429 || status.is_server_error();
                     if retryable && attempt < BACKOFF_MS.len() {
                         std::thread::sleep(std::time::Duration::from_millis(
                             BACKOFF_MS[attempt],
@@ -233,7 +240,7 @@ impl HttpBooru {
                     ("s".to_owned(), "post".to_owned()),
                     ("q".to_owned(), "index".to_owned()),
                     ("tags".to_owned(), query.tags.clone()),
-                    ("limit".to_owned(), self.limit.to_string()),
+                    ("limit".to_owned(), query.limit.to_string()),
                     ("pid".to_owned(), query.page.to_string()),
                     ("json".to_owned(), "1".to_owned()),
                 ];
@@ -252,7 +259,7 @@ impl HttpBooru {
                 // without `next` every page returns the same first batch.
                 let mut params = vec![
                     ("tags".to_owned(), query.tags.clone()),
-                    ("limit".to_owned(), self.limit.to_string()),
+                    ("limit".to_owned(), query.limit.to_string()),
                     ("page".to_owned(), query.page.to_string()),
                     ("lang".to_owned(), "en".to_owned()),
                 ];
@@ -338,6 +345,14 @@ fn sankaku_next(value: &Value) -> Option<String> {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
+}
+
+fn browsing_limit(response: &reqwest::blocking::Response) -> Option<u32> {
+    response
+        .headers()
+        .get("browsing-limit-post")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse().ok())
 }
 
 fn extension_from_content_type(value: &str) -> &'static str {
@@ -971,7 +986,7 @@ mod tests {
         assert!(params.iter().any(|(k, v)| k == "next" && v == "cursor-value"));
         assert_eq!(BooruKind::Gelbooru.initial_page(), 0);
         assert_eq!(BooruKind::Sankaku.initial_page(), 1);
-        assert_eq!(SearchQuery::new("x").limit, 24);
+        assert_eq!(SearchQuery::new("x").limit, 20);
     }
 
     #[test]

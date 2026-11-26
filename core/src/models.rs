@@ -117,7 +117,7 @@ impl SearchQuery {
         Self {
             tags: tags.into(),
             page: 0,
-            limit: 24,
+            limit: 20,
             cursor: None,
         }
     }
