@@ -24,7 +24,7 @@ Measured against the current Flutter leafbooru on the same machine/content where
 - **App:** leafbooru — the real product and its core flows, not a generic demo.
 - **First proof:** a desktop vertical slice — search, virtualized waterfall thumbnail grid, detail view, one mpv video, settings/source.
 - **Platform order:** desktop Linux first, then Windows; Android is phase two.
-- **Content:** synthetic fixtures only. Never open, decode, describe or screenshot real booru media.
+- **Content:** default to synthetic fixtures. The user explicitly permits real Sankaku testing with `rating:s` (safe) only. Never open, describe or screenshot adult media; do not log credentials.
 - **The port is a test:** if no candidate clearly beats the Flutter baseline on the metrics that matter, stop and reassess.
 
 ## Open

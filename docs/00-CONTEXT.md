@@ -95,7 +95,7 @@ The media-kit fork is strong evidence that Flutter **can** do good Android video
 - Use `CARGO_TARGET_DIR=/home/foxyz/opencode-probe-target` (already ~3.5–16 GB of compiled deps) for all cargo commands. `/home` has ~24 GB free.
 - Xvfb limitations: `khronos-egl` panics at `lib.rs:1779`; mpv GBM export fails (`gbm_bo_create ... AR24/XR24`). Real display (DISPLAY=:0 / Wayland) is required for meaningful visual/media checks; Xvfb is only for smoke tests.
 - `leafbooru-rs` is **not a git repo**; traceability is by content hash. Consider `git init` before substantial new work.
-- Real booru media must never be opened, decoded, described or screenshotted; use synthetic fixtures. The vast majority of leafbooru content is adult.
+- Real booru media: default to synthetic fixtures. The user permits real Sankaku testing with `rating:s` (safe) only; never open or describe adult media; never log credentials.
 
 ## Important corrections from the user
 

@@ -10,6 +10,7 @@ Start here. These files compress the full context, decisions and research so a n
 6. `04-AGENT-HANDOFF.md` — mandate and rules for the agent taking over and fixing.
 7. `05-AUDIT-AND-MEDIA-KIT.md` — audit summary and the user's media_kit fork findings.
 8. `AGENT-WORK-REVIEW.md` — full independent audit of the previous port attempt.
+9. `07-UX-AUDIT.md` — GPUI shell vs Flutter UX/UI gap audit and gpui_ce_elements 0.3 widget inventory.
 
 ## One-paragraph summary
 
@@ -17,7 +18,7 @@ The user wants a Rust foundation for a portfolio of ~11 media-heavy apps, but th
 
 ## Non-negotiables
 
-- Real booru media never enters the conversation; synthetic fixtures only.
+- Default to synthetic fixtures. Real Sankaku testing is allowed with `rating:s` (safe) only; no adult media, no credentials in logs.
 - No builds into `/mnt/torrents`; use `CARGO_TARGET_DIR=/home/foxyz/opencode-probe-target`.
 - `cargo check` first; no serial/piped long builds; no `cat >>`/heredocs.
 - Verify with screenshots/measurements on a real display; Xvfb is not proof.
