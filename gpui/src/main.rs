@@ -48,6 +48,20 @@ fn status_has_error(status: &str) -> bool {
         || status.contains("not saved")
 }
 
+/// Working resolution for UI-thread software video rendering. Keeps aspect,
+/// never upscales, caps at 1080p-ish.
+fn software_render_size(width: u32, height: u32) -> (u32, u32) {
+    const MAX_WIDTH: f32 = 1920.0;
+    const MAX_HEIGHT: f32 = 1080.0;
+    let width = width.max(1) as f32;
+    let height = height.max(1) as f32;
+    let scale = (MAX_WIDTH / width).min(MAX_HEIGHT / height).min(1.0);
+    (
+        ((width * scale).round() as u32).max(1),
+        ((height * scale).round() as u32).max(1),
+    )
+}
+
 fn friendly_more_error(error: &str) -> String {
     if error.contains("browsing limit")
         || error.contains("HTTP 408")
@@ -587,12 +601,16 @@ struct VideoSession {
     engine: Arc<Engine>,
     mode: VideoMode,
     source: Option<SurfaceSource>,
+    /// Decoded video size in pixels; the software texture matches it.
     size: (u32, u32),
+    /// GPU texture reused for every software-rendered frame.
+    texture: Option<wgpu::Texture>,
     importer: Option<DmaBufImporter>,
     started: Instant,
-    fallback: Option<PathBuf>,
+    /// Prepared media file, reused when falling back from export to software.
+    path: PathBuf,
+    /// Software frames presented, also drives the periodic status line.
     frame_no: u64,
-    tick: u64,
     buffer: Vec<u8>,
 }
 
@@ -1382,11 +1400,11 @@ impl Root {
             mode: VideoMode::Export,
             source: None,
             size: (width.max(1), height.max(1)),
+            texture: None,
             importer: None,
             started: Instant::now(),
-            fallback: None,
+            path,
             frame_no: 0,
-            tick: 0,
             buffer: Vec::new(),
         });
         self.spawn_video_timer(cx);
@@ -1399,6 +1417,9 @@ impl Root {
         height: u32,
         cx: &mut Context<Self>,
     ) {
+        // mpv's software renderer and the CPU→GPU upload run on the UI thread;
+        // cap the working resolution so 4K sources stay affordable.
+        let (width, height) = software_render_size(width, height);
         let engine = match Engine::video().build() {
             Ok(engine) => Arc::new(engine),
             Err(err) => {
@@ -1418,15 +1439,18 @@ impl Root {
             mode: VideoMode::Software,
             source: None,
             size: (width.max(1), height.max(1)),
+            texture: None,
             importer: None,
             started: Instant::now(),
-            fallback: None,
+            path,
             frame_no: 0,
-            tick: 0,
             buffer: Vec::new(),
         });
         self.spawn_video_timer(cx);
-        self.status = "export frames unavailable · software readback".to_owned();
+        self.status = format!(
+            "software readback · {}x{} · starting…",
+            width, height
+        );
     }
 
     fn poll_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1448,18 +1472,11 @@ impl Root {
         }
         if video.mode == VideoMode::Export && video.source.is_none() {
             if video.started.elapsed().as_secs() >= 2 {
+                let path = video.path.clone();
+                let (width, height) = video.size;
                 self.forced_software = true;
                 self.video = None;
-                if let Some(post) = self
-                    .detail
-                    .and_then(|index| self.state.posts().get(index))
-                {
-                    let id = post.id;
-                    if let Ok(path) = self.state.video_path(id) {
-                        let (w, h) = (post.width, post.height);
-                        self.start_software_video(path, w, h, cx);
-                    }
-                }
+                self.start_software_video(path, width, height, cx);
                 return;
             }
             let Some(frame) = video.engine.acquire_frame().ok().flatten() else {
@@ -1526,11 +1543,37 @@ impl Root {
                 size: gpui::size(gpui::DevicePixels(width as i32), gpui::DevicePixels(height as i32)),
             });
         } else if video.mode == VideoMode::Software {
-            video.tick += 1;
-            if video.tick % 24 != 0 {
+            let (width, height) = video.size;
+            if width == 0 || height == 0 {
                 return;
             }
-            let (width, height) = video.size;
+            let Some(context) = WgpuContextHandle::from_window(window) else {
+                return;
+            };
+            let recreate = video.texture.as_ref().is_none_or(|texture| {
+                texture.width() != width || texture.height() != height
+            });
+            if recreate {
+                video.texture = Some(context.device().create_texture(&wgpu::TextureDescriptor {
+                    label: Some("leafbooru-software-video"),
+                    size: wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    // GPUI-ce presents to UNORM swapchain targets and its surface
+                    // shader samples raw values (no sRGB decode), which is also
+                    // what the dmabuf import path uses. An *Srgb texture would be
+                    // decoded by the sampler and render the video too dark.
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                }));
+            }
             if let Err(err) = video.engine.render_sw(width as i32, height as i32, &mut video.buffer) {
                 self.status = format!("mpv software render failed: {err}");
                 return;
@@ -1538,21 +1581,39 @@ impl Root {
             if video.buffer.len() != width as usize * height as usize * 4 {
                 return;
             }
-            let image = image::RgbaImage::from_raw(width, height, video.buffer.clone());
-            if let Some(image) = image {
-                video.frame_no += 1;
-                let path = std::env::temp_dir()
-                    .join(format!("leafbooru-gpui-video-{}-{}.png", std::process::id(), video.frame_no));
-                if image.save(&path).is_ok() {
-                    if let Some(old) = video.fallback.take() {
-                        ImageSource::from(old).remove_asset(cx);
-                    }
-                    video.fallback = Some(path);
-                    self.status = format!(
-                        "export frames unavailable · software frames: {}",
-                        video.frame_no
-                    );
-                }
+            let texture = video.texture.as_ref().expect("software texture was just created");
+            // Single-buffered on purpose: the write is queued on the same
+            // device queue GPUI submits on, so a render pass samples either
+            // the whole previous frame or the whole new one, never a tear.
+            context.queue().write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &video.buffer,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(width * 4),
+                    rows_per_image: Some(height),
+                },
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            video.frame_no += 1;
+            video.source = Some(SurfaceSource::Texture {
+                texture: Arc::new(texture.clone()) as Arc<dyn Any + Send + Sync>,
+                size: gpui::size(
+                    gpui::DevicePixels(width as i32),
+                    gpui::DevicePixels(height as i32),
+                ),
+            });
+            if video.frame_no % 24 == 0 {
+                self.status = format!("software readback · {} frames", video.frame_no);
             }
         }
     }
@@ -2956,22 +3017,6 @@ impl Root {
                         .into_any_element(),
                     None => element.into_any_element(),
                 }
-            } else if let Some(path) = video.and_then(|video| video.fallback.clone()) {
-                div()
-                    .id("video-fallback")
-                    .size_full()
-                    .child(
-                        img(path.clone())
-                            .id(("video-poster", post.id))
-                            .size_full()
-                            .object_fit(ObjectFit::Contain),
-                    )
-                    .with_animation(
-                        detail_media_animation_id(post.id, &path),
-                        Animation::new(millis(200)).with_easing(ease_out_quint()),
-                        |element, delta| element.opacity(delta),
-                    )
-                    .into_any_element()
             } else {
                 div()
                     .id("video-loading")

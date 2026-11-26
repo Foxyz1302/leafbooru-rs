@@ -142,7 +142,9 @@ impl AppState {
 
     fn key(&self, id: PostId, variant: MediaVariant, extension: &str) -> String {
         format!(
-            "v3/{}/{}/{}.{}",
+            // v4: animated posts now fetch the original file, and a cached
+            // v3 static sample would shadow it for the same key.
+            "v4/{}/{}/{}.{}",
             self.source.id(),
             variant.key_segment(),
             id,

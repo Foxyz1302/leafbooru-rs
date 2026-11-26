@@ -319,11 +319,7 @@ impl HttpBooru {
                     },
                 );
             }
-            let full = if post.is_video() {
-                post.file_url.as_ref().or(post.sample_url.as_ref())
-            } else {
-                post.sample_url.as_ref().or(post.file_url.as_ref())
-            };
+            let full = full_media_url(post);
             if let Some(url) = full {
                 urls.insert(
                     (post.id, MediaVariant::Full),
@@ -457,6 +453,19 @@ fn is_video_extension(ext: &str) -> bool {
         ext.to_ascii_lowercase().as_str(),
         "mp4" | "webm" | "m4v" | "mov"
     )
+}
+
+/// URL for the detail ("full") variant. Animated formats must use the
+/// original `file_url`: sources serve a static resized `sample_url` (often
+/// JPEG), and a static sample can never animate. Everything else prefers the
+/// cheaper sample.
+fn full_media_url(post: &Post) -> Option<&String> {
+    let animated = matches!(post.extension.as_deref(), Some("gif") | Some("webp"));
+    if post.is_video() || animated {
+        post.file_url.as_ref().or(post.sample_url.as_ref())
+    } else {
+        post.sample_url.as_ref().or(post.file_url.as_ref())
+    }
 }
 
 /// Classify a post from its reported type/extension or, failing that, the
@@ -1135,6 +1144,42 @@ mod tests {
             "file_url": "https://example.invalid/pic.png?x=1"
         }));
         assert!(!still.is_video());
+    }
+
+    #[test]
+    fn animated_posts_use_the_original_file_for_full() {
+        let gif = parse_sankaku_post(&serde_json::json!({
+            "id": "g1",
+            "file_url": "https://example.invalid/animated.gif",
+            "sample_url": "https://example.invalid/sample.jpg",
+            "file_ext": "gif"
+        }));
+        assert_eq!(
+            full_media_url(&gif).map(String::as_str),
+            Some("https://example.invalid/animated.gif")
+        );
+
+        let still = parse_sankaku_post(&serde_json::json!({
+            "id": "s1",
+            "file_url": "https://example.invalid/original.png",
+            "sample_url": "https://example.invalid/sample.jpg",
+            "file_ext": "png"
+        }));
+        assert_eq!(
+            full_media_url(&still).map(String::as_str),
+            Some("https://example.invalid/sample.jpg")
+        );
+
+        let video = parse_sankaku_post(&serde_json::json!({
+            "id": "v1",
+            "file_url": "https://example.invalid/clip.mp4",
+            "sample_url": "https://example.invalid/poster.jpg",
+            "file_ext": "mp4"
+        }));
+        assert_eq!(
+            full_media_url(&video).map(String::as_str),
+            Some("https://example.invalid/clip.mp4")
+        );
     }
 
     #[test]
