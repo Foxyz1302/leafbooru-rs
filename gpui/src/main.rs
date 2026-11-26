@@ -10,12 +10,12 @@ use std::time::{Duration, Instant};
 use std::ops::Range;
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle,
-    Focusable as _, ImageSource, IntoElement, KeyDownEvent, ObjectFit, Pixels, Point, Render,
-    ScrollHandle,
-    Subscription, SurfaceSource, Task,
-    UTF16Selection, Window, WindowOptions, canvas, div, img, prelude::*, px, rgb, rgba, surface,
-    utf16_to_utf8_offset, utf8_to_utf16_offset,
+    Animation, AnimationExt, App, Bounds, ClipboardItem, Context, ElementInputHandler,
+    EntityInputHandler, FocusHandle, Focusable as _, ImageSource, IntoElement, KeyDownEvent,
+    ObjectFit, Pixels, Point, Render, ScrollHandle, SpringAnimation, Subscription, SurfaceSource,
+    Task,
+    UTF16Selection, Window, WindowOptions, canvas, div, ease_out_quint, img, millis,
+    prelude::*, px, rgb, rgba, spring, surface, utf16_to_utf8_offset, utf8_to_utf16_offset,
 };
 use gpui_ce_elements::editable_text::{
     EditableTextState, StringStorage, TextChanged,
@@ -39,6 +39,14 @@ const THUMBNAIL_LIMIT: usize = 80;
 const THUMB_WORKERS: usize = 4;
 const TOAST_LIFETIME: Duration = Duration::from_millis(3000);
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+
+fn status_has_error(status: &str) -> bool {
+    status.contains("failed")
+        || status.contains("unavailable")
+        || status.contains("rejected")
+        || status.contains("error")
+        || status.contains("not saved")
+}
 
 fn friendly_more_error(error: &str) -> String {
     if error.contains("browsing limit")
@@ -133,6 +141,18 @@ fn log_thumb_error(source: &str, source_id: &str, error: &str) {
     {
         let _ = writeln!(file, "{source} post {source_id}: {error}");
     }
+}
+
+/// Stable animation id for full media. The path is hashed so a retry of the
+/// same post fades in again instead of reusing the previous animation phase.
+fn detail_media_animation_id(post_id: PostId, path: &std::path::Path) -> gpui::ElementId {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut hasher);
+    gpui::ElementId::NamedInteger(
+        "detail-media".into(),
+        post_id ^ hasher.finish().rotate_left(17),
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -638,6 +658,9 @@ struct Root {
     status: String,
     settings: StoredSettings,
     settings_open: bool,
+    /// Bumped each time the settings modal opens so its entrance animation
+    /// restarts instead of reusing the previous element's phase.
+    settings_gen: u64,
     settings_scroll: ScrollHandle,
     /// Gelbooru-only unmasked paste box; parsed into the account fields.
     paste: gpui::Entity<EditableTextState>,
@@ -660,6 +683,8 @@ struct Root {
     save_timer: Option<Task<()>>,
     save_gen: u64,
     chrome: bool,
+    /// Bottom facts/tags sheet on the detail page. Reset to closed per post.
+    sheet_open: bool,
     options_open: bool,
     hwdec: String,
     forced_software: bool,
@@ -836,7 +861,9 @@ impl Root {
             search_gen: 0,
             status,
             settings_open: false,
+            settings_gen: 0,
             chrome: true,
+            sheet_open: false,
             options_open: false,
             hwdec: "default".to_owned(),
             forced_software: false,
@@ -1242,6 +1269,7 @@ impl Root {
         self.detail = Some(index);
         self.forced_software = false;
         self.chrome = true;
+        self.sheet_open = false;
         self.options_open = false;
         self.reset_detail_media();
         cx.notify();
@@ -1618,6 +1646,21 @@ impl Root {
             ToastKind::Error => (rgb(0x3b1d1d), rgb(0xef4444), rgb(0xfecaca)),
             ToastKind::Info => (rgb(0x2b2b2b), rgb(0x666666), rgb(0xdddddd)),
         };
+        let card = div()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .bg(background)
+            .border_1()
+            .border_color(border)
+            .text_sm()
+            .text_color(text)
+            .child(toast.text.clone())
+            .with_animation(
+                ("toast-enter", self.toast_gen),
+                Animation::new(millis(180)).with_easing(ease_out_quint()),
+                |card, delta| card.opacity(delta).mt(px(-6.0 * (1.0 - delta))),
+            );
         Some(
             div()
                 .id("toast")
@@ -1627,18 +1670,7 @@ impl Root {
                 .right_0()
                 .flex()
                 .justify_center()
-                .child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .rounded_md()
-                        .bg(background)
-                        .border_1()
-                        .border_color(border)
-                        .text_sm()
-                        .text_color(text)
-                        .child(toast.text.clone()),
-                )
+                .child(card)
                 .into_any_element(),
         )
     }
@@ -2018,7 +2050,16 @@ impl Root {
             .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
             .child(header)
             .child(content)
-            .child(footer);
+            .child(footer)
+            .with_animation(
+                ("settings-card", self.settings_gen),
+                Animation::new(millis(170)).with_easing(ease_out_quint()),
+                |card, delta| {
+                    // GPUI divs have no scale transform, so the entrance is a
+                    // short fade plus an 8 px rise instead of a scale.
+                    card.opacity(delta).mt(px(8.0 * (1.0 - delta)))
+                },
+            );
 
         div()
             .id("settings-backdrop")
@@ -2037,124 +2078,141 @@ impl Root {
 
     fn render_root(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let available = window.viewport_size();
-        let width = (available.width.as_f32() - 24.0).max(120.0);
-        let viewport_height = (available.height.as_f32() - 120.0).max(120.0);
-        self.update_thumbnails(width, viewport_height, cx);
+        let window_width = available.width.as_f32();
+        let window_height = available.height.as_f32();
+        let width = (window_width - 24.0).max(120.0);
+        let viewport_height = (window_height - 120.0).max(120.0);
+        let detail_mode = self.page == Page::Detail;
+        if !detail_mode {
+            self.update_thumbnails(width, viewport_height, cx);
+        }
         self.poll_video(window, cx);
 
-        let top = div()
-            .id("top")
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_3()
-            .py_2()
-            .bg(rgb(0x1b1b1b))
-            .child(div().text_xl().font_weight(gpui::FontWeight::BOLD).child("Leafbooru"))
-            .child(
-                text_input("query")
-                    .state(self.query.downgrade())
-                    .placeholder("Search tags…")
-                    .placeholder_color(rgb(0x888888))
-                    .caret_color(gpui::rgb_to_hsla(rgb(0xdddddd)))
-                    .caret_blink_interval_500ms()
-                    .w(px(360.0))
-                    .h(px(30.0))
-                    .min_h_auto()
-                    .max_h_auto()
-                    .whitespace_nowrap()
-                    .px_2()
-                    .rounded_md()
-                    .bg(rgb(0x2a2a2a))
-                    .border_1()
-                    .border_color(rgb(0x555555)),
+        let top = if detail_mode {
+            None
+        } else {
+            Some(
+                div()
+                    .id("top")
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .bg(rgb(0x1b1b1b))
+                    .child(div().text_xl().font_weight(gpui::FontWeight::BOLD).child("Leafbooru"))
+                    .child(
+                        text_input("query")
+                            .state(self.query.downgrade())
+                            .placeholder("Search tags…")
+                            .placeholder_color(rgb(0x888888))
+                            .caret_color(gpui::rgb_to_hsla(rgb(0xdddddd)))
+                            .caret_blink_interval_500ms()
+                            .w(px(360.0))
+                            .h(px(30.0))
+                            .min_h_auto()
+                            .max_h_auto()
+                            .whitespace_nowrap()
+                            .px_2()
+                            .rounded_md()
+                            .bg(rgb(0x2a2a2a))
+                            .border_1()
+                            .border_color(rgb(0x555555)),
+                    )
+                    .child(
+                        div()
+                            .id("search-button")
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(0x2563eb))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(0x3b82f6)))
+                            .child("Search")
+                            .on_click(cx.listener(|this, _, _, cx| this.do_search(cx))),
+                    )
+                    .child({
+                        let source = self.source_choice.label();
+                        let (text, color) = match self.source_choice {
+                            SourceChoice::Fixture => {
+                                (format!("{source} · offline"), rgb(0x888888))
+                            }
+                            _ if self.signing_in => {
+                                (format!("{source} · signing in…"), rgb(0x60a5fa))
+                            }
+                            _ if self
+                                .http
+                                .as_ref()
+                                .is_some_and(|http| http.is_authenticated()) =>
+                            {
+                                (format!("{source} · signed in"), rgb(0x4ade80))
+                            }
+                            _ => (format!("{source} · not signed in"), rgb(0xf59e0b)),
+                        };
+                        div()
+                            .id("source-badge")
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(0x2a2a2a))
+                            .text_sm()
+                            .text_color(color)
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(0x3a3a3a)))
+                            .child(text)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings_open = true;
+                                this.settings_gen = this.settings_gen.wrapping_add(1);
+                                cx.notify();
+                            }))
+                    })
+                    .child(
+                        div()
+                            .id("settings-toggle")
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(0x333333))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(0x4a4a4a)))
+                            .child("Settings")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.settings_open {
+                                    this.close_settings(window, cx);
+                                } else {
+                                    this.settings_open = true;
+                                    this.settings_gen = this.settings_gen.wrapping_add(1);
+                                    this.settings_scroll
+                                        .set_offset(gpui::point(px(0.0), px(0.0)));
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                        .into_any_element(),
             )
-            .child(
-                div()
-                    .id("search-button")
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(rgb(0x2563eb))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(0x3b82f6)))
-                    .child("Search")
-                    .on_click(cx.listener(|this, _, _, cx| this.do_search(cx))),
-            )
-            .child({
-                let source = self.source_choice.label();
-                let (text, color) = match self.source_choice {
-                    SourceChoice::Fixture => {
-                        (format!("{source} · offline"), rgb(0x888888))
-                    }
-                    _ if self.signing_in => {
-                        (format!("{source} · signing in…"), rgb(0x60a5fa))
-                    }
-                    _ if self
-                        .http
-                        .as_ref()
-                        .is_some_and(|http| http.is_authenticated()) =>
-                    {
-                        (format!("{source} · signed in"), rgb(0x4ade80))
-                    }
-                    _ => (format!("{source} · not signed in"), rgb(0xf59e0b)),
-                };
-                div()
-                    .id("source-badge")
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(rgb(0x2a2a2a))
-                    .text_sm()
-                    .text_color(color)
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(0x3a3a3a)))
-                    .child(text)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.settings_open = true;
-                        cx.notify();
-                    }))
-            })
-            .child(
-                div()
-                    .id("settings-toggle")
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(rgb(0x333333))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(0x4a4a4a)))
-                    .child("Settings")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if this.settings_open {
-                            this.close_settings(window, cx);
-                        } else {
-                            this.settings_open = true;
-                            this.settings_scroll
-                                .set_offset(gpui::point(px(0.0), px(0.0)));
-                            cx.notify();
-                        }
-                    })),
-            );
+        };
 
-        let status_is_error = self.status.contains("failed")
-            || self.status.contains("unavailable")
-            || self.status.contains("rejected")
-            || self.status.contains("error")
-            || self.status.contains("not saved");
-        let status_bar = div()
-            .id("status-bar")
-            .w_full()
-            .px_3()
-            .py_1()
-            .bg(rgb(0x181818))
-            .text_sm()
-            .text_color(if status_is_error {
-                rgb(0xf87171)
-            } else {
-                rgb(0xaaaaaa)
-            })
-            .child(self.status.clone());
+        let status_is_error = status_has_error(&self.status);
+        let status_bar = if detail_mode {
+            None
+        } else {
+            Some(
+                div()
+                    .id("status-bar")
+                    .w_full()
+                    .px_3()
+                    .py_1()
+                    .bg(rgb(0x181818))
+                    .text_sm()
+                    .text_color(if status_is_error {
+                        rgb(0xf87171)
+                    } else {
+                        rgb(0xaaaaaa)
+                    })
+                    .child(self.status.clone())
+                    .into_any_element(),
+            )
+        };
 
         let settings = if self.settings_open {
             self.settings_modal(
@@ -2167,182 +2225,201 @@ impl Root {
             div().id("settings-hidden").into_any_element()
         };
 
-        let body = if self.page == Page::Grid {
-            self.grid_view(width, viewport_height, cx)
+        let body = if detail_mode {
+            self.detail_view(window_width, window_height, cx)
         } else {
-            self.detail_view(width, viewport_height, cx)
+            self.grid_view(width, viewport_height, cx)
         };
         let toast = self.toast_banner();
 
-        div()
+        let mut root = div()
             .id("root")
             .relative()
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(0x141414))
+            .bg(if detail_mode {
+                rgb(0x000000)
+            } else {
+                rgb(0x141414)
+            })
             .text_color(rgb(0xdddddd))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                let key = event.keystroke.key.as_str();
-                if key == "escape" && this.settings_open {
-                    this.close_settings(window, cx);
-                    return;
-                }
-                if this.page == Page::Detail {
-                    let field_focused = this
-                        .query
-                        .read(cx)
-                        .focus_handle(cx)
-                        .contains_focused(window, cx)
-                        || this
-                            .user
-                            .read(cx)
-                            .focus_handle(cx)
-                            .contains_focused(window, cx)
-                        || this.key.focus.contains_focused(window, cx);
-                    if !field_focused {
-                        match key {
-                            "escape" => {
-                                this.close_detail(cx);
-                                return;
-                            }
-                            "left" => {
-                                if let Some(index) = this.detail {
-                                    if index > 0 {
-                                        this.select_detail(index - 1, cx);
-                                    }
-                                }
-                                return;
-                            }
-                            "right" => {
-                                if let Some(index) = this.detail {
-                                    if index + 1 < this.state.post_count() {
-                                        this.select_detail(index + 1, cx);
-                                    }
-                                }
-                                return;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                if key != "enter" {
-                    let select = event.keystroke.modifiers.shift;
-                    let control = event.keystroke.modifiers.control;
-                    if let Some(field) = this.active_field_mut(window) {
-                        let mut mutated = false;
-                        if control {
-                            match key {
-                                "a" => {
-                                    field.anchor = 0;
-                                    field.cursor = field.text.len();
-                                }
-                                "c" => {
-                                    let text = if field.selected_range().is_empty() {
-                                        field.text.clone()
-                                    } else {
-                                        field.selected_text()
-                                    };
-                                    if !text.is_empty() {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(text));
-                                    }
-                                }
-                                "x" => {
-                                    let text = field.selected_text();
-                                    if !text.is_empty() {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(text));
-                                        field.delete_selection();
-                                        mutated = true;
-                                    }
-                                }
-                                "v" => {
-                                    if let Some(item) = cx.read_from_clipboard() {
-                                        if let Some(text) = item.text() {
-                                            field.insert(&text);
-                                            mutated = true;
-                                        }
-                                    }
-                                }
-                                "left" => field.move_word(-1, select),
-                                "right" => field.move_word(1, select),
-                                "backspace" => {
-                                    field.delete_word_back();
-                                    mutated = true;
-                                }
-                                "delete" => {
-                                    field.delete_word_forward();
-                                    mutated = true;
-                                }
-                                "home" | "end" => {
-                                    field.cursor = if key == "home" { 0 } else { field.text.len() };
-                                    if !select {
-                                        field.anchor = field.cursor;
-                                    }
-                                }
-                                _ => return,
-                            }
-                        } else {
-                            match key {
-                                "backspace" => {
-                                    field.backspace();
-                                    mutated = true;
-                                }
-                                "delete" => {
-                                    field.delete_forward();
-                                    mutated = true;
-                                }
-                                "left" => field.move_cursor(-1, select),
-                                "right" => field.move_cursor(1, select),
-                                "home" => {
-                                    field.cursor = 0;
-                                    if !select {
-                                        field.anchor = 0;
-                                    }
-                                }
-                                "end" => {
-                                    field.cursor = field.text.len();
-                                    if !select {
-                                        field.anchor = field.cursor;
-                                    }
-                                }
-                                _ => return,
-                            }
-                        }
+            .on_key_down(cx.listener(Self::handle_key_down));
+
+        if detail_mode {
+            root = root.child(body);
+        } else {
+            root = root.children(top).children(status_bar).child(body);
+        }
+        root.child(settings).children(toast).into_any_element()
+    }
+
+    /// Keyboard navigation shared by the grid and the fullscreen detail page.
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        if key == "escape" && self.settings_open {
+            self.close_settings(window, cx);
+            return;
+        }
+        if self.page == Page::Detail {
+            // The detail page is fullscreen and renders no text fields (the
+            // grid search box is gone), so navigation keys are unambiguous.
+            match key {
+                "escape" => {
+                    // First Esc dismisses the open details sheet; a second
+                    // one leaves the detail page.
+                    if self.sheet_open {
+                        self.sheet_open = false;
                         cx.notify();
-                        if mutated {
-                            this.schedule_save(cx);
+                    } else {
+                        self.close_detail(cx);
+                    }
+                    return;
+                }
+                "d" => {
+                    self.sheet_open = !self.sheet_open;
+                    cx.notify();
+                    return;
+                }
+                "left" => {
+                    if let Some(index) = self.detail {
+                        if index > 0 {
+                            self.select_detail(index - 1, cx);
                         }
                     }
                     return;
                 }
-                if this
-                    .query
-                    .read(cx)
-                    .focus_handle(cx)
-                    .contains_focused(window, cx)
-                {
-                    this.do_search(cx);
-                } else if this
-                    .user
-                    .read(cx)
-                    .focus_handle(cx)
-                    .contains_focused(window, cx)
-                    || this
-                        .paste
-                        .read(cx)
-                        .focus_handle(cx)
-                        .contains_focused(window, cx)
-                    || this.key.focus.contains_focused(window, cx)
-                {
-                    this.sign_in(cx);
+                "right" => {
+                    if let Some(index) = self.detail {
+                        if index + 1 < self.state.post_count() {
+                            self.select_detail(index + 1, cx);
+                        }
+                    }
+                    return;
                 }
-            }))
-            .child(top)
-            .child(status_bar)
-            .child(body)
-            .child(settings)
-            .children(toast)
-            .into_any_element()
+                _ => {}
+            }
+            if key == "enter" {
+                // No search field exists on the detail page; ignore Enter so a
+                // stale focus handle cannot re-run the previous search.
+                return;
+            }
+        }
+        if key != "enter" {
+            let select = event.keystroke.modifiers.shift;
+            let control = event.keystroke.modifiers.control;
+            if let Some(field) = self.active_field_mut(window) {
+                let mut mutated = false;
+                if control {
+                    match key {
+                        "a" => {
+                            field.anchor = 0;
+                            field.cursor = field.text.len();
+                        }
+                        "c" => {
+                            let text = if field.selected_range().is_empty() {
+                                field.text.clone()
+                            } else {
+                                field.selected_text()
+                            };
+                            if !text.is_empty() {
+                                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            }
+                        }
+                        "x" => {
+                            let text = field.selected_text();
+                            if !text.is_empty() {
+                                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                field.delete_selection();
+                                mutated = true;
+                            }
+                        }
+                        "v" => {
+                            if let Some(item) = cx.read_from_clipboard() {
+                                if let Some(text) = item.text() {
+                                    field.insert(&text);
+                                    mutated = true;
+                                }
+                            }
+                        }
+                        "left" => field.move_word(-1, select),
+                        "right" => field.move_word(1, select),
+                        "backspace" => {
+                            field.delete_word_back();
+                            mutated = true;
+                        }
+                        "delete" => {
+                            field.delete_word_forward();
+                            mutated = true;
+                        }
+                        "home" | "end" => {
+                            field.cursor = if key == "home" { 0 } else { field.text.len() };
+                            if !select {
+                                field.anchor = field.cursor;
+                            }
+                        }
+                        _ => return,
+                    }
+                } else {
+                    match key {
+                        "backspace" => {
+                            field.backspace();
+                            mutated = true;
+                        }
+                        "delete" => {
+                            field.delete_forward();
+                            mutated = true;
+                        }
+                        "left" => field.move_cursor(-1, select),
+                        "right" => field.move_cursor(1, select),
+                        "home" => {
+                            field.cursor = 0;
+                            if !select {
+                                field.anchor = 0;
+                            }
+                        }
+                        "end" => {
+                            field.cursor = field.text.len();
+                            if !select {
+                                field.anchor = field.cursor;
+                            }
+                        }
+                        _ => return,
+                    }
+                }
+                cx.notify();
+                if mutated {
+                    self.schedule_save(cx);
+                }
+            }
+            return;
+        }
+        if self
+            .query
+            .read(cx)
+            .focus_handle(cx)
+            .contains_focused(window, cx)
+        {
+            self.do_search(cx);
+        } else if self
+            .user
+            .read(cx)
+            .focus_handle(cx)
+            .contains_focused(window, cx)
+            || self
+                .paste
+                .read(cx)
+                .focus_handle(cx)
+                .contains_focused(window, cx)
+            || self.key.focus.contains_focused(window, cx)
+        {
+            self.sign_in(cx);
+        }
     }
 
     fn grid_view(
@@ -2524,6 +2601,7 @@ impl Root {
                 .on_click(cx.listener(|this, _, _, cx| {
                     if this.guest_capped {
                         this.settings_open = true;
+                        this.settings_gen = this.settings_gen.wrapping_add(1);
                         this.settings_scroll
                             .set_offset(gpui::point(px(0.0), px(0.0)));
                     } else {
@@ -2709,7 +2787,7 @@ impl Root {
     fn detail_view(
         &mut self,
         width: f32,
-        viewport_height: f32,
+        height: f32,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let Some(index) = self.detail else {
@@ -2730,8 +2808,18 @@ impl Root {
                 }
             }
         }
-        let body_height = viewport_height.max(160.0);
-        let details_max = (body_height * 0.38).max(96.0);
+        let width = width.max(160.0);
+        let height = height.max(160.0);
+        // Details sheet: ~45% of the window, clamped to a comfortable range.
+        let sheet_height = (height * 0.45).clamp(260.0, 520.0).min(height);
+        let sheet_open_top = height - sheet_height;
+        let sheet_closed_top = height;
+        let sheet_target = if self.sheet_open { 1.0 } else { 0.0 };
+        let ready_media_key = self
+            .detail_ready
+            .as_ref()
+            .filter(|(ready_id, _)| *ready_id == post.id)
+            .map(|(_, path)| detail_media_animation_id(post.id, path));
         let pending_label = if post.is_video() {
             "Preparing video…"
         } else {
@@ -2775,16 +2863,30 @@ impl Root {
         } else if post.is_video() {
             let video = self.video.as_ref();
             if let Some(source) = video.and_then(|video| video.source.clone()) {
-                div()
+                let element = div()
                     .id("video-surface")
                     .size_full()
-                    .child(surface(source).size_full().object_fit(ObjectFit::Contain))
-                    .into_any_element()
+                    .child(surface(source).size_full().object_fit(ObjectFit::Contain));
+                match ready_media_key.clone() {
+                    Some(key) => element
+                        .with_animation(
+                            key,
+                            Animation::new(millis(200)).with_easing(ease_out_quint()),
+                            |element, delta| element.opacity(delta),
+                        )
+                        .into_any_element(),
+                    None => element.into_any_element(),
+                }
             } else if let Some(path) = video.and_then(|video| video.fallback.clone()) {
                 div()
                     .id("video-fallback")
                     .size_full()
-                    .child(img(path).size_full().object_fit(ObjectFit::Contain))
+                    .child(img(path.clone()).size_full().object_fit(ObjectFit::Contain))
+                    .with_animation(
+                        detail_media_animation_id(post.id, &path),
+                        Animation::new(millis(200)).with_easing(ease_out_quint()),
+                        |element, delta| element.opacity(delta),
+                    )
                     .into_any_element()
             } else {
                 div()
@@ -2810,7 +2912,7 @@ impl Root {
                 .items_center()
                 .justify_center()
                 .child(
-                    img(path)
+                    img(path.clone())
                         .size_full()
                         .object_fit(ObjectFit::Contain)
                         .with_loading(|| {
@@ -2831,6 +2933,11 @@ impl Root {
                                 .child(format!("Image unavailable · post {post_id}"))
                                 .into_any_element()
                         }),
+                )
+                .with_animation(
+                    detail_media_animation_id(post.id, &path),
+                    Animation::new(millis(200)).with_easing(ease_out_quint()),
+                    |element, delta| element.opacity(delta),
                 )
                 .into_any_element()
         } else {
@@ -2893,9 +3000,6 @@ impl Root {
 
             div()
                 .id("controls")
-                .absolute()
-                .bottom_0()
-                .left_0()
                 .w_full()
                 .flex()
                 .flex_col()
@@ -3235,18 +3339,79 @@ impl Root {
                     .child(fact)
             }));
 
-        // The header stays pinned above the media; details scroll below it so
-        // the media keeps the bulk of the window.
-        let header = self.chrome.then(|| {
+        // Video controls (and the playback options above them) overlay the
+        // bottom edge of the media instead of taking layout space.
+        let bottom_overlay = if self.chrome && post.is_video() {
             div()
-                .id("detail-nav")
-                .flex_none()
+                .id("bottom-overlay")
+                .absolute()
+                .bottom_0()
+                .left_0()
                 .w_full()
+                .flex()
+                .flex_col()
+                .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                .child(options)
+                .child(controls)
+        } else {
+            div().id("bottom-overlay-hidden")
+        };
+
+        let source_label = self.source_choice.label();
+        let (source_text, source_color) = match self.source_choice {
+            SourceChoice::Fixture => (format!("{source_label} · offline"), rgb(0x888888)),
+            _ if self.signing_in => (format!("{source_label} · signing in…"), rgb(0x60a5fa)),
+            _ if self
+                .http
+                .as_ref()
+                .is_some_and(|http| http.is_authenticated()) =>
+            {
+                (format!("{source_label} · signed in"), rgb(0x4ade80))
+            }
+            _ => (format!("{source_label} · not signed in"), rgb(0xf59e0b)),
+        };
+        // The grid status bar is hidden in fullscreen detail; surface engine
+        // errors in the top chrome so failures are not silent.
+        let detail_hint = if status_has_error(&self.status) {
+            div()
+                .text_xs()
+                .text_color(rgb(0xf87171))
+                .max_w(px(420.0))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(self.status.clone())
+        } else {
+            div()
+                .text_xs()
+                .text_color(rgb(0x777777))
+                .child("click image to hide · ←/→ browse")
+        };
+
+        // Translucent top chrome. It floats above the media and is only built
+        // while `chrome` is true.
+        let top_chrome = self.chrome.then(|| {
+            div()
+                .id("detail-chrome")
+                .absolute()
+                .top_0()
+                .left_0()
+                .w_full()
+                .h(px(48.0))
                 .flex()
                 .items_center()
                 .gap_2()
+                .px_3()
+                .bg(rgba(0x000000b3))
                 .child(
-                    div().id("back").px_2().py_1().rounded_md().bg(rgb(0x333333)).cursor_pointer().hover(|style| style.bg(rgb(0x4a4a4a))).child("← Back")
+                    div()
+                        .id("back")
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgb(0x333333))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(0x4a4a4a)))
+                        .child("← Back")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.close_detail(cx);
                         })),
@@ -3281,67 +3446,168 @@ impl Root {
                             this.select_detail(index + 1, cx);
                         })),
                 )
-                .child(format!(
-                    "Post {} · {} · {} of {}",
-                    post.source_id,
-                    self.state.source_id(),
-                    index + 1,
-                    self.state.post_count()
-                ))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(0xcccccc))
+                        .child(format!("{} of {}", index + 1, self.state.post_count())),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(0x888888))
+                        .child(format!("Post {}", post.source_id)),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(source_color)
+                        .child(source_text),
+                )
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .id("details-toggle")
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(if self.sheet_open {
+                            rgb(0x2563eb)
+                        } else {
+                            rgb(0x333333)
+                        })
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(0x4a4a4a)))
+                        .child(if self.sheet_open {
+                            "Hide details"
+                        } else {
+                            "Details"
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sheet_open = !this.sheet_open;
+                            cx.notify();
+                        })),
+                )
+                .child(detail_hint)
                 .into_any_element()
         });
 
-        let details = self.chrome.then(|| {
-            div()
-                .id("detail-details")
-                .flex_none()
-                .w_full()
-                .max_h(px(details_max))
-                .overflow_y_scroll()
-                .track_scroll(&self.detail_scroll)
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(facts_row)
-                .children(grouped)
-                .into_any_element()
-        });
+        // Facts + grouped clickable tags in a bottom sheet. It is always in the
+        // tree so the spring keeps its velocity; when closed it rests fully
+        // below the window edge.
+        let sheet = div()
+            .id("detail-sheet-card")
+            .absolute()
+            .left_0()
+            .w_full()
+            .h(px(sheet_height))
+            .rounded_t_lg()
+            .bg(rgba(0x000000d9))
+            .border_t(px(1.0))
+            .border_color(rgb(0x3a3a3a))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+            .child(
+                div()
+                    .id("sheet-handle-row")
+                    .relative()
+                    .w_full()
+                    .h(px(30.0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .id("sheet-handle")
+                            .w(px(46.0))
+                            .h(px(4.0))
+                            .rounded_full()
+                            .bg(rgb(0x777777)),
+                    )
+                    .child(
+                        div()
+                            .id("sheet-close")
+                            .absolute()
+                            .right(px(14.0))
+                            .top(px(6.0))
+                            .px_2()
+                            .rounded_md()
+                            .text_color(rgb(0xaaaaaa))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(0x333333)))
+                            .child("⌄")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sheet_open = false;
+                                cx.stop_propagation();
+                                cx.notify();
+                            })),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.sheet_open = !this.sheet_open;
+                        cx.stop_propagation();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .id("sheet-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.detail_scroll)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .px_4()
+                    .pb_4()
+                    .child(facts_row)
+                    .children(grouped),
+            )
+            .with_spring(
+                "detail-sheet",
+                SpringAnimation::new(spring(320., 24., 1.)).to(sheet_target),
+                move |element, position| {
+                    element.top(px(
+                        sheet_closed_top + (sheet_open_top - sheet_closed_top) * position,
+                    ))
+                },
+            );
 
         div()
             .id("detail")
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_3()
+            .relative()
             .w(px(width))
-            .h(px(body_height))
-            .children(header)
+            .h(px(height))
+            .overflow_hidden()
+            .bg(rgb(0x000000))
             .child(
                 div()
                     .id("media")
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
+                    .absolute()
+                    .inset_0()
                     .flex()
                     .items_center()
                     .justify_center()
                     .overflow_hidden()
-                    .bg(rgb(0x000000))
                     .child(
                         div()
                             .id("media-box")
                             .relative()
                             .size_full()
                             .child(media)
-                            .child(controls)
+                            .child(bottom_overlay)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.chrome = !this.chrome;
                                 cx.notify();
                             })),
                     ),
             )
-            .child(options)
-            .children(details)
+            .children(top_chrome)
+            .child(sheet)
             .into_any_element()
     }
 
