@@ -187,6 +187,181 @@ fn format_duration(ms: u64) -> String {
     format!("{:02}:{:02}", total / 60, total % 60)
 }
 
+/// Byte count with the unit that fits: B, one-decimal KB/MB, two-decimal GB.
+/// Matches the Flutter tile chips and the detail progress line; the detail
+/// facts keep using [`human_file_size`].
+fn human_file_size_compact(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let value = bytes as f64;
+    if value < KB {
+        format!("{bytes} B")
+    } else if value < MB {
+        format!("{:.1} KB", value / KB)
+    } else if value < GB {
+        format!("{:.1} MB", value / MB)
+    } else {
+        format!("{:.2} GB", value / GB)
+    }
+}
+
+/// Commercial video tier from the short side, so landscape and portrait share
+/// a label: 8K / 4K / 2K / `{short}p`.
+fn human_readable_resolution(width: u32, height: u32) -> String {
+    let short = width.min(height);
+    if short >= 4320 {
+        "8K".to_owned()
+    } else if short >= 2160 {
+        "4K".to_owned()
+    } else if short >= 1440 {
+        "2K".to_owned()
+    } else {
+        format!("{short}p")
+    }
+}
+
+/// Uppercase extension for the tile chip. Prefers the parsed post extension
+/// and otherwise reads the file URL's path with its query/fragment stripped.
+fn tile_extension(post: &Post) -> Option<String> {
+    if let Some(extension) = post
+        .extension
+        .as_deref()
+        .map(str::trim)
+        .filter(|extension| !extension.is_empty())
+    {
+        return Some(extension.to_ascii_uppercase());
+    }
+    let url = post.file_url.as_deref()?;
+    let path = url.split(['?', '#']).next().unwrap_or("");
+    let file_name = path.rsplit('/').next().unwrap_or("");
+    let (_, extension) = file_name.rsplit_once('.')?;
+    if extension.is_empty() {
+        None
+    } else {
+        Some(extension.to_ascii_uppercase())
+    }
+}
+
+/// Compact media duration: `H:MM:SS` when the video is an hour or longer,
+/// otherwise `M:SS`.
+fn compact_duration(ms: u64) -> String {
+    let total = ms / 1000;
+    let hours = total / 3600;
+    let minutes = (total % 3600) / 60;
+    let seconds = total % 60;
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
+}
+
+/// Small translucent info chip over a grid tile.
+fn tile_info_chip(text: String) -> gpui::AnyElement {
+    div()
+        .flex_none()
+        .p(px(4.0))
+        .rounded(px(4.0))
+        .bg(rgba(0x00000073))
+        .text_size(px(10.0))
+        .text_color(rgba(0xffffffb3))
+        .child(text)
+        .into_any_element()
+}
+
+/// Tinted, translucent tag badge over a grid tile. The inner label truncates
+/// with an ellipsis at `max_width`.
+fn tile_tag_badge(
+    text: String,
+    color: gpui::Rgba,
+    background: gpui::Rgba,
+    border: gpui::Rgba,
+    max_width: f32,
+) -> gpui::AnyElement {
+    div()
+        .flex_none()
+        .max_w(px(max_width))
+        .px(px(5.0))
+        .py(px(2.0))
+        .rounded(px(6.0))
+        .bg(background)
+        .border_1()
+        .border_color(border)
+        .text_size(px(10.0))
+        .text_color(color)
+        .child(div().truncate().child(text))
+        .into_any_element()
+}
+
+/// The detail page's loading state: the grid thumbnail as a dim preview with
+/// either a determinate byte-progress bar or the spinner, plus the pending
+/// label. Never fetches anything; progress arrives from the 50 ms poller.
+fn detail_loading_view(
+    pending_label: &'static str,
+    preview_path: Option<PathBuf>,
+    progress: Option<(u64, Option<u64>)>,
+    spinner_id: &'static str,
+) -> gpui::AnyElement {
+    let mut view = div()
+        .id("detail-loading")
+        .relative()
+        .size_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_2();
+    if let Some(path) = preview_path {
+        view = view.child(
+            img(path)
+                .absolute()
+                .inset_0()
+                .size_full()
+                .object_fit(ObjectFit::Contain)
+                .opacity(0.4),
+        );
+    }
+    match progress {
+        Some((downloaded, Some(total))) if total > 0 => {
+            let fraction = (downloaded as f32 / total as f32).clamp(0.0, 1.0);
+            view = view
+                .child(
+                    div()
+                        .w(px(180.0))
+                        .h(px(6.0))
+                        .rounded_full()
+                        .overflow_hidden()
+                        .bg(rgb(0x3a3a3a))
+                        .child(
+                            div()
+                                .h_full()
+                                .w(gpui::relative(fraction))
+                                .rounded_full()
+                                .bg(rgb(0x2563eb)),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(0xbbbbbb))
+                        .child(format!(
+                            "{} / {}",
+                            human_file_size_compact(downloaded),
+                            human_file_size_compact(total)
+                        )),
+                )
+                .child(div().text_sm().child(pending_label));
+        }
+        _ => {
+            view = view
+                .child(spinner(spinner_id, 24.0, rgb(0xbbbbbb)))
+                .child(pending_label);
+        }
+    }
+    view.into_any_element()
+}
+
 fn rating_label(rating: &str) -> String {
     match rating.to_ascii_lowercase().as_str() {
         "s" => "safe".to_owned(),
@@ -753,6 +928,11 @@ struct Root {
     detail_request: Option<PostId>,
     detail_ready: Option<(PostId, PathBuf)>,
     detail_error: Option<(PostId, String)>,
+    /// Last byte progress copied from the worker's shared cell for display.
+    detail_progress: Option<(u64, Option<u64>)>,
+    /// Written by the detail fetch worker, read by `poll_detail`. Held here so
+    /// the display copy can be refreshed without re-rendering every chunk.
+    detail_progress_shared: Option<Arc<Mutex<(u64, Option<u64>)>>>,
     detail_job: Option<Receiver<(PostId, leafbooru_core::Result<PathBuf>)>>,
     detail_timer: Option<Task<()>>,
     detail_poll_active: bool,
@@ -1000,6 +1180,8 @@ impl Root {
             detail_request: None,
             detail_ready: None,
             detail_error: None,
+            detail_progress: None,
+            detail_progress_shared: None,
             detail_job: None,
             detail_timer: None,
             detail_poll_active: false,
@@ -3153,6 +3335,121 @@ impl Root {
                         .child(format!("{index}:{source_id}"))
                         .into_any_element()
                 });
+                // Flutter-style overlays: info chips along the top, tag badges
+                // along the bottom, all absolute inside the image area and
+                // below the transparent click layer.
+                let mut ai_created = false;
+                let mut copyright_name: Option<String> = None;
+                let mut artist: Option<(String, u32)> = None;
+                let mut artist_extra: usize = 0;
+                for tag in &post.tags {
+                    // Case-insensitive without allocating: this runs for
+                    // every tag of every visible tile.
+                    if !ai_created
+                        && (tag.name.eq_ignore_ascii_case("ai-created")
+                            || tag.name.eq_ignore_ascii_case("ai_created"))
+                    {
+                        ai_created = true;
+                    }
+                    match tag.kind {
+                        TagKind::Copyright if copyright_name.is_none() => {
+                            copyright_name = Some(tag.name.clone());
+                        }
+                        TagKind::Artist if artist.is_none() => {
+                            artist = Some((tag.name.clone(), tag.count));
+                        }
+                        TagKind::Artist => artist_extra += 1,
+                        _ => {}
+                    }
+                }
+                let extension = tile_extension(post);
+                let mut info_row = div()
+                    .flex()
+                    .items_start()
+                    .gap(px(2.0))
+                    .w_full()
+                    .p(px(4.0));
+                if let Some(size) = post.file_size {
+                    info_row = info_row.child(tile_info_chip(human_file_size_compact(size)));
+                }
+                if post.width > 0 && post.height > 0 {
+                    info_row = info_row.child(tile_info_chip(human_readable_resolution(
+                        post.width,
+                        post.height,
+                    )));
+                }
+                if let Some(extension) = extension.as_ref() {
+                    info_row = info_row.child(tile_info_chip(extension.clone()));
+                }
+                info_row = info_row.child(div().flex_1());
+                if let Some(duration) = post.duration_ms {
+                    let lowered_extension = extension.as_deref().map(str::to_ascii_lowercase);
+                    let marker = if post.is_video() {
+                        Some("▶")
+                    } else if matches!(lowered_extension.as_deref(), Some("gif") | Some("webp")) {
+                        Some("GIF")
+                    } else {
+                        None
+                    };
+                    let label = match marker {
+                        Some(marker) => format!("{marker} {}", compact_duration(duration)),
+                        None => compact_duration(duration),
+                    };
+                    info_row = info_row.child(tile_info_chip(label));
+                }
+                let mut tag_row = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_end()
+                    .gap(px(4.0))
+                    .w_full()
+                    .p(px(4.0));
+                let mut has_badges = false;
+                if ai_created {
+                    tag_row = tag_row.child(tile_tag_badge(
+                        "AI".to_owned(),
+                        rgb(0xf59e0b),
+                        rgba(0x1d130184),
+                        rgba(0xf59e0b59),
+                        80.0,
+                    ));
+                    has_badges = true;
+                }
+                if let Some(name) = copyright_name {
+                    tag_row = tag_row.child(tile_tag_badge(
+                        name,
+                        rgb(0xa855f7),
+                        rgba(0x140a1e84),
+                        rgba(0xa855f759),
+                        100.0,
+                    ));
+                    has_badges = true;
+                }
+                if let Some((name, count)) = artist {
+                    let suffix = if artist_extra > 0 {
+                        format!(" +{artist_extra}")
+                    } else {
+                        String::new()
+                    };
+                    tag_row = tag_row.child(tile_tag_badge(
+                        format!("{name}{suffix} {count}"),
+                        rgb(0xef4444),
+                        rgba(0x1d080884),
+                        rgba(0xef444459),
+                        130.0,
+                    ));
+                    has_badges = true;
+                }
+                let mut overlay = div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .flex_col()
+                    .justify_between()
+                    .child(info_row);
+                if has_badges {
+                    overlay = overlay.child(tag_row);
+                }
                 Some(
                     div()
                         .id(format!("tile-{id}"))
@@ -3174,6 +3471,7 @@ impl Root {
                         // the tile as hovered while its overlay is pressed.
                         .active(|style| style.opacity(0.85))
                         .child(image)
+                        .child(overlay)
                         .children(debug_label)
                         .child(
                             div()
@@ -3288,6 +3586,8 @@ impl Root {
         self.detail_request = None;
         self.detail_ready = None;
         self.detail_error = None;
+        self.detail_progress = None;
+        self.detail_progress_shared = None;
         self.detail_job = None;
         self.detail_timer = None;
         self.detail_poll_active = false;
@@ -3296,7 +3596,8 @@ impl Root {
 
     /// Fetch the full media file on a worker thread. The worker builds its own
     /// `AppState` from the source and cache root because it does not own the
-    /// post list; `media_path` lets it tell videos from images.
+    /// post list; `media_path_with_progress` lets it tell videos from images
+    /// and stream byte progress into the shared cell the poller reads.
     fn load_detail_media(&mut self, post: &Post, cx: &mut Context<Self>) {
         self.reset_detail_media();
         let id = post.id;
@@ -3304,11 +3605,25 @@ impl Root {
         self.detail_request = Some(id);
         let source = self.state.source();
         let cache_root = std::env::temp_dir().join("leafbooru-gpui-cache");
+        let progress = Arc::new(Mutex::new((0u64, None)));
+        self.detail_progress_shared = Some(progress.clone());
         let (tx, rx) = mpsc::channel();
         self.detail_job = Some(rx);
         std::thread::spawn(move || {
             let result = DiskCache::new(&cache_root).and_then(|cache| {
-                AppState::new(source, cache).media_path(id, MediaVariant::Full, is_video)
+                let state = AppState::new(source, cache);
+                state.media_path_with_progress(
+                    id,
+                    MediaVariant::Full,
+                    is_video,
+                    &mut |downloaded, total| {
+                        // A poisoned lock only loses a display update; the
+                        // result still arrives through the channel.
+                        if let Ok(mut cell) = progress.lock() {
+                            *cell = (downloaded, total);
+                        }
+                    },
+                )
             });
             let _ = tx.send((id, result));
         });
@@ -3381,10 +3696,30 @@ impl Root {
         ));
     }
 
+    /// Copy the worker's latest byte counts into the display field, notifying
+    /// only when they changed.
+    fn sync_detail_progress(&mut self, cx: &mut Context<Self>) {
+        let Some(shared) = self.detail_progress_shared.as_ref() else {
+            return;
+        };
+        let Ok(cell) = shared.lock() else {
+            return;
+        };
+        let value = *cell;
+        drop(cell);
+        if self.detail_progress != Some(value) {
+            self.detail_progress = Some(value);
+            cx.notify();
+        }
+    }
+
     fn poll_detail(&mut self, cx: &mut Context<Self>) -> bool {
+        self.sync_detail_progress(cx);
         let received = match self.detail_job.as_ref() {
             Some(rx) => rx.try_recv(),
             None => {
+                self.detail_progress = None;
+                self.detail_progress_shared = None;
                 self.detail_poll_active = false;
                 return false;
             }
@@ -3392,6 +3727,8 @@ impl Root {
         match received {
             Ok((id, result)) => {
                 self.detail_job = None;
+                self.detail_progress = None;
+                self.detail_progress_shared = None;
                 if self.detail_request != Some(id) || self.detail_post_id() != Some(id) {
                     self.detail_request = None;
                     return false;
@@ -3413,6 +3750,8 @@ impl Root {
             Err(TryRecvError::Empty) => true,
             Err(TryRecvError::Disconnected) => {
                 self.detail_job = None;
+                self.detail_progress = None;
+                self.detail_progress_shared = None;
                 if let Some(id) = self.detail_request.take() {
                     self.detail_error =
                         Some((id, "the media worker stopped".to_owned()));
@@ -3464,6 +3803,10 @@ impl Root {
         } else {
             "Loading full image…"
         };
+        // The loaded grid thumbnail doubles as the loading preview, and the
+        // poller's last byte count drives the determinate bar.
+        let loading_preview = self.thumb_paths.get(&post.id).cloned();
+        let loading_progress = self.detail_progress;
         let media: gpui::AnyElement = if let Some((_, error)) = self
             .detail_error
             .as_ref()
@@ -3531,17 +3874,12 @@ impl Root {
                     .child("Buffering…")
                     .into_any_element()
             } else {
-                div()
-                    .id("video-loading")
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .child(spinner("spinner-detail-video", 24.0, rgb(0xbbbbbb)))
-                    .child(pending_label)
-                    .into_any_element()
+                detail_loading_view(
+                    pending_label,
+                    loading_preview.clone(),
+                    loading_progress,
+                    "spinner-detail-video",
+                )
             }
         } else if let Some((_, path)) = self
             .detail_ready
@@ -3588,17 +3926,12 @@ impl Root {
                 )
                 .into_any_element()
         } else {
-            div()
-                .id("still-loading")
-                .size_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .child(spinner("spinner-detail-still", 24.0, rgb(0xbbbbbb)))
-                .child(pending_label)
-                .into_any_element()
+            detail_loading_view(
+                pending_label,
+                loading_preview,
+                loading_progress,
+                "spinner-detail-still",
+            )
         };
         let controls = if self.chrome && post.is_video() {
             fn seek_fraction(hitbox: &gpui::Hitbox, position: Point<Pixels>) -> f32 {
