@@ -1,0 +1,38 @@
+# leafbooru-rs — project facts
+
+Experimental Rust port of **leafbooru** in pursuit of better performance. **Goal: port leafbooru off Flutter and beat it on measured performance.** The UI stack is not settled before the probe: egui/eframe is the existing baseline; GPUI (gpui-kit, gpui-ce, wgpui, NSH embedding) is the main candidate family. **Starsync is not being remade and is out of scope.** The anchor is `docs/GOAL.md`; read it and `docs/README.md` first.
+
+## Commands
+
+- Always: `CARGO_TARGET_DIR=/home/foxyz/opencode-probe-target`. Never build into `/mnt/torrents` (disk was full; ~13 GB free).
+- `cargo check --workspace`
+- `cargo test -p leafbooru-core` (14 tests, offline/synthetic)
+- `cargo check -p leafbooru-renderer --features mpv,color-chain`
+- `cargo run -p leafbooru-desktop` (egui baseline/reference)
+- `cargo run -p leafbooru-gpui` (gpui-ce 0.3 experiment)
+- `cargo run -p leafbooru-gpui-kit-probe --bin input_check` (gpui-kit 0.11 headless probe)
+- Android: no `rustup`/`aarch64-linux-android` std and no reliable device here; no APK can be built. Do not claim otherwise.
+- `cargo test -p leafbooru-gpui-kit-probe` currently crashes rustc (test-harness stack overflow); do not use it as a green gate until fixed.
+
+## Structure
+
+- `core/` — models, state, cache, fixtures, waterfall replay, HTTP parsers/tests. Strongest part.
+- `renderer/` — wgpu 30 context, texture upload, blit, mpv import/software fallback. Desktop only.
+- `desktop/` — egui/eframe 0.37 + wgpu 30 baseline/reference shell.
+- `gpui/` — gpui-ce 0.3 candidate shell (wgpu 29; text/scroll/video defects; not yet accepted).
+- `gpui-kit-probe/` — gpui-kit 0.11 feasibility probe (not integrated; candidate evaluation).
+- `android/` — host stub + README only; no Android code.
+- `docs/` — context, decisions, stack landscape, Rust plan, audit, agent handoff.
+
+## Gotchas
+
+- Content: synthetic fixtures only. Never open, decode, describe or screenshot real booru media (mostly adult); never log live URLs/tags/credentials.
+- `leafbooru-rs` is not a git repo; initialize one before substantial work. Audit hashes are in `docs/AGENT-WORK-REVIEW.md`.
+- Xvfb is not a visual gate: `khronos-egl` panics at `lib.rs:1779`; mpv GBM export fails (`gbm_bo_create ... AR24/XR24`). Use the real display.
+- No UI stack is settled yet. egui/eframe is the baseline; GPUI (gpui-kit, gpui-ce, wgpui, NSH embedding) is the main candidate family. Do not declare a winner before the leafbooru probe.
+- gpui-pre 0.3.14 surfaces are macOS/iOS CVPixelBuffer-only; gpui-kit cannot composite an mpv wgpu texture on Linux/Windows through its public API. Verify any workaround (native overlay, patch, separate surface) before choosing it.
+- gpui-ce 0.3 uses wgpu 29; `mpv-engine`'s `wgpu` feature targets wgpu 30. The bridge is export + `wgpu_external_frame` (a copy path, not zero-copy). Measure it.
+- wgpui 0.4.1 advertises a first-class `WgpuSurface`, but it is a tiny/young project; verify API support and maintenance before betting on it.
+- `mpv-engine` export is macOS/Linux/Windows only; Android needs MediaCodec → AHardwareBuffer → wgpu or a native SurfaceView.
+- `media_kit` fork is the Flutter baseline: `Flutter/media-kit-wt/integration`, `docs/rewrite/STATE.md`; ~119 fps overlay/4K60 after fixes. Measure against it when the Android phase starts.
+- Do not overclaim. Keep a verified/unverified table; every non-obvious API/version decision gets a primary source.

@@ -1,0 +1,26 @@
+# Docs index — leafbooru Rust test
+
+Start here. These files compress the full context, decisions and research so a new agent can take over without the chat history.
+
+1. `GOAL.md` — the anchor: port leafbooru for better performance; what is fixed, open, and measured.
+2. `00-CONTEXT.md` — who the user is, the portfolio, goals, frustrations, Discord Phoenix reference, what was tried, environment.
+3. `01-DECISIONS.md` — settled decisions, open questions, success criteria.
+4. `02-STACK-LANDSCAPE.md` — Flutter, Compose, C#, Rust, Qt, web-tech comparison with dates/sources.
+5. `03-RUST-PLAN.md` — architecture, candidate evaluation, milestones, gates, metrics, risks.
+6. `04-AGENT-HANDOFF.md` — mandate and rules for the agent taking over and fixing.
+7. `05-AUDIT-AND-MEDIA-KIT.md` — audit summary and the user's media_kit fork findings.
+8. `AGENT-WORK-REVIEW.md` — full independent audit of the previous port attempt.
+
+## One-paragraph summary
+
+The user wants a Rust foundation for a portfolio of ~11 media-heavy apps, but the immediate goal is narrower: **port leafbooru off Flutter in pursuit of better performance**, and prove it with a desktop vertical slice. The UI stack is deliberately **not settled** before the probe: egui/eframe is the existing baseline; GPUI is the user's main interest, with gpui-kit, gpui-ce, wgpui and NSH GPUI embedding as candidates. The first slice is search, a virtualized thumbnail grid, a detail view, and one mpv video via `mpv-engine`, with real text input and no blank scroll/stretched media/frozen video. Starsync remains a Flutter app and is not being remade. Android is phase two. The existing `leafbooru-rs` prototype is a real but defective desktop fixture browser: its core is useful, the shells are disposable, and the previous audits found P0/P1 defects to fix.
+
+## Non-negotiables
+
+- Real booru media never enters the conversation; synthetic fixtures only.
+- No builds into `/mnt/torrents`; use `CARGO_TARGET_DIR=/home/foxyz/opencode-probe-target`.
+- `cargo check` first; no serial/piped long builds; no `cat >>`/heredocs.
+- Verify with screenshots/measurements on a real display; Xvfb is not proof.
+- Report at milestones; correct overclaims immediately.
+- Do not reopen the target app (leafbooru) without the user. The UI stack is open until the candidate probe produces evidence; GPUI is the main interest, not a pre-decided winner.
+- Do not let a GPUI probe pass without a real-display check; Xvfb is not enough.

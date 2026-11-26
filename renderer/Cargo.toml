@@ -1,0 +1,20 @@
+[package]
+name = "leafbooru-renderer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+mpv = ["dep:mpv-engine"]
+color-chain = ["dep:mpv-wgpu"]
+
+[dependencies]
+anyhow.workspace = true
+wgpu.workspace = true
+pollster.workspace = true
+bytemuck = "1"
+mpv-engine = { workspace = true, optional = true }
+mpv-wgpu = { workspace = true, optional = true }
