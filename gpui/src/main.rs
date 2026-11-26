@@ -23,8 +23,8 @@ use gpui_ce_elements::editable_text::{
 };
 use gpui_ce_wgpu::WgpuContextHandle;
 use leafbooru_core::{
-    AppState, BooruKind, BooruSource, DiskCache, FixtureSource, HttpBooru, Page as ResultPage,
-    PostId, SearchQuery, SourceCredentials, TagKind, contain_size, waterfall_layout,
+    AppState, BooruKind, BooruSource, DiskCache, FixtureSource, HttpBooru, MediaVariant,
+    Page as ResultPage, Post, PostId, SearchQuery, SourceCredentials, TagKind, waterfall_layout,
 };
 use mpv_engine::{Engine, ExportOptions, PlaybackEvent};
 use wgpu_external_frame::dma_buf::{DmaBufFormat, DmaBufFrame, DmaBufImporter, DmaBufPlane};
@@ -36,13 +36,85 @@ const THUMBNAIL_LIMIT: usize = 80;
 const THUMB_WORKERS: usize = 4;
 
 fn friendly_more_error(error: &str) -> String {
-    if error.contains("HTTP 408") || error.contains("HTTP 429") {
+    if error.contains("browsing limit")
+        || error.contains("HTTP 408")
+        || error.contains("HTTP 429")
+    {
         // Sankaku advertises browsing-limit-post: 200 to anonymous clients and
         // answers later pages with 408. Retrying immediately just repeats it.
         "Browsing limit reached · sign in or retry later".to_owned()
     } else {
         error.to_owned()
     }
+}
+
+fn human_file_size(bytes: u64) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    if bytes as f64 >= MB {
+        format!("{:.1} MB", bytes as f64 / MB)
+    } else {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    }
+}
+
+fn format_duration(ms: u64) -> String {
+    let total = ms / 1000;
+    format!("{:02}:{:02}", total / 60, total % 60)
+}
+
+fn rating_label(rating: &str) -> String {
+    match rating.to_ascii_lowercase().as_str() {
+        "s" => "safe".to_owned(),
+        "q" => "questionable".to_owned(),
+        "e" => "explicit".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn tag_group_label(kind: TagKind) -> &'static str {
+    match kind {
+        TagKind::Artist => "Artist",
+        TagKind::Copyright => "Copyright",
+        TagKind::Character => "Character",
+        TagKind::General => "General",
+        TagKind::Meta => "Meta",
+    }
+}
+
+/// Compact fact chips for the detail panel. Empty or unknown fields are
+/// skipped; the source URL is shown as text, never opened.
+fn detail_facts(post: &Post) -> Vec<String> {
+    let mut facts = vec![
+        format!("{} × {}", post.width, post.height),
+        if post.is_video() { "video" } else { "image" }.to_owned(),
+    ];
+    if let Some(rating) = post.rating.as_deref().filter(|value| !value.is_empty()) {
+        facts.push(format!("rating {}", rating_label(rating)));
+    }
+    facts.push(format!("score {}", post.score));
+    if let Some(size) = post.file_size {
+        facts.push(human_file_size(size));
+    }
+    if let Some(duration) = post.duration_ms {
+        facts.push(format_duration(duration));
+    }
+    if let Some(uploader) = post.uploader.as_deref().filter(|value| !value.is_empty()) {
+        facts.push(format!("by {uploader}"));
+    }
+    if let Some(created) = post.created_at.as_deref() {
+        let date: String = created.chars().take(10).collect();
+        if !date.is_empty() {
+            facts.push(date);
+        }
+    }
+    if let Some(extension) = post.extension.as_deref().filter(|value| !value.is_empty()) {
+        facts.push(extension.to_owned());
+    }
+    if let Some(url) = post.source_url.as_deref().filter(|value| !value.is_empty()) {
+        facts.push(format!("source: {url}"));
+    }
+    facts.push(format!("id {}", post.source_id));
+    facts
 }
 
 /// Append thumbnail failures for diagnosis. Logs the source post ID and the
@@ -470,6 +542,17 @@ struct Root {
     _subscriptions: Vec<Subscription>,
     page: Page,
     detail: Option<usize>,
+    /// Bumped whenever the open detail post changes. Media results from an
+    /// older generation are discarded.
+    detail_gen: u64,
+    /// Post whose full media is currently being fetched.
+    detail_request: Option<PostId>,
+    detail_ready: Option<(PostId, PathBuf)>,
+    detail_error: Option<(PostId, String)>,
+    detail_job: Option<Receiver<(PostId, leafbooru_core::Result<PathBuf>)>>,
+    detail_timer: Option<Task<()>>,
+    detail_poll_active: bool,
+    detail_scroll: ScrollHandle,
     scroll: ScrollHandle,
     last_width: f32,
     layout: leafbooru_core::WaterfallLayout,
@@ -490,6 +573,8 @@ struct Root {
     more_loading: bool,
     /// Last page-fetch failure; blocks auto-retry until the user asks again.
     more_error: Option<String>,
+    /// Unauthenticated Sankaku browsing limit reached; stop auto-paging.
+    guest_capped: bool,
     /// Bumped on every search and source switch. In-flight page/thumbnail
     /// results from an older generation are discarded.
     search_gen: u64,
@@ -565,6 +650,14 @@ impl Root {
             _subscriptions: subscriptions,
             page: Page::Grid,
             detail: None,
+            detail_gen: 0,
+            detail_request: None,
+            detail_ready: None,
+            detail_error: None,
+            detail_job: None,
+            detail_timer: None,
+            detail_poll_active: false,
+            detail_scroll: ScrollHandle::new(),
             scroll: ScrollHandle::new(),
             last_width: 0.0,
             layout: waterfall_layout(&[], 0.0, MAX_TILE_EXTENT, SPACING),
@@ -584,6 +677,7 @@ impl Root {
             more_timer: None,
             more_loading: false,
             more_error: None,
+            guest_capped: false,
             search_gen: 0,
             status: "synthetic fixtures · offline".to_owned(),
             settings_open: false,
@@ -623,6 +717,7 @@ impl Root {
         self.more_timer = None;
         self.more_loading = false;
         self.more_error = None;
+        self.guest_capped = false;
         let cache = DiskCache::new(std::env::temp_dir().join("leafbooru-gpui-cache"))
             .expect("cache directory");
         if let Some(kind) = choice.kind() {
@@ -662,6 +757,15 @@ impl Root {
         let source_label = self.source_choice.label().to_owned();
         self.forced_software = false;
         self.stop_video();
+        self.detail = None;
+        self.page = Page::Grid;
+        self.reset_detail_media();
+        // Flutter clears the list on submit; keeping stale results makes a slow
+        // search look unresponsive and lets old tiles be clicked.
+        self.state.clear();
+        self.visible.clear();
+        self.lru.clear();
+        self.reset_thumbnails();
         self.search_query = query.clone();
         self.searching = true;
         self.status = format!("Searching {source_label} for “{query}”…");
@@ -672,12 +776,14 @@ impl Root {
         self.more_timer = None;
         self.more_loading = false;
         self.more_error = None;
+        self.guest_capped = false;
 
+        let limit = self.state.page_size();
         let source = self.state.source();
         let (tx, rx) = mpsc::channel();
         self.search_job = Some(rx);
         std::thread::spawn(move || {
-            let result = source.search(&SearchQuery::new(query).with_limit(24));
+            let result = source.search(&SearchQuery::new(query).with_limit(limit));
             let _ = tx.send(result);
         });
 
@@ -748,9 +854,28 @@ impl Root {
         }
     }
 
+    /// Sankaku advertises a 200-post browsing limit to anonymous clients and
+    /// answers later keyset pages with HTTP 408. Stop before hitting it.
+    fn at_guest_limit(&self) -> bool {
+        const GUEST_POST_LIMIT: usize = 200;
+        self.source_choice == SourceChoice::Sankaku
+            && self
+                .http
+                .as_ref()
+                .is_some_and(|http| !http.is_authenticated())
+            && self.state.post_count() >= GUEST_POST_LIMIT
+    }
+
     /// Fetch the next page on a worker thread; never block render.
     fn request_more(&mut self, cx: &mut Context<Self>) {
         if self.more_loading || self.searching || self.more_error.is_some() {
+            return;
+        }
+        if self.guest_capped || self.at_guest_limit() {
+            self.guest_capped = true;
+            self.status =
+                "Guest browsing limit reached · sign in to keep browsing".to_owned();
+            cx.notify();
             return;
         }
         let Some(query) = self.state.next_page_query() else {
@@ -900,7 +1025,9 @@ impl Root {
         }
         self.detail = Some(index);
         self.forced_software = false;
-        self.stop_video();
+        self.chrome = true;
+        self.options_open = false;
+        self.reset_detail_media();
         cx.notify();
     }
 
@@ -913,7 +1040,7 @@ impl Root {
             .map(|post| post.id);
         self.page = Page::Grid;
         self.forced_software = false;
-        self.stop_video();
+        self.reset_detail_media();
         self.detail = None;
         if let Some(id) = post_id {
             let tile = self
@@ -1262,7 +1389,7 @@ impl Root {
                 }
             }
         }
-        if near_end && self.state.has_more() {
+        if near_end && self.page == Page::Grid && self.state.has_more() {
             self.request_more(cx);
         }
     }
@@ -1755,9 +1882,8 @@ impl Root {
                                 .inset_0()
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.detail = Some(index);
+                                    this.select_detail(index, cx);
                                     this.page = Page::Detail;
-                                    this.stop_video();
                                     cx.notify();
                                 })),
                         )
@@ -1768,6 +1894,8 @@ impl Root {
         let footer_height = 34.0;
         let footer_text = if self.more_loading {
             "Loading more…".to_owned()
+        } else if self.guest_capped {
+            "Guest limit · 200 posts · Sign in".to_owned()
         } else if self.more_error.is_some() {
             "Could not load more · Retry".to_owned()
         } else if self.state.has_more() {
@@ -1775,6 +1903,7 @@ impl Root {
         } else {
             format!("End of results · {} posts", self.state.post_count())
         };
+        let footer_action = self.guest_capped || self.more_error.is_some();
         let mut footer = div()
             .id("grid-footer")
             .absolute()
@@ -1786,19 +1915,24 @@ impl Root {
             .items_center()
             .justify_center()
             .text_sm()
-            .text_color(if self.more_error.is_some() {
+            .text_color(if self.more_error.is_some() || self.guest_capped {
                 rgb(0xf87171)
             } else {
                 rgb(0x888888)
             })
             .child(footer_text);
-        if self.more_error.is_some() {
+        if footer_action {
             footer = footer
                 .cursor_pointer()
                 .hover(|style| style.text_color(rgb(0xdddddd)))
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.more_error = None;
-                    this.request_more(cx);
+                    if this.guest_capped {
+                        this.settings_open = true;
+                    } else {
+                        this.more_error = None;
+                        this.request_more(cx);
+                    }
+                    cx.notify();
                 }));
         }
         let footer = footer.into_any_element();
@@ -1825,6 +1959,155 @@ impl Root {
             .into_any_element()
     }
 
+    fn detail_post_id(&self) -> Option<PostId> {
+        self.detail
+            .and_then(|index| self.state.posts().get(index))
+            .map(|post| post.id)
+    }
+
+    /// Drop all full-media bookkeeping for the previous detail post. Dropping
+    /// the receiver makes any in-flight worker result unroutable, and the
+    /// generation bump rejects results that were already queued.
+    fn reset_detail_media(&mut self) {
+        self.detail_gen = self.detail_gen.wrapping_add(1);
+        self.detail_request = None;
+        self.detail_ready = None;
+        self.detail_error = None;
+        self.detail_job = None;
+        self.detail_timer = None;
+        self.detail_poll_active = false;
+        self.stop_video();
+    }
+
+    /// Fetch the full media file on a worker thread. The worker builds its own
+    /// `AppState` from the source and cache root because it does not own the
+    /// post list; `media_path` lets it tell videos from images.
+    fn load_detail_media(&mut self, post: &Post, cx: &mut Context<Self>) {
+        self.reset_detail_media();
+        let id = post.id;
+        let is_video = post.is_video();
+        self.detail_request = Some(id);
+        let source = self.state.source();
+        let cache_root = std::env::temp_dir().join("leafbooru-gpui-cache");
+        let (tx, rx) = mpsc::channel();
+        self.detail_job = Some(rx);
+        std::thread::spawn(move || {
+            let result = DiskCache::new(&cache_root).and_then(|cache| {
+                AppState::new(source, cache).media_path(id, MediaVariant::Full, is_video)
+            });
+            let _ = tx.send((id, result));
+        });
+        self.start_detail_poll(cx);
+    }
+
+    /// Start a fetch only when the open post has no request, result or error
+    /// recorded for its ID.
+    fn ensure_detail_media(&mut self, post: &Post, cx: &mut Context<Self>) {
+        let id = post.id;
+        let known = self.detail_request == Some(id)
+            || self
+                .detail_ready
+                .as_ref()
+                .is_some_and(|(ready_id, _)| *ready_id == id)
+            || self
+                .detail_error
+                .as_ref()
+                .is_some_and(|(error_id, _)| *error_id == id);
+        if !known {
+            self.load_detail_media(post, cx);
+        }
+    }
+
+    fn retry_detail_media(&mut self, id: PostId, cx: &mut Context<Self>) {
+        let Some(post) = self
+            .state
+            .posts()
+            .iter()
+            .find(|post| post.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        self.load_detail_media(&post, cx);
+        cx.notify();
+    }
+
+    fn start_detail_poll(&mut self, cx: &mut Context<Self>) {
+        if self.detail_poll_active {
+            return;
+        }
+        self.detail_poll_active = true;
+        let generation = self.detail_gen;
+        self.detail_timer = Some(cx.spawn(
+            async move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(50))
+                        .await;
+                    let keep = this
+                        .update(cx, |this, cx| {
+                            // A stale poller must not touch the new request's
+                            // state; only its own generation may finalize.
+                            if this.detail_gen != generation {
+                                return false;
+                            }
+                            let keep = this.poll_detail(cx);
+                            if !keep {
+                                this.detail_poll_active = false;
+                            }
+                            keep
+                        })
+                        .unwrap_or(false);
+                    if !keep {
+                        break;
+                    }
+                }
+            },
+        ));
+    }
+
+    fn poll_detail(&mut self, cx: &mut Context<Self>) -> bool {
+        let received = match self.detail_job.as_ref() {
+            Some(rx) => rx.try_recv(),
+            None => {
+                self.detail_poll_active = false;
+                return false;
+            }
+        };
+        match received {
+            Ok((id, result)) => {
+                self.detail_job = None;
+                if self.detail_request != Some(id) || self.detail_post_id() != Some(id) {
+                    self.detail_request = None;
+                    return false;
+                }
+                self.detail_request = None;
+                match result {
+                    Ok(path) => {
+                        self.detail_ready = Some((id, path));
+                        self.detail_error = None;
+                    }
+                    Err(err) => {
+                        self.detail_ready = None;
+                        self.detail_error = Some((id, err.to_string()));
+                    }
+                }
+                cx.notify();
+                false
+            }
+            Err(TryRecvError::Empty) => true,
+            Err(TryRecvError::Disconnected) => {
+                self.detail_job = None;
+                if let Some(id) = self.detail_request.take() {
+                    self.detail_error =
+                        Some((id, "the media worker stopped".to_owned()));
+                }
+                cx.notify();
+                false
+            }
+        }
+    }
+
     fn detail_view(
         &mut self,
         width: f32,
@@ -1839,29 +2122,72 @@ impl Root {
             self.page = Page::Grid;
             return div().id("detail-empty").into_any_element();
         };
+        self.ensure_detail_media(&post, cx);
+        // The full file is already cached when `detail_ready` matches, so the
+        // engine can be started here without blocking on a network fetch.
         if post.is_video() && self.video.is_none() {
-            if let Ok(path) = self.state.video_path(post.id) {
-                self.start_video(path, post.width, post.height, cx);
+            if let Some((ready_id, path)) = self.detail_ready.clone() {
+                if ready_id == post.id {
+                    self.start_video(path, post.width, post.height, cx);
+                }
             }
         }
-        let media_width = width.min(900.0);
-        let media_height = (viewport_height * 0.62).max(160.0);
-        let (frame_w, frame_h) = self
-            .video
+        let body_height = viewport_height.max(160.0);
+        let details_max = (body_height * 0.38).max(96.0);
+        let pending_label = if post.is_video() {
+            "Preparing video…"
+        } else {
+            "Loading full image…"
+        };
+        let media: gpui::AnyElement = if let Some((_, error)) = self
+            .detail_error
             .as_ref()
-            .map(|video| video.size)
-            .unwrap_or((post.width, post.height));
-        let (fitted_w, fitted_h) = contain_size(media_width, media_height, frame_w as f32 / frame_h.max(1) as f32);
-        let media = if post.is_video() {
+            .filter(|(error_id, _)| *error_id == post.id)
+        {
+            let error = error.clone();
+            let media_id = post.id;
+            let source_id = post.source_id.clone();
+            let kind = if post.is_video() { "Video" } else { "Image" };
+            div()
+                .id("detail-error")
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .px_4()
+                .text_center()
+                .child(format!("{kind} unavailable · post {source_id} · {error}"))
+                .child(
+                    div()
+                        .id("detail-retry")
+                        .px_3()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgb(0x2563eb))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(0x3b82f6)))
+                        .child("Retry")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.retry_detail_media(media_id, cx);
+                        })),
+                )
+                .into_any_element()
+        } else if post.is_video() {
             let video = self.video.as_ref();
-            if let Some(source) = video.and_then(|v| v.source.clone()) {
-                div().id("video-surface").size_full().child(surface(source).size_full().object_fit(ObjectFit::Contain))
-            } else if let Some(path) = video.and_then(|v| v.fallback.clone()) {
+            if let Some(source) = video.and_then(|video| video.source.clone()) {
+                div()
+                    .id("video-surface")
+                    .size_full()
+                    .child(surface(source).size_full().object_fit(ObjectFit::Contain))
+                    .into_any_element()
+            } else if let Some(path) = video.and_then(|video| video.fallback.clone()) {
                 div()
                     .id("video-fallback")
-                    .w(px(fitted_w))
-                    .h(px(fitted_h))
+                    .size_full()
                     .child(img(path).size_full().object_fit(ObjectFit::Contain))
+                    .into_any_element()
             } else {
                 div()
                     .id("video-loading")
@@ -1869,48 +2195,55 @@ impl Root {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child("Buffering…")
+                    .child(pending_label)
+                    .into_any_element()
             }
-        } else {
+        } else if let Some((_, path)) = self
+            .detail_ready
+            .as_ref()
+            .filter(|(ready_id, _)| *ready_id == post.id)
+        {
+            let path = path.clone();
             let post_id = post.source_id.clone();
-            match self.state.full_path(post.id) {
-                Ok(path) => div()
-                    .id("still")
-                    .size_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        img(path)
-                            .size_full()
-                            .object_fit(ObjectFit::Contain)
-                            .with_loading(|| {
-                                div()
-                                    .size_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child("Loading image…")
-                                    .into_any_element()
-                            })
-                            .with_fallback(move || {
-                                div()
-                                    .size_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(format!("Image unavailable · post {post_id}"))
-                                    .into_any_element()
-                            }),
-                    ),
-                Err(err) => div()
-                    .id("still-error")
-                    .size_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(format!("Image unavailable · post {} · {err}", post.source_id)),
-            }
+            div()
+                .id("still")
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    img(path)
+                        .size_full()
+                        .object_fit(ObjectFit::Contain)
+                        .with_loading(|| {
+                            div()
+                                .size_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child("Loading image…")
+                                .into_any_element()
+                        })
+                        .with_fallback(move || {
+                            div()
+                                .size_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(format!("Image unavailable · post {post_id}"))
+                                .into_any_element()
+                        }),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .id("still-loading")
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(pending_label)
+                .into_any_element()
         };
         let controls = if self.chrome && post.is_video() {
             fn seek_fraction(hitbox: &gpui::Hitbox, position: Point<Pixels>) -> f32 {
@@ -2203,7 +2536,7 @@ impl Root {
         } else {
             div().id("controls-hidden")
         };
-        let options = if self.options_open && post.is_video() {
+        let options = if self.options_open && post.is_video() && self.chrome {
             div()
                 .id("options-panel")
                 .flex()
@@ -2252,26 +2585,129 @@ impl Root {
                 TagKind::General => rgb(0x3b82f6),
                 TagKind::Meta => rgb(0xf59e0b),
             };
+            let label = tag_group_label(kind);
             grouped.push(
                 div()
-                    .id(format!("tags-{kind:?}"))
+                    .id(format!("tags-{label}"))
                     .flex()
-                    .flex_wrap()
+                    .flex_col()
                     .gap_1()
-                    .child(div().text_sm().text_color(color).child(format!("{kind:?}")))
-                    .children(tags.into_iter().map(|name| {
+                    .child(div().text_xs().text_color(color).child(label))
+                    .child(
                         div()
-                            .id(format!("tag-{name}"))
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .bg(rgb(0x2a2a2a))
-                            .text_color(color)
-                            .child(format!("#{name}"))
-                    }))
+                            .flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .children(tags.into_iter().map(|name| {
+                                let query_tag = name.clone();
+                                div()
+                                    .id(format!("tag-{name}"))
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(rgb(0x2a2a2a))
+                                    .text_color(color)
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(0x3a3a3a)))
+                                    .child(format!("#{name}"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.query
+                                            .update(cx, |state, cx| state.emplace(&query_tag, cx));
+                                        this.do_search(cx);
+                                    }))
+                            })),
+                    )
                     .into_any_element(),
             );
         }
+
+        let facts_row = div()
+            .id("facts")
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .text_xs()
+            .children(detail_facts(&post).into_iter().map(|fact| {
+                div()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(rgb(0x242424))
+                    .text_color(rgb(0xbbbbbb))
+                    .child(fact)
+            }));
+
+        // The header stays pinned above the media; details scroll below it so
+        // the media keeps the bulk of the window.
+        let header = self.chrome.then(|| {
+            div()
+                .id("detail-nav")
+                .flex_none()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div().id("back").px_2().py_1().rounded_md().bg(rgb(0x333333)).cursor_pointer().hover(|style| style.bg(rgb(0x4a4a4a))).child("← Back")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.close_detail(cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .id("prev")
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgb(0x333333))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(0x4a4a4a)))
+                        .child("← Prev")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if index > 0 {
+                                this.select_detail(index - 1, cx);
+                            }
+                        })),
+                )
+                .child(
+                    div()
+                        .id("next")
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgb(0x333333))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(0x4a4a4a)))
+                        .child("Next →")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_detail(index + 1, cx);
+                        })),
+                )
+                .child(format!(
+                    "Post {} · {} · {} of {}",
+                    post.source_id,
+                    self.state.source_id(),
+                    index + 1,
+                    self.state.post_count()
+                ))
+                .into_any_element()
+        });
+
+        let details = self.chrome.then(|| {
+            div()
+                .id("detail-details")
+                .flex_none()
+                .w_full()
+                .max_h(px(details_max))
+                .overflow_y_scroll()
+                .track_scroll(&self.detail_scroll)
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(facts_row)
+                .children(grouped)
+                .into_any_element()
+        });
 
         div()
             .id("detail")
@@ -2279,71 +2715,25 @@ impl Root {
             .flex_col()
             .gap_2()
             .p_3()
-            .size_full()
-            .child(
-                div()
-                    .id("detail-nav")
-                    .flex()
-                    .gap_2()
-                    .child(
-                        div().id("back").px_2().py_1().rounded_md().bg(rgb(0x333333)).cursor_pointer().hover(|style| style.bg(rgb(0x4a4a4a))).child("← Back")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.close_detail(cx);
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("prev")
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .bg(rgb(0x333333))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgb(0x4a4a4a)))
-                            .child("← Prev")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if index > 0 {
-                                    this.select_detail(index - 1, cx);
-                                }
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("next")
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .bg(rgb(0x333333))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgb(0x4a4a4a)))
-                            .child("Next →")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.select_detail(index + 1, cx);
-                            })),
-                    )
-                    .child(format!(
-                        "Post {} · {} · {} of {}",
-                        post.source_id,
-                        self.state.source_id(),
-                        index + 1,
-                        self.state.post_count()
-                    )),
-            )
+            .w(px(width))
+            .h(px(body_height))
+            .children(header)
             .child(
                 div()
                     .id("media")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .w(px(media_width))
-                    .h(px(media_height))
+                    .overflow_hidden()
                     .bg(rgb(0x000000))
                     .child(
                         div()
                             .id("media-box")
                             .relative()
-                            .w(px(fitted_w))
-                            .h(px(fitted_h))
+                            .size_full()
                             .child(media)
                             .child(controls)
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -2353,19 +2743,7 @@ impl Root {
                     ),
             )
             .child(options)
-            .child(
-                div()
-                    .id("facts")
-                    .text_sm()
-                    .child(format!(
-                        "{} × {} · score {} · {}",
-                        post.width,
-                        post.height,
-                        post.score,
-                        if post.is_video() { "video" } else { "image" }
-                    )),
-            )
-            .children(grouped)
+            .children(details)
             .into_any_element()
     }
 
@@ -2406,6 +2784,11 @@ impl Root {
         match http.authenticate() {
             Ok(()) => {
                 self.http = Some(http);
+                // A guest browsing limit and any thumbnails that failed under
+                // it should be retried now that the account is authenticated.
+                self.guest_capped = false;
+                self.more_error = None;
+                self.thumb_failed.clear();
                 self.status = format!("signed in to {}", kind.name());
             }
             Err(err) => self.status = format!("Sign-in failed: {err}"),
