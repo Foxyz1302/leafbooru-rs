@@ -144,8 +144,8 @@ impl AppState {
         )
     }
 
-    fn extensions(&self, id: PostId, variant: MediaVariant) -> &'static [&'static str] {
-        if variant == MediaVariant::Full && self.is_video(id) {
+    fn extensions_or(variant: MediaVariant, is_video: bool) -> &'static [&'static str] {
+        if variant == MediaVariant::Full && is_video {
             &["mp4", "webm", "bin"]
         } else {
             &["png", "jpg", "jpeg", "webp", "gif", "avif", "bin"]
@@ -166,8 +166,13 @@ impl AppState {
         }
     }
 
-    fn cached(&self, id: PostId, variant: MediaVariant) -> Option<(MediaData, PathBuf)> {
-        for extension in self.extensions(id, variant) {
+    fn cached_with(
+        &self,
+        id: PostId,
+        variant: MediaVariant,
+        is_video: bool,
+    ) -> Option<(MediaData, PathBuf)> {
+        for extension in Self::extensions_or(variant, is_video) {
             let key = self.key(id, variant, extension);
             let path = self.cache.path_for(&key);
             if let Some(bytes) = self.cache.get(&key) {
@@ -183,8 +188,17 @@ impl AppState {
         None
     }
 
-    fn fetch(&self, id: PostId, variant: MediaVariant) -> Result<(MediaData, PathBuf)> {
-        if let Some(cached) = self.cached(id, variant) {
+    fn cached(&self, id: PostId, variant: MediaVariant) -> Option<(MediaData, PathBuf)> {
+        self.cached_with(id, variant, self.is_video(id))
+    }
+
+    fn fetch_with(
+        &self,
+        id: PostId,
+        variant: MediaVariant,
+        is_video: bool,
+    ) -> Result<(MediaData, PathBuf)> {
+        if let Some(cached) = self.cached_with(id, variant, is_video) {
             return Ok(cached);
         }
         let data = self.source.media(id, variant)?;
@@ -198,6 +212,22 @@ impl AppState {
             },
             path,
         ))
+    }
+
+    fn fetch(&self, id: PostId, variant: MediaVariant) -> Result<(MediaData, PathBuf)> {
+        self.fetch_with(id, variant, self.is_video(id))
+    }
+
+    /// Fetch and cache a variant when the caller already knows whether the
+    /// post is a video. Used by shell-side workers that do not own the post
+    /// list (an empty worker `AppState` would otherwise miss video MP4s).
+    pub fn media_path(
+        &self,
+        id: PostId,
+        variant: MediaVariant,
+        is_video: bool,
+    ) -> Result<PathBuf> {
+        Ok(self.fetch_with(id, variant, is_video)?.1)
     }
 
     pub fn thumbnail_bytes(&self, id: PostId) -> Result<Vec<u8>> {

@@ -183,6 +183,48 @@ impl HttpBooru {
         }
     }
 
+    /// Send a request, retrying transient failures (408/429/5xx and network
+    /// errors) twice with a short backoff. Sankaku answers some browsing-limit
+    /// and throttling conditions with 408, so a single retry often recovers.
+    fn send_retrying(
+        &self,
+        label: &str,
+        build: impl Fn() -> reqwest::blocking::RequestBuilder,
+    ) -> Result<reqwest::blocking::Response> {
+        const BACKOFF_MS: [u64; 2] = [400, 900];
+        let mut attempt = 0usize;
+        loop {
+            match build().send() {
+                Ok(response) => {
+                    let status = response.status();
+                    let retryable = matches!(status.as_u16(), 408 | 429)
+                        || status.is_server_error();
+                    if status.is_success() {
+                        return Ok(response);
+                    }
+                    if retryable && attempt < BACKOFF_MS.len() {
+                        std::thread::sleep(std::time::Duration::from_millis(
+                            BACKOFF_MS[attempt],
+                        ));
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(CoreError::Source(format!(
+                        "{label} rejected: HTTP {}",
+                        status.as_u16()
+                    )));
+                }
+                Err(_) if attempt < BACKOFF_MS.len() => {
+                    std::thread::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt]));
+                    attempt += 1;
+                }
+                Err(_) => {
+                    return Err(CoreError::Source(format!("{label} request failed")));
+                }
+            }
+        }
+    }
+
     pub fn query_params(&self, query: &SearchQuery) -> Vec<(String, String)> {
         match self.kind {
             BooruKind::Gelbooru => {
@@ -506,12 +548,15 @@ fn upstream_source(value: &Value) -> Option<String> {
     str_field(value, "source").filter(|source| source != "removed")
 }
 
-fn gelbooru_tag_type(raw: &str) -> TagKind {
+/// Sankaku tag categories: 1 artist, 3 copyright, 4 character, 8 meta.
+/// Everything else (including 5) is general, matching Flutter's
+/// `_mapTagType` in `lib/booru/sankaku.dart`.
+fn sankaku_tag_type(raw: Option<i64>) -> TagKind {
     match raw {
-        "1" => TagKind::Artist,
-        "3" => TagKind::Copyright,
-        "4" => TagKind::Character,
-        "5" => TagKind::Meta,
+        Some(1) => TagKind::Artist,
+        Some(3) => TagKind::Copyright,
+        Some(4) => TagKind::Character,
+        Some(8) => TagKind::Meta,
         _ => TagKind::General,
     }
 }
@@ -574,17 +619,18 @@ fn parse_sankaku_post(value: &Value) -> Post {
             list.iter()
                 .filter_map(|item| {
                     let name = str_field(item, "tagName").or_else(|| str_field(item, "name"))?;
-                    let raw = item
-                        .get("type")
-                        .and_then(Value::as_str)
-                        .or_else(|| item.get("type").and_then(Value::as_i64).map(|_| "0"))
-                        .unwrap_or("0");
+                    // Sankaku sends `type` as a JSON number, not a string.
+                    let raw = item.get("type").and_then(|value| {
+                        value
+                            .as_i64()
+                            .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+                    });
                     let count = num_field(item, "count")
                         .max(num_field(item, "post_count"))
                         .max(num_field(item, "total_post_count")) as u32;
                     Some(Tag {
                         name,
-                        kind: gelbooru_tag_type(raw),
+                        kind: sankaku_tag_type(raw),
                         count,
                     })
                 })
@@ -628,7 +674,7 @@ impl BooruSource for HttpBooru {
 
     fn search(&self, query: &SearchQuery) -> Result<Page> {
         let params = self.query_params(query);
-        let request = match self.kind {
+        let response = self.send_retrying("search", || match self.kind {
             BooruKind::Gelbooru => self
                 .client
                 .get(GELBOORU_ENDPOINT)
@@ -648,16 +694,7 @@ impl BooruSource for HttpBooru {
                 }
                 request
             }
-        };
-        let response = request
-            .send()
-            .map_err(|_| CoreError::Source("search request failed".to_owned()))?;
-        if !response.status().is_success() {
-            return Err(CoreError::Source(format!(
-                "search rejected: HTTP {}",
-                response.status().as_u16()
-            )));
-        }
+        })?;
         let body: Value = response
             .json()
             .map_err(|_| CoreError::Source("search response invalid".to_owned()))?;
@@ -688,24 +725,18 @@ impl BooruSource for HttpBooru {
             .get(&(id, variant))
             .cloned()
             .ok_or_else(|| CoreError::Source("no media URL for post".to_owned()))?;
-        let mut request = self.client.get(&entry.url);
-        if self.kind == BooruKind::Sankaku {
-            request = request
-                .header("api-version", "2")
-                .header("Referer", "https://www.sankakucomplex.com/");
-            if let Ok(Some(token)) = self.token.lock().as_deref() {
-                request = request.bearer_auth(token);
+        let response = self.send_retrying("media", || {
+            let mut request = self.client.get(&entry.url);
+            if self.kind == BooruKind::Sankaku {
+                request = request
+                    .header("api-version", "2")
+                    .header("Referer", "https://www.sankakucomplex.com/");
+                if let Ok(Some(token)) = self.token.lock().as_deref() {
+                    request = request.bearer_auth(token);
+                }
             }
-        }
-        let response = request
-            .send()
-            .map_err(|_| CoreError::Source("media request failed".to_owned()))?;
-        if !response.status().is_success() {
-            return Err(CoreError::Source(format!(
-                "media rejected: HTTP {}",
-                response.status().as_u16()
-            )));
-        }
+            request
+        })?;
         let content_type = response
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -773,7 +804,9 @@ mod tests {
                 "preview_url": "https://example.invalid/preview.png",
                 "tags": [
                     {"tagName": "alpha", "type": "1", "count": "12"},
-                    {"name": "beta", "type": "4", "post_count": 3}
+                    {"name": "beta", "type": 4, "post_count": 3},
+                    {"name": "gamma", "type": 8},
+                    {"name": "delta", "type": 5}
                 ]
             }],
             "meta": {"next": "cursor-value"}
@@ -788,6 +821,9 @@ mod tests {
         assert_eq!(post.tags[0].kind, TagKind::Artist);
         assert_eq!(post.tags[1].kind, TagKind::Character);
         assert_eq!(post.tags[0].count, 12);
+        // Sankaku sends numeric types; 8 is meta and 5 stays general.
+        assert_eq!(post.tags[2].kind, TagKind::Meta);
+        assert_eq!(post.tags[3].kind, TagKind::General);
     }
 
     #[test]

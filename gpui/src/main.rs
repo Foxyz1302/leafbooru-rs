@@ -35,6 +35,16 @@ const PREFETCH: usize = 5;
 const THUMBNAIL_LIMIT: usize = 80;
 const THUMB_WORKERS: usize = 4;
 
+fn friendly_more_error(error: &str) -> String {
+    if error.contains("HTTP 408") || error.contains("HTTP 429") {
+        // Sankaku advertises browsing-limit-post: 200 to anonymous clients and
+        // answers later pages with 408. Retrying immediately just repeats it.
+        "Browsing limit reached · sign in or retry later".to_owned()
+    } else {
+        error.to_owned()
+    }
+}
+
 /// Append thumbnail failures for diagnosis. Logs the source post ID and the
 /// error only — never tags, URLs or media bytes.
 fn log_thumb_error(source: &str, source_id: &str, error: &str) {
@@ -478,6 +488,8 @@ struct Root {
     more_job: Option<(u64, Receiver<leafbooru_core::Result<ResultPage>>)>,
     more_timer: Option<Task<()>>,
     more_loading: bool,
+    /// Last page-fetch failure; blocks auto-retry until the user asks again.
+    more_error: Option<String>,
     /// Bumped on every search and source switch. In-flight page/thumbnail
     /// results from an older generation are discarded.
     search_gen: u64,
@@ -571,6 +583,7 @@ impl Root {
             more_job: None,
             more_timer: None,
             more_loading: false,
+            more_error: None,
             search_gen: 0,
             status: "synthetic fixtures · offline".to_owned(),
             settings_open: false,
@@ -609,6 +622,7 @@ impl Root {
         self.more_job = None;
         self.more_timer = None;
         self.more_loading = false;
+        self.more_error = None;
         let cache = DiskCache::new(std::env::temp_dir().join("leafbooru-gpui-cache"))
             .expect("cache directory");
         if let Some(kind) = choice.kind() {
@@ -657,6 +671,7 @@ impl Root {
         self.more_job = None;
         self.more_timer = None;
         self.more_loading = false;
+        self.more_error = None;
 
         let source = self.state.source();
         let (tx, rx) = mpsc::channel();
@@ -735,7 +750,7 @@ impl Root {
 
     /// Fetch the next page on a worker thread; never block render.
     fn request_more(&mut self, cx: &mut Context<Self>) {
-        if self.more_loading || self.searching {
+        if self.more_loading || self.searching || self.more_error.is_some() {
             return;
         }
         let Some(query) = self.state.next_page_query() else {
@@ -780,6 +795,7 @@ impl Root {
         match rx.try_recv() {
             Ok(Ok(page)) => {
                 self.more_loading = false;
+                self.more_error = None;
                 self.state.apply_more(page);
                 self.status = format!(
                     "{} posts · {} · page {} · “{}”",
@@ -793,7 +809,9 @@ impl Root {
             }
             Ok(Err(err)) => {
                 self.more_loading = false;
-                self.status = err.to_string();
+                let message = friendly_more_error(&err.to_string());
+                self.more_error = Some(message.clone());
+                self.status = message;
                 cx.notify();
                 true
             }
@@ -1750,12 +1768,14 @@ impl Root {
         let footer_height = 34.0;
         let footer_text = if self.more_loading {
             "Loading more…".to_owned()
+        } else if self.more_error.is_some() {
+            "Could not load more · Retry".to_owned()
         } else if self.state.has_more() {
             "Scroll for more".to_owned()
         } else {
             format!("End of results · {} posts", self.state.post_count())
         };
-        let footer = div()
+        let mut footer = div()
             .id("grid-footer")
             .absolute()
             .top(px(self.layout.content_height + 10.0))
@@ -1766,9 +1786,22 @@ impl Root {
             .items_center()
             .justify_center()
             .text_sm()
-            .text_color(rgb(0x888888))
-            .child(footer_text)
-            .into_any_element();
+            .text_color(if self.more_error.is_some() {
+                rgb(0xf87171)
+            } else {
+                rgb(0x888888)
+            })
+            .child(footer_text);
+        if self.more_error.is_some() {
+            footer = footer
+                .cursor_pointer()
+                .hover(|style| style.text_color(rgb(0xdddddd)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.more_error = None;
+                    this.request_more(cx);
+                }));
+        }
+        let footer = footer.into_any_element();
         let content_height =
             (self.layout.content_height + footer_height + 20.0).max(viewport_height);
         let mut children = Vec::with_capacity(tiles.len() + 3);
