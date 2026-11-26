@@ -9,7 +9,8 @@ Experimental Rust port of **leafbooru** in pursuit of better performance. **Goal
 - `cargo test -p leafbooru-core` (34 tests, offline/synthetic)
 - `cargo check -p leafbooru-renderer --features mpv,color-chain`
 - `cargo run -p leafbooru-desktop` (egui baseline/reference)
-- `cargo run -p leafbooru-gpui` (gpui-ce 0.3 experiment)
+- `cargo run -p leafbooru-gpui` (fast iteration only; debug gpui/wgpu is much slower)
+- `cargo run --release -p leafbooru-gpui` (perf/feel checks; release binary ~53 MB, fresh build ~3.5 min)
 - `cargo run -p leafbooru-gpui-kit-probe --bin input_check` (gpui-kit 0.11 headless probe)
 - Android: no `rustup`/`aarch64-linux-android` std and no reliable device here; no APK can be built. Do not claim otherwise.
 - `cargo test -p leafbooru-gpui-kit-probe` currently crashes rustc (test-harness stack overflow); do not use it as a green gate until fixed.
