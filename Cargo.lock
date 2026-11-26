@@ -5980,8 +5980,6 @@ dependencies = [
 [[package]]
 name = "mpv-engine"
 version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab8b31b8a3e9c33ea806dca00998d9be4d31c574e06df71fb90a3e5e23db5ebb"
 dependencies = [
  "ash",
  "libc",
@@ -10827,8 +10825,6 @@ dependencies = [
 [[package]]
 name = "wgpu-external-frame"
 version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "281c4db2ca90300db1f1f44a90332d09dc9f4e551314d2aa36f3d6f15ad307ed"
 dependencies = [
  "ash",
  "glow",
@@ -10866,8 +10862,6 @@ dependencies = [
 [[package]]
 name = "wgpu-hal"
 version = "29.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97ace1c17727311c22a46e4e3faf56ea6de81af99dcc839bdfb54857b94d448d"
 dependencies = [
  "android_system_properties",
  "arrayvec",

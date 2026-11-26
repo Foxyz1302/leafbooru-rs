@@ -1,6 +1,14 @@
 [workspace]
 resolver = "2"
 members = ["core", "renderer", "desktop", "android", "gpui", "gpui-kit-probe"]
+# Vendored, patched dependencies. They are path dependencies, not members.
+# - mpv-engine: tiled DMA-BUF export for NVIDIA (see vendor/mpv-engine/PATCHES.md)
+# - wgpu-hal: backports VK_EXT_image_drm_format_modifier from wgpu-hal 30
+exclude = ["vendor/mpv-engine", "vendor/wgpu-hal", "vendor/wgpu-external-frame"]
+
+[patch.crates-io]
+wgpu-hal = { path = "vendor/wgpu-hal" }
+wgpu-external-frame = { path = "vendor/wgpu-external-frame" }
 
 [workspace.package]
 version = "0.1.0"
@@ -20,5 +28,5 @@ wgpu = "=30.0.1"
 pollster = "0.4"
 egui = "0.37.0"
 eframe = "0.37.0"
-mpv-engine = { version = "0.2.1", features = ["export", "wgpu"] }
+mpv-engine = { path = "vendor/mpv-engine", version = "0.2.1", features = ["export", "wgpu"] }
 mpv-wgpu = "0.1.0"

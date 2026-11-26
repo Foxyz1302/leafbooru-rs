@@ -14,7 +14,7 @@ gpui_ce_wgpu = { version = "0.3.0", features = ["wgpu-surfaces"] }
 gpui_ce_elements = "0.3.0"
 wgpu = "29.0.4"
 wgpu-external-frame = "0.1.1"
-mpv-engine = { version = "0.2.1", default-features = false, features = ["export"] }
+mpv-engine = { path = "../vendor/mpv-engine", version = "0.2.1", default-features = false, features = ["export"] }
 anyhow = "1"
 pollster = "0.4"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif", "avif"] }
