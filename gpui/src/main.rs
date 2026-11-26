@@ -13,9 +13,9 @@ use gpui::{
     Animation, AnimationExt, App, Bounds, ClipboardItem, Context, ElementInputHandler,
     EntityInputHandler, FocusHandle, Focusable as _, ImageSource, IntoElement, KeyDownEvent,
     ObjectFit, Pixels, Point, Render, ScrollHandle, SpringAnimation, Subscription, SurfaceSource,
-    Task, Transformation,
+    Task,
     UTF16Selection, Window, WindowOptions, canvas, div, ease_out_quint, img, millis,
-    prelude::*, px, radians, rgb, rgba, spring, surface, svg, utf16_to_utf8_offset,
+    prelude::*, px, rgb, rgba, spring, surface, utf16_to_utf8_offset,
     utf8_to_utf16_offset,
 };
 use gpui_ce_elements::editable_text::{
@@ -44,32 +44,45 @@ const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 /// A 270° arc over a faint full ring. GPUI rasterizes it as an alpha mask and
 /// tints it with the element's `text_color`, so the two stroke opacities keep
 /// their contrast after tinting.
-/// A classic segmented spinner: twelve radial dashes with a fading tail. The
-/// SVG is a single alpha mask, so the opacities survive tinting.
-const SPINNER_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><line x1="17.20" y1="12.00" x2="21.40" y2="12.00" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-opacity="1.00"/><line x1="16.50" y1="14.60" x2="20.14" y2="16.70" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-opacity="0.92"/><line x1="14.60" y1="16.50" x2="16.70" y2="20.14" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-opacity="0.84"/><line x1="12.00" y1="17.20" x2="12.00" y2="21.40" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-opacity="0.76"/><line x1="9.40" y1="16.50" x2="7.30" y2="20.14" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-opacity="0.68"/><line x1="7.50" y1="14.60" x2="3.86" y2="16.70" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-opacity="0.60"/><line x1="6.80" y1="12.00" x2="2.60" y2="12.00" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-opacity="0.52"/><line x1="7.50" y1="9.40" x2="3.86" y2="7.30" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-opacity="0.44"/><line x1="9.40" y1="7.50" x2="7.30" y2="3.86" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-opacity="0.36"/><line x1="12.00" y1="6.80" x2="12.00" y2="2.60" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-opacity="0.28"/><line x1="14.60" y1="7.50" x2="16.70" y2="3.86" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-opacity="0.20"/><line x1="16.50" y1="9.40" x2="20.14" y2="7.30" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-opacity="0.12"/></svg>"##;
-
-/// A small rotating spinner. `id` must be unique and stable per call site.
+/// Three pulsing dots. One animation drives all three phases, so there is no
+/// rotation to alias at 75/144 Hz and no per-dot timer. `id` must be unique and
+/// stable per call site.
 ///
 /// Each visible spinner schedules display frames, and every animation frame
 /// re-renders the whole Root view. Keep spinners few and small; never put one
 /// in every tile. Under reduce motion the repeating animation rests at its
-/// start progress, which still draws the static segmented ring.
+/// start progress, which still draws three legible dots.
 fn spinner(id: &'static str, size: f32, color: gpui::Rgba) -> gpui::AnyElement {
-    svg()
-        .data(SPINNER_SVG)
-        .size(px(size))
+    let dot = (size * 0.28).clamp(4.0, 8.0);
+    let gap = (size * 0.18).max(2.0);
+    div()
         .flex_none()
-        .text_color(color)
+        .flex()
+        .items_center()
+        .gap(px(gap))
+        .h(px(size))
         .with_animation(
             id,
-            // No with_max_fps: each capped animation owns its own timer and
-            // notifies independently of vsync, so two indicators double the
-            // renders (and judder on 75 Hz). request_animation_frame is
-            // coalesced to one render per display frame.
-            Animation::new(millis(1200)).repeat_synced(),
-            |icon, delta| {
-                // Draw-only rotation: layout and hitbox stay put.
-                icon.with_transformation(Transformation::rotate(radians(360.0 * delta)))
+            Animation::new(millis(1000)).repeat_synced(),
+            move |_, delta| {
+                let dots: Vec<gpui::AnyElement> = (0..3)
+                    .map(|index| {
+                        let phase = (delta + index as f32 / 3.0) % 1.0;
+                        let wave = 0.5 - 0.5 * (phase * std::f32::consts::TAU).cos();
+                        div()
+                            .size(px(dot))
+                            .rounded_full()
+                            .bg(color)
+                            .opacity(0.25 + 0.75 * wave)
+                            .into_any_element()
+                    })
+                    .collect();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(gap))
+                    .h(px(size))
+                    .children(dots)
             },
         )
         .into_any_element()
@@ -267,8 +280,98 @@ fn compact_duration(ms: u64) -> String {
     }
 }
 
+#[derive(Clone)]
+struct TileOverlayData {
+    info: gpui::SharedString,
+    duration: Option<gpui::SharedString>,
+    ai: bool,
+    copyright: Option<gpui::SharedString>,
+    artist: Option<gpui::SharedString>,
+}
+
+fn ellipsize(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(max_chars * 4);
+    for ch in text.chars().take(max_chars) {
+        out.push(ch);
+    }
+    out.push('…');
+    out
+}
+
+/// Everything a tile overlay needs, computed once per post instead of on every
+/// scroll/animation frame.
+fn tile_overlay_data(post: &Post) -> TileOverlayData {
+    let extension = tile_extension(post);
+    let mut info_parts: Vec<String> = Vec::new();
+    if let Some(size) = post.file_size {
+        info_parts.push(human_file_size_compact(size));
+    }
+    if post.width > 0 && post.height > 0 {
+        info_parts.push(human_readable_resolution(post.width, post.height));
+    }
+    if let Some(extension) = extension.as_ref() {
+        info_parts.push(extension.clone());
+    }
+    let duration = post.duration_ms.map(|duration| {
+        let marker = if post.is_video() {
+            "▶ "
+        } else if extension
+            .as_deref()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("GIF") || extension.eq_ignore_ascii_case("WEBP"))
+        {
+            "GIF "
+        } else {
+            ""
+        };
+        gpui::SharedString::from(format!("{marker}{}", compact_duration(duration)))
+    });
+
+    let mut ai = false;
+    let mut copyright: Option<String> = None;
+    let mut artist: Option<(String, u32)> = None;
+    let mut artist_extra = 0usize;
+    for tag in &post.tags {
+        if !ai
+            && (tag.name.eq_ignore_ascii_case("ai-created")
+                || tag.name.eq_ignore_ascii_case("ai_created"))
+        {
+            ai = true;
+        }
+        match tag.kind {
+            TagKind::Copyright if copyright.is_none() => copyright = Some(tag.name.clone()),
+            TagKind::Artist if artist.is_none() => artist = Some((tag.name.clone(), tag.count)),
+            TagKind::Artist => artist_extra += 1,
+            _ => {}
+        }
+    }
+    let copyright = copyright.map(|name| gpui::SharedString::from(ellipsize(&name, 16)));
+    let artist = artist.map(|(name, count)| {
+        let suffix = if artist_extra > 0 {
+            format!(" +{artist_extra}")
+        } else {
+            String::new()
+        };
+        gpui::SharedString::from(ellipsize(&format!("{name}{suffix} {count}"), 20))
+    });
+    TileOverlayData {
+        info: gpui::SharedString::from(info_parts.join(" · ")),
+        duration,
+        ai,
+        copyright,
+        artist,
+    }
+}
+
+fn debug_tiles_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("LEAFBOORU_DEBUG_TILES").is_some())
+}
+
 /// Small translucent info chip over a grid tile.
-fn tile_info_chip(text: String) -> gpui::AnyElement {
+fn tile_info_chip(text: gpui::SharedString) -> gpui::AnyElement {
     div()
         .flex_none()
         .p(px(4.0))
@@ -276,6 +379,7 @@ fn tile_info_chip(text: String) -> gpui::AnyElement {
         .bg(rgba(0x00000073))
         .text_size(px(10.0))
         .text_color(rgba(0xffffffb3))
+        .whitespace_nowrap()
         .child(text)
         .into_any_element()
 }
@@ -283,7 +387,7 @@ fn tile_info_chip(text: String) -> gpui::AnyElement {
 /// Tinted, translucent tag badge over a grid tile. The inner label truncates
 /// with an ellipsis at `max_width`.
 fn tile_tag_badge(
-    text: String,
+    text: gpui::SharedString,
     color: gpui::Rgba,
     background: gpui::Rgba,
     border: gpui::Rgba,
@@ -292,6 +396,7 @@ fn tile_tag_badge(
     div()
         .flex_none()
         .max_w(px(max_width))
+        .overflow_hidden()
         .px(px(5.0))
         .py(px(2.0))
         .rounded(px(6.0))
@@ -300,7 +405,8 @@ fn tile_tag_badge(
         .border_color(border)
         .text_size(px(10.0))
         .text_color(color)
-        .child(div().truncate().child(text))
+        .whitespace_nowrap()
+        .child(text)
         .into_any_element()
 }
 
@@ -949,12 +1055,6 @@ struct Root {
     detail_scroll: ScrollHandle,
     scroll: ScrollHandle,
     last_width: f32,
-    /// Last grid scroll offset and whether the grid is actively moving. Tile
-    /// info/tag overlays are hidden during movement and restored shortly
-    /// after it stops; rebuilding many text chips per frame is a scroll cost.
-    grid_scroll_last: f32,
-    grid_scroll_active: bool,
-    grid_scroll_timer: Option<Task<()>>,
     layout: leafbooru_core::WaterfallLayout,
     layout_aspects: Vec<f32>,
     visible: HashSet<PostId>,
@@ -966,6 +1066,7 @@ struct Root {
     thumb_pending: HashSet<PostId>,
     thumb_failed: HashSet<PostId>,
     thumb_no_preview: HashSet<PostId>,
+    tile_overlays: HashMap<PostId, TileOverlayData>,
     thumb_timer: Option<Task<()>>,
     thumb_poll_active: bool,
     more_job: Option<(u64, Receiver<leafbooru_core::Result<ResultPage>>)>,
@@ -1208,9 +1309,6 @@ impl Root {
             detail_scroll: ScrollHandle::new(),
             scroll: ScrollHandle::new(),
             last_width: 0.0,
-            grid_scroll_last: 0.0,
-            grid_scroll_active: false,
-            grid_scroll_timer: None,
             layout: waterfall_layout(&[], 0.0, MAX_TILE_EXTENT, SPACING),
             layout_aspects: Vec::new(),
             visible: HashSet::new(),
@@ -1222,6 +1320,7 @@ impl Root {
             thumb_pending: HashSet::new(),
             thumb_failed: HashSet::new(),
             thumb_no_preview: HashSet::new(),
+            tile_overlays: HashMap::new(),
             thumb_timer: None,
             thumb_poll_active: false,
             more_job: None,
@@ -1263,6 +1362,7 @@ impl Root {
         self.thumb_pending.clear();
         self.thumb_failed.clear();
         self.thumb_no_preview.clear();
+        self.tile_overlays.clear();
         self.thumb_poll_active = false;
     }
 
@@ -1731,7 +1831,7 @@ impl Root {
             let mut ticks = 0u32;
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(16))
+                    .timer(Duration::from_millis(8))
                     .await;
                 ticks = ticks.wrapping_add(1);
                 // Before the first frame is presented, poll slowly for the
@@ -3311,26 +3411,16 @@ impl Root {
                 .child(message)
                 .into_any_element();
         }
-        // Hide tile overlays while the grid is moving; rebuilding many text
-        // chips per frame competes with image uploads. They return ~180 ms
-        // after scrolling stops.
-        let scroll_now = self.scroll.offset().y.as_f32();
-        if (scroll_now - self.grid_scroll_last).abs() > 0.5 {
-            self.grid_scroll_last = scroll_now;
-            self.grid_scroll_active = true;
-            self.grid_scroll_timer = Some(cx.spawn(
-                async move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(180))
-                        .await;
-                    let _ = this.update(cx, |this, cx| {
-                        this.grid_scroll_active = false;
-                        cx.notify();
-                    });
-                },
-            ));
+        let show_overlays = tile_overlays_enabled();
+        if show_overlays {
+            for post in self.state.posts() {
+                if self.visible.contains(&post.id) {
+                    self.tile_overlays
+                        .entry(post.id)
+                        .or_insert_with(|| tile_overlay_data(post));
+                }
+            }
         }
-        let show_overlays = tile_overlays_enabled() && !self.grid_scroll_active;
         let tiles: Vec<gpui::AnyElement> = self
             .layout
             .tiles
@@ -3349,10 +3439,11 @@ impl Root {
                 }
                 let x = column as f32 * (tile_width + SPACING);
                 let image: gpui::AnyElement = if let Some(path) = self.thumb_paths.get(&id) {
+                    // Deliberately no id: grid previews stay static even if a
+                    // preview happens to be animated. Animated Img elements
+                    // request a frame on every layout pass, which would force
+                    // the whole grid to re-render forever.
                     img(path.clone())
-                        // Animated GIF/WebP frames are stored per element id;
-                        // without one gpui shows only the first frame.
-                        .id(("thumb-img", id))
                         .size_full()
                         .object_fit(ObjectFit::Cover)
                         .with_loading(|| {
@@ -3411,7 +3502,7 @@ impl Root {
                         .child("Loading…")
                         .into_any_element()
                 };
-                let debug_label = std::env::var_os("LEAFBOORU_DEBUG_TILES").map(|_| {
+                let debug_label = debug_tiles_enabled().then(|| {
                     div()
                         .id(format!("tile-label-{id}"))
                         .absolute()
@@ -3427,119 +3518,72 @@ impl Root {
                 // Flutter-style overlays: info chips along the top, tag badges
                 // along the bottom, all absolute inside the image area and
                 // below the transparent click layer.
-                let mut ai_created = false;
-                let mut copyright_name: Option<String> = None;
-                let mut artist: Option<(String, u32)> = None;
-                let mut artist_extra: usize = 0;
-                for tag in &post.tags {
-                    // Case-insensitive without allocating: this runs for
-                    // every tag of every visible tile.
-                    if !ai_created
-                        && (tag.name.eq_ignore_ascii_case("ai-created")
-                            || tag.name.eq_ignore_ascii_case("ai_created"))
-                    {
-                        ai_created = true;
-                    }
-                    match tag.kind {
-                        TagKind::Copyright if copyright_name.is_none() => {
-                            copyright_name = Some(tag.name.clone());
+                let overlay = if show_overlays {
+                    self.tile_overlays.get(&id).map(|data| {
+                        let mut info_row = div()
+                            .flex()
+                            .items_start()
+                            .gap(px(2.0))
+                            .w_full()
+                            .p(px(4.0))
+                            .child(tile_info_chip(data.info.clone()))
+                            .child(div().flex_1());
+                        if let Some(duration) = &data.duration {
+                            info_row = info_row.child(tile_info_chip(duration.clone()));
                         }
-                        TagKind::Artist if artist.is_none() => {
-                            artist = Some((tag.name.clone(), tag.count));
+                        let mut tag_row = div()
+                            .flex()
+                            .flex_wrap()
+                            .items_end()
+                            .gap(px(4.0))
+                            .w_full()
+                            .p(px(4.0));
+                        let mut has_badges = false;
+                        if data.ai {
+                            tag_row = tag_row.child(tile_tag_badge(
+                                gpui::SharedString::from("AI"),
+                                rgb(0xf59e0b),
+                                rgba(0x1d130184),
+                                rgba(0xf59e0b59),
+                                80.0,
+                            ));
+                            has_badges = true;
                         }
-                        TagKind::Artist => artist_extra += 1,
-                        _ => {}
-                    }
-                }
-                let extension = tile_extension(post);
-                let mut info_row = div()
-                    .flex()
-                    .items_start()
-                    .gap(px(2.0))
-                    .w_full()
-                    .p(px(4.0));
-                if let Some(size) = post.file_size {
-                    info_row = info_row.child(tile_info_chip(human_file_size_compact(size)));
-                }
-                if post.width > 0 && post.height > 0 {
-                    info_row = info_row.child(tile_info_chip(human_readable_resolution(
-                        post.width,
-                        post.height,
-                    )));
-                }
-                if let Some(extension) = extension.as_ref() {
-                    info_row = info_row.child(tile_info_chip(extension.clone()));
-                }
-                info_row = info_row.child(div().flex_1());
-                if let Some(duration) = post.duration_ms {
-                    let lowered_extension = extension.as_deref().map(str::to_ascii_lowercase);
-                    let marker = if post.is_video() {
-                        Some("▶")
-                    } else if matches!(lowered_extension.as_deref(), Some("gif") | Some("webp")) {
-                        Some("GIF")
-                    } else {
-                        None
-                    };
-                    let label = match marker {
-                        Some(marker) => format!("{marker} {}", compact_duration(duration)),
-                        None => compact_duration(duration),
-                    };
-                    info_row = info_row.child(tile_info_chip(label));
-                }
-                let mut tag_row = div()
-                    .flex()
-                    .flex_wrap()
-                    .items_end()
-                    .gap(px(4.0))
-                    .w_full()
-                    .p(px(4.0));
-                let mut has_badges = false;
-                if ai_created {
-                    tag_row = tag_row.child(tile_tag_badge(
-                        "AI".to_owned(),
-                        rgb(0xf59e0b),
-                        rgba(0x1d130184),
-                        rgba(0xf59e0b59),
-                        80.0,
-                    ));
-                    has_badges = true;
-                }
-                if let Some(name) = copyright_name {
-                    tag_row = tag_row.child(tile_tag_badge(
-                        name,
-                        rgb(0xa855f7),
-                        rgba(0x140a1e84),
-                        rgba(0xa855f759),
-                        100.0,
-                    ));
-                    has_badges = true;
-                }
-                if let Some((name, count)) = artist {
-                    let suffix = if artist_extra > 0 {
-                        format!(" +{artist_extra}")
-                    } else {
-                        String::new()
-                    };
-                    tag_row = tag_row.child(tile_tag_badge(
-                        format!("{name}{suffix} {count}"),
-                        rgb(0xef4444),
-                        rgba(0x1d080884),
-                        rgba(0xef444459),
-                        130.0,
-                    ));
-                    has_badges = true;
-                }
-                let mut overlay = div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .flex_col()
-                    .justify_between()
-                    .child(info_row);
-                if has_badges {
-                    overlay = overlay.child(tag_row);
-                }
-                let overlay = show_overlays.then(|| overlay.into_any_element());
+                        if let Some(name) = &data.copyright {
+                            tag_row = tag_row.child(tile_tag_badge(
+                                name.clone(),
+                                rgb(0xa855f7),
+                                rgba(0x140a1e84),
+                                rgba(0xa855f759),
+                                100.0,
+                            ));
+                            has_badges = true;
+                        }
+                        if let Some(name) = &data.artist {
+                            tag_row = tag_row.child(tile_tag_badge(
+                                name.clone(),
+                                rgb(0xef4444),
+                                rgba(0x1d080884),
+                                rgba(0xef444459),
+                                130.0,
+                            ));
+                            has_badges = true;
+                        }
+                        let mut overlay = div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .flex_col()
+                            .justify_between()
+                            .child(info_row);
+                        if has_badges {
+                            overlay = overlay.child(tag_row);
+                        }
+                        overlay.into_any_element()
+                    })
+                } else {
+                    None
+                };
                 Some(
                     div()
                         .id(format!("tile-{id}"))
