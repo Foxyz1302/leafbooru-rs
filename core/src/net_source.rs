@@ -69,6 +69,38 @@ pub struct SourceCredentials {
     pub logged_in: bool,
 }
 
+impl SourceCredentials {
+    /// Parse the credentials Gelbooru shows on its API page — a full URL or a
+    /// bare query fragment such as `&api_key=...&user_id=4...`. Parameter order
+    /// does not matter; surrounding text/quotes are ignored.
+    pub fn from_gelbooru_paste(text: &str) -> Option<Self> {
+        let user = query_value(text, "user_id")?;
+        let key = query_value(text, "api_key")?;
+        Some(Self {
+            user,
+            key,
+            logged_in: false,
+        })
+    }
+}
+
+fn query_value(text: &str, name: &str) -> Option<String> {
+    let needle = format!("{name}=");
+    let start = text.find(&needle)? + needle.len();
+    let rest = &text[start..];
+    let end = rest
+        .find(|ch: char| {
+            matches!(ch, '&' | '#' | '?' | '"' | '\'' | '>' | '<') || ch.is_whitespace()
+        })
+        .unwrap_or(rest.len());
+    let value = rest[..end].trim();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.to_owned())
+    }
+}
+
 #[derive(Clone, Debug)]
 struct MediaUrl {
     url: String,
@@ -1013,6 +1045,27 @@ mod tests {
         assert_ne!(opaque.id, numeric.id);
         assert_ne!(opaque.id, numeric_number.id);
         assert_ne!(opaque.source_id, numeric.source_id);
+    }
+
+    #[test]
+    fn parses_gelbooru_credentials_paste() {
+        let from_url = SourceCredentials::from_gelbooru_paste(
+            "https://gelbooru.com/index.php?page=account&s=options&api_key=abc123&user_id=42",
+        )
+        .unwrap();
+        assert_eq!(from_url.user, "42");
+        assert_eq!(from_url.key, "abc123");
+        assert!(!from_url.logged_in);
+
+        let from_fragment = SourceCredentials::from_gelbooru_paste(
+            "&user_id=7&api_key=deadbeef ",
+        )
+        .unwrap();
+        assert_eq!(from_fragment.user, "7");
+        assert_eq!(from_fragment.key, "deadbeef");
+
+        assert!(SourceCredentials::from_gelbooru_paste("api_key=only").is_none());
+        assert!(SourceCredentials::from_gelbooru_paste("").is_none());
     }
 
     #[test]

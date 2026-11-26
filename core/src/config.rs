@@ -1,0 +1,196 @@
+//! Persisted user settings: selected source, last query and per-source
+//! credentials. Kept UI-agnostic so every shell shares one file format.
+//!
+//! The file lives at `$XDG_CONFIG_HOME/leafbooru/config.json` (falling back to
+//! `~/.config/leafbooru/config.json`) and is written atomically with `0600`
+//! permissions on Unix. Credentials are plain text on disk (the same approach
+//! as the Flutter app's Hive `booru_auth` box); the login state itself is not
+//! persisted.
+
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::models::{CoreError, Result};
+
+pub const SOURCE_FIXTURE: &str = "fixture";
+pub const SOURCE_GELBOORU: &str = "gelbooru";
+pub const SOURCE_SANKAKU: &str = "sankaku";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StoredAccount {
+    pub user: String,
+    pub key: String,
+}
+
+impl StoredAccount {
+    pub fn is_empty(&self) -> bool {
+        self.user.trim().is_empty() && self.key.trim().is_empty()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StoredSettings {
+    /// `fixture`, `gelbooru` or `sankaku`.
+    pub source: String,
+    /// Last submitted query, restored into the search field on startup.
+    pub query: String,
+    pub gelbooru: StoredAccount,
+    pub sankaku: StoredAccount,
+}
+
+impl Default for StoredSettings {
+    fn default() -> Self {
+        Self {
+            source: SOURCE_FIXTURE.to_owned(),
+            query: String::new(),
+            gelbooru: StoredAccount::default(),
+            sankaku: StoredAccount::default(),
+        }
+    }
+}
+
+impl StoredSettings {
+    pub fn account(&self, source: &str) -> &StoredAccount {
+        match source {
+            SOURCE_GELBOORU => &self.gelbooru,
+            SOURCE_SANKAKU => &self.sankaku,
+            _ => &self.gelbooru,
+        }
+    }
+
+    pub fn account_mut(&mut self, source: &str) -> &mut StoredAccount {
+        match source {
+            SOURCE_GELBOORU => &mut self.gelbooru,
+            SOURCE_SANKAKU => &mut self.sankaku,
+            _ => &mut self.gelbooru,
+        }
+    }
+}
+
+pub fn config_path() -> PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config"))
+        })
+        .unwrap_or_else(|| PathBuf::from(".config"));
+    base.join("leafbooru").join("config.json")
+}
+
+pub fn load_settings() -> StoredSettings {
+    load_settings_from(&config_path())
+}
+
+/// Missing or unreadable files fall back to defaults; a corrupt settings file
+/// must never stop the app from starting.
+pub fn load_settings_from(path: &Path) -> StoredSettings {
+    fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_settings(settings: &StoredSettings) -> Result<PathBuf> {
+    save_settings_to(&config_path(), settings)
+}
+
+pub fn save_settings_to(path: &Path, settings: &StoredSettings) -> Result<PathBuf> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+    let json = serde_json::to_vec_pretty(settings)
+        .map_err(|err| CoreError::Config(err.to_string()))?;
+    let tmp = path.with_extension("json.tmp");
+    {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        file.write_all(&json)?;
+        file.sync_all()?;
+    }
+    fs::rename(&tmp, path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(path.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    fn temp_path() -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir()
+            .join(format!("leafbooru-settings-{nanos}"))
+            .join("config.json")
+    }
+
+    #[test]
+    fn settings_round_trip_per_source_accounts() {
+        let path = temp_path();
+        let mut settings = StoredSettings::default();
+        settings.source = SOURCE_SANKAKU.to_owned();
+        settings.query = "rating:s".to_owned();
+        settings.sankaku = StoredAccount {
+            user: "user@example.invalid".to_owned(),
+            key: "secret".to_owned(),
+        };
+        settings.gelbooru = StoredAccount {
+            user: "42".to_owned(),
+            key: "abcdef".to_owned(),
+        };
+        save_settings_to(&path, &settings).unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded, settings);
+        assert_eq!(loaded.account(SOURCE_SANKAKU).user, "user@example.invalid");
+        assert_eq!(loaded.account(SOURCE_GELBOORU).key, "abcdef");
+        assert!(!loaded.account(SOURCE_GELBOORU).is_empty());
+    }
+
+    #[test]
+    fn missing_or_corrupt_settings_fall_back_to_defaults() {
+        let missing = temp_path();
+        assert_eq!(load_settings_from(&missing), StoredSettings::default());
+
+        let corrupt = temp_path();
+        fs::create_dir_all(corrupt.parent().unwrap()).unwrap();
+        fs::write(&corrupt, b"{not json").unwrap();
+        assert_eq!(load_settings_from(&corrupt), StoredSettings::default());
+        assert_eq!(StoredSettings::default().source, SOURCE_FIXTURE);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_file_is_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let path = temp_path();
+        save_settings_to(&path, &StoredSettings::default()).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+}

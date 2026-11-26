@@ -2,6 +2,7 @@
 //! No egui/eframe/wgpu types may appear in this crate.
 
 pub mod cache;
+pub mod config;
 pub mod fixtures;
 pub mod layout;
 pub mod models;
@@ -10,6 +11,10 @@ pub mod source;
 pub mod state;
 
 pub use cache::DiskCache;
+pub use config::{
+    SOURCE_FIXTURE, SOURCE_GELBOORU, SOURCE_SANKAKU, StoredAccount, StoredSettings, config_path,
+    load_settings, save_settings,
+};
 pub use fixtures::FixtureSource;
 pub use layout::{WaterfallLayout, WaterfallTile, contain_size, waterfall_layout};
 pub use models::{
