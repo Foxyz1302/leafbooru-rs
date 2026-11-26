@@ -41,6 +41,11 @@ pub struct StoredSettings {
     pub query: String,
     pub gelbooru: StoredAccount,
     pub sankaku: StoredAccount,
+    /// Video player volume, 0..=100. The UI clamps input; the file stores
+    /// whatever it is given so a round trip never loses the user's value.
+    pub video_volume: u8,
+    pub video_muted: bool,
+    pub video_loop: bool,
 }
 
 impl Default for StoredSettings {
@@ -50,6 +55,9 @@ impl Default for StoredSettings {
             query: String::new(),
             gelbooru: StoredAccount::default(),
             sankaku: StoredAccount::default(),
+            video_volume: 100,
+            video_muted: false,
+            video_loop: false,
         }
     }
 }
@@ -181,6 +189,45 @@ mod tests {
         fs::write(&corrupt, b"{not json").unwrap();
         assert_eq!(load_settings_from(&corrupt), StoredSettings::default());
         assert_eq!(StoredSettings::default().source, SOURCE_FIXTURE);
+    }
+
+    #[test]
+    fn old_settings_files_get_video_defaults() {
+        // Shape written before video preferences existed.
+        let old = r#"{
+            "source": "sankaku",
+            "query": "rating:s",
+            "gelbooru": {"user": "42", "key": "abcdef"},
+            "sankaku": {"user": "user@example.invalid", "key": "secret"}
+        }"#;
+        let settings: StoredSettings = serde_json::from_str(old).unwrap();
+        assert_eq!(settings.source, SOURCE_SANKAKU);
+        assert_eq!(settings.query, "rating:s");
+        assert_eq!(settings.video_volume, 100);
+        assert!(!settings.video_muted);
+        assert!(!settings.video_loop);
+        // The rest of the document survives too.
+        assert_eq!(
+            settings.account(SOURCE_SANKAKU).user,
+            "user@example.invalid"
+        );
+        assert_eq!(settings.account(SOURCE_GELBOORU).key, "abcdef");
+    }
+
+    #[test]
+    fn video_preferences_round_trip() {
+        let path = temp_path();
+        let mut settings = StoredSettings::default();
+        // Stored verbatim: the UI clamps volume, not the config layer.
+        settings.video_volume = 0;
+        settings.video_muted = true;
+        settings.video_loop = true;
+        save_settings_to(&path, &settings).unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded, settings);
+        assert_eq!(loaded.video_volume, 0);
+        assert!(loaded.video_muted);
+        assert!(loaded.video_loop);
     }
 
     #[cfg(unix)]

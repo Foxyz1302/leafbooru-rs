@@ -6,7 +6,7 @@ Experimental Rust port of **leafbooru** in pursuit of better performance. **Goal
 
 - Always: `CARGO_TARGET_DIR=/home/foxyz/opencode-probe-target`. Never build into `/mnt/torrents` (disk was full; ~13 GB free).
 - `cargo check --workspace`
-- `cargo test -p leafbooru-core` (28 tests, offline/synthetic)
+- `cargo test -p leafbooru-core` (34 tests, offline/synthetic)
 - `cargo check -p leafbooru-renderer --features mpv,color-chain`
 - `cargo run -p leafbooru-desktop` (egui baseline/reference)
 - `cargo run -p leafbooru-gpui` (gpui-ce 0.3 experiment)
@@ -40,6 +40,7 @@ Experimental Rust port of **leafbooru** in pursuit of better performance. **Goal
 - Gelbooru image CDN requests need `Referer: https://gelbooru.com/` (Flutter sends it in `thumbnailHeaders`). Without it the CDN answers 302 and a 200 HTML page, which decodes as an image failure with no logged fetch error. Search also needs `Cookie: fringeBenefits=yup`; the anonymous API is 401 now.
 - Animated GIF/WebP (`img`) needs a **stable element id** (`.id(("thumb-img", post_id))`). GPUI keeps frame state in `with_optional_element_state(global_id, …)` and only advances/requests animation frames when `global_id` is Some, the window is active and reduce motion is off. Without an id the image is frozen on frame 0. Since 2026-11-26 `remember` also picks `file_url` for gif/webp Full (samples are static) and the media cache key is `v4` so old static samples cannot shadow originals.
 - Video posts are classified from `file_type` (`video/*`), `file_ext` or the URL path extension — never `url.ends_with(".mp4")`, because CDN URLs carry query strings. Misclassification shows “image” in facts and tries to decode an MP4 as a picture.
+- Media downloads support determinate progress: `BooruSource::media_with_progress`, `HttpBooru` chunked read + Content-Length, and `AppState::media_path_with_progress`. Cache hits report a completed download immediately. Video prefs persist in `StoredSettings` (`video_volume` 0–100 default 100, `video_muted`, `video_loop`).
 - When mpv export (dmabuf) is unavailable, gpui software video renders **every 33 ms tick** and uploads raw RGBA into one reused `wgpu::Texture` (`Rgba8Unorm`, `SurfaceSource::Texture`), capped at 1920×1080 on the UI thread. The old PNG-per-frame path was ~1 fps and must not come back. Export fallback reuses the session's prepared `path`.
 - Settings persist at `$XDG_CONFIG_HOME/leafbooru/config.json` (fallback `~/.config`), written atomically with `0600`: source, last submitted query, and per-source user/key accounts. Login state is never persisted. Credentials are plain text on disk (same policy as Flutter's Hive `booru_auth`); never log them. Startup restores the source/query/fields and silently re-authenticates in the background. Gelbooru credentials can come from `SourceCredentials::from_gelbooru_paste` (full API URL or `&api_key=…&user_id=…`).
 - Motion policy: read `docs/08-ANIMATION-AUDIT.md` before adding animation. One-shots only (150–250 ms, `ease_out_quint`), springs only for reversible state, no scroll-driven motion, loops, shimmer, scale/rotate, or per-list layout animation. Every animation must have a correct static end state. `LEAFBOORU_REDUCE_MOTION=1|true|on|yes` enables GPUI reduce motion (GPUI does not read the OS).

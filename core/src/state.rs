@@ -196,16 +196,21 @@ impl AppState {
         None
     }
 
-    fn fetch_with(
+    fn fetch_with_progress(
         &self,
         id: PostId,
         variant: MediaVariant,
         is_video: bool,
+        progress: &mut dyn FnMut(u64, Option<u64>),
     ) -> Result<(MediaData, PathBuf)> {
         if let Some(cached) = self.cached_with(id, variant, is_video) {
+            // A cache hit is already complete: report it as a finished
+            // download so the UI never flashes an empty progress bar.
+            let total = cached.0.bytes.len() as u64;
+            progress(total, Some(total));
             return Ok(cached);
         }
-        let data = self.source.media(id, variant)?;
+        let data = self.source.media_with_progress(id, variant, progress)?;
         let extension = Self::normalized_extension(&data.extension);
         let key = self.key(id, variant, extension);
         let path = self.cache.put(&key, &data.bytes)?;
@@ -216,6 +221,15 @@ impl AppState {
             },
             path,
         ))
+    }
+
+    fn fetch_with(
+        &self,
+        id: PostId,
+        variant: MediaVariant,
+        is_video: bool,
+    ) -> Result<(MediaData, PathBuf)> {
+        self.fetch_with_progress(id, variant, is_video, &mut |_, _| {})
     }
 
     fn fetch(&self, id: PostId, variant: MediaVariant) -> Result<(MediaData, PathBuf)> {
@@ -232,6 +246,21 @@ impl AppState {
         is_video: bool,
     ) -> Result<PathBuf> {
         Ok(self.fetch_with(id, variant, is_video)?.1)
+    }
+
+    /// Like [`AppState::media_path`], but reports download progress as
+    /// `(downloaded_bytes, total_bytes)`. A disk-cache hit reports the
+    /// complete size immediately; otherwise the source streams the body.
+    pub fn media_path_with_progress(
+        &self,
+        id: PostId,
+        variant: MediaVariant,
+        is_video: bool,
+        progress: &mut dyn FnMut(u64, Option<u64>),
+    ) -> Result<PathBuf> {
+        Ok(self
+            .fetch_with_progress(id, variant, is_video, progress)?
+            .1)
     }
 
     pub fn thumbnail_bytes(&self, id: PostId) -> Result<Vec<u8>> {

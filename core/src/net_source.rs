@@ -396,6 +396,36 @@ fn extension_from_content_type(value: &str) -> &'static str {
     }
 }
 
+/// Read a stream to the end, reporting `(downloaded, total)` after every
+/// chunk and once more when the read finishes. `total` is taken from the
+/// response headers; preallocation is capped so a bogus `Content-Length`
+/// cannot reserve absurd amounts of memory.
+fn read_with_progress(
+    mut reader: impl std::io::Read,
+    total: Option<u64>,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+) -> std::io::Result<Vec<u8>> {
+    const CHUNK: usize = 64 * 1024;
+    const MAX_PREALLOC: u64 = 16 * 1024 * 1024;
+
+    let capacity = total.map_or(0, |total| total.min(MAX_PREALLOC) as usize);
+    let mut bytes = Vec::with_capacity(capacity);
+    let mut buffer = [0u8; CHUNK];
+    let mut downloaded = 0u64;
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buffer[..read]);
+        downloaded += read as u64;
+        progress(downloaded, total);
+    }
+    // The final report is always determinate, even without a Content-Length.
+    progress(downloaded, total.or(Some(downloaded)));
+    Ok(bytes)
+}
+
 fn extension_of(url: &str) -> String {
     let path = url.split('?').next().unwrap_or(url);
     let last = path.rsplit('/').next().unwrap_or("bin");
@@ -800,6 +830,15 @@ impl BooruSource for HttpBooru {
     }
 
     fn media(&self, id: PostId, variant: MediaVariant) -> Result<MediaData> {
+        self.media_with_progress(id, variant, &mut |_, _| {})
+    }
+
+    fn media_with_progress(
+        &self,
+        id: PostId,
+        variant: MediaVariant,
+        progress: &mut dyn FnMut(u64, Option<u64>),
+    ) -> Result<MediaData> {
         let entry = self
             .media_urls
             .lock()
@@ -807,6 +846,8 @@ impl BooruSource for HttpBooru {
             .get(&(id, variant))
             .cloned()
             .ok_or_else(|| CoreError::Source("no media URL for post".to_owned()))?;
+        // Retry only the initial response: once a body read has started a
+        // retry would have to discard the partial bytes.
         let response = self.send_retrying("media", || {
             let mut request = self.client.get(&entry.url);
             match self.kind {
@@ -827,6 +868,7 @@ impl BooruSource for HttpBooru {
             }
             request
         })?;
+        // Derive the extension before consuming the body.
         let content_type = response
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -837,13 +879,10 @@ impl BooruSource for HttpBooru {
         } else {
             entry.extension
         };
-        let bytes = response
-            .bytes()
+        let total = response.content_length();
+        let bytes = read_with_progress(response, total, progress)
             .map_err(|_| CoreError::Source("media body unreadable".to_owned()))?;
-        Ok(MediaData {
-            bytes: bytes.to_vec(),
-            extension,
-        })
+        Ok(MediaData { bytes, extension })
     }
 }
 
@@ -1186,5 +1225,64 @@ mod tests {
     fn extension_falls_back_for_unknown_urls() {
         assert_eq!(extension_of("https://example.invalid/a.PNG?x=1"), "png");
         assert_eq!(extension_of("https://example.invalid/noext"), "bin");
+    }
+
+    #[test]
+    fn read_with_progress_reports_monotonic_bytes() {
+        let data: Vec<u8> = (0..200_000u32).map(|i| i as u8).collect();
+        let total = data.len() as u64;
+        let mut reports = Vec::new();
+        let bytes = read_with_progress(
+            std::io::Cursor::new(data.clone()),
+            Some(total),
+            &mut |downloaded, total| reports.push((downloaded, total)),
+        )
+        .unwrap();
+        assert_eq!(bytes, data);
+        assert!(!reports.is_empty());
+        let mut previous = 0;
+        for (downloaded, reported_total) in &reports {
+            assert_eq!(*reported_total, Some(total));
+            assert!(*downloaded >= previous);
+            assert!(*downloaded <= total);
+            previous = *downloaded;
+        }
+        assert_eq!(reports.last(), Some(&(total, Some(total))));
+    }
+
+    #[test]
+    fn read_with_progress_handles_unknown_total() {
+        let data = vec![7u8; 100_000];
+        let total = data.len() as u64;
+        let mut reports = Vec::new();
+        let bytes = read_with_progress(
+            std::io::Cursor::new(data.clone()),
+            None,
+            &mut |downloaded, total| reports.push((downloaded, total)),
+        )
+        .unwrap();
+        assert_eq!(bytes, data);
+        assert!(reports.len() >= 2);
+        // While streaming there is no total; the final report is determinate.
+        assert!(reports[..reports.len() - 1]
+            .iter()
+            .all(|(_, total)| total.is_none()));
+        assert!(reports[..reports.len() - 1]
+            .iter()
+            .all(|(downloaded, _)| *downloaded > 0));
+        assert_eq!(reports.last(), Some(&(total, Some(total))));
+    }
+
+    #[test]
+    fn read_with_progress_reports_empty_stream() {
+        let mut reports = Vec::new();
+        let bytes = read_with_progress(
+            std::io::Cursor::new(Vec::<u8>::new()),
+            None,
+            &mut |downloaded, total| reports.push((downloaded, total)),
+        )
+        .unwrap();
+        assert!(bytes.is_empty());
+        assert_eq!(reports, vec![(0, Some(0))]);
     }
 }

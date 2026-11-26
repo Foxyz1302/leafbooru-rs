@@ -358,6 +358,37 @@ mod tests {
     }
 
     #[test]
+    fn media_path_with_progress_reports_completion() {
+        let mut s = state();
+        s.search("").unwrap();
+        let id = s.posts()[0].id;
+        let mut reports = Vec::new();
+        let path = s
+            .media_path_with_progress(
+                id,
+                MediaVariant::Thumbnail,
+                false,
+                &mut |downloaded, total| reports.push((downloaded, total)),
+            )
+            .unwrap();
+        let expected = std::fs::read(path).unwrap().len() as u64;
+        let (downloaded, total) = *reports.last().unwrap();
+        assert_eq!(downloaded, expected);
+        assert_eq!(total, Some(expected));
+
+        // A cache hit still reports a finished download.
+        let mut cached = Vec::new();
+        s.media_path_with_progress(
+            id,
+            MediaVariant::Thumbnail,
+            false,
+            &mut |downloaded, total| cached.push((downloaded, total)),
+        )
+        .unwrap();
+        assert_eq!(cached, vec![(expected, Some(expected))]);
+    }
+
+    #[test]
     fn app_state_caches_media() {
         let mut s = state();
         s.search("").unwrap();
