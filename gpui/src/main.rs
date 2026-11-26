@@ -2531,6 +2531,9 @@ impl Root {
                 let x = column as f32 * (tile_width + SPACING);
                 let image: gpui::AnyElement = if let Some(path) = self.thumb_paths.get(&id) {
                     img(path.clone())
+                        // Animated GIF/WebP frames are stored per element id;
+                        // without one gpui shows only the first frame.
+                        .id(("thumb-img", id))
                         .size_full()
                         .object_fit(ObjectFit::Cover)
                         .with_loading(|| {
@@ -2957,7 +2960,12 @@ impl Root {
                 div()
                     .id("video-fallback")
                     .size_full()
-                    .child(img(path.clone()).size_full().object_fit(ObjectFit::Contain))
+                    .child(
+                        img(path.clone())
+                            .id(("video-poster", post.id))
+                            .size_full()
+                            .object_fit(ObjectFit::Contain),
+                    )
                     .with_animation(
                         detail_media_animation_id(post.id, &path),
                         Animation::new(millis(200)).with_easing(ease_out_quint()),
@@ -2989,6 +2997,8 @@ impl Root {
                 .justify_center()
                 .child(
                     img(path.clone())
+                        // Required for animated GIF/WebP frame state.
+                        .id(("detail-img", post.id))
                         .size_full()
                         .object_fit(ObjectFit::Contain)
                         .with_loading(|| {

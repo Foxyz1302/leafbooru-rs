@@ -452,9 +452,28 @@ fn internal_post_id(source_id: &str) -> u64 {
     hash | (1 << 63)
 }
 
-fn is_video_url(url: &Option<String>) -> bool {
-    url.as_deref()
-        .is_some_and(|u| u.ends_with(".mp4") || u.ends_with(".webm"))
+fn is_video_extension(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp4" | "webm" | "m4v" | "mov"
+    )
+}
+
+/// Classify a post from its reported type/extension or, failing that, the
+/// file URL's path. Query strings (`clip.mp4?token=…`) must not hide the
+/// extension — treating those as images made detail show "image" and fail
+/// to decode the MP4 as a picture.
+fn is_video_post(
+    file_type: Option<&str>,
+    extension: Option<&str>,
+    file_url: Option<&str>,
+) -> bool {
+    file_type.is_some_and(|kind| kind.to_ascii_lowercase().starts_with("video/"))
+        || extension.is_some_and(is_video_extension)
+        || file_url
+            .and_then(extension_from_url)
+            .as_deref()
+            .is_some_and(is_video_extension)
 }
 
 /// Optional unsigned integer field: accepts JSON numbers or numeric strings.
@@ -625,17 +644,18 @@ fn parse_gelbooru_post(value: &Value) -> Post {
     let created_at = opt_i64_field(value, "change")
         .map(unix_seconds_to_rfc3339)
         .or_else(|| str_field(value, "created_at"));
+    let kind = if is_video_post(None, extension.as_deref(), file_url.as_deref()) {
+        MediaKind::Video
+    } else {
+        MediaKind::Image
+    };
     Post {
         id,
         source_id: source_id.clone(),
         width: num_field(value, "width") as u32,
         height: num_field(value, "height") as u32,
         tags,
-        kind: if is_video_url(&file_url) {
-            MediaKind::Video
-        } else {
-            MediaKind::Image
-        },
+        kind,
         score: num_field(value, "score") as i32,
         preview_url: str_field(value, "preview_url"),
         sample_url: str_field(value, "sample_url"),
@@ -684,17 +704,25 @@ fn parse_sankaku_post(value: &Value) -> Post {
                 .collect()
         })
         .unwrap_or_default();
+    let extension = str_field(value, "file_ext")
+        .and_then(|raw| normalize_extension(&raw))
+        .or_else(|| file_url.as_deref().and_then(extension_from_url));
+    let kind = if is_video_post(
+        str_field(value, "file_type").as_deref(),
+        extension.as_deref(),
+        file_url.as_deref(),
+    ) {
+        MediaKind::Video
+    } else {
+        MediaKind::Image
+    };
     Post {
         id,
         source_id: source_id.clone(),
         width: num_field(value, "width") as u32,
         height: num_field(value, "height") as u32,
         tags,
-        kind: if is_video_url(&file_url) {
-            MediaKind::Video
-        } else {
-            MediaKind::Image
-        },
+        kind,
         score: num_field(value, "total_score") as i32,
         preview_url: str_field(value, "preview_url"),
         sample_url: str_field(value, "sample_url").or_else(|| file_url.clone()),
@@ -706,9 +734,7 @@ fn parse_sankaku_post(value: &Value) -> Post {
         created_at: sankaku_created_at(value),
         uploader: sankaku_uploader(value),
         source_url: upstream_source(value),
-        extension: str_field(value, "file_ext")
-            .and_then(|raw| normalize_extension(&raw))
-            .or_else(|| file_url.as_deref().and_then(extension_from_url)),
+        extension,
         parent_id: opt_id_text(value, "parent_id"),
         has_children: opt_bool_field(value, "has_children"),
     }
@@ -1074,6 +1100,41 @@ mod tests {
 
         assert!(SourceCredentials::from_gelbooru_paste("api_key=only").is_none());
         assert!(SourceCredentials::from_gelbooru_paste("").is_none());
+    }
+
+    #[test]
+    fn video_posts_survive_query_strings() {
+        let with_type = parse_sankaku_post(&serde_json::json!({
+            "id": "v1",
+            "width": 1280,
+            "height": 720,
+            "file_url": "https://example.invalid/clip.mp4?token=abc",
+            "file_ext": "mp4",
+            "file_type": "video/mp4"
+        }));
+        assert!(with_type.is_video());
+        assert_eq!(with_type.extension.as_deref(), Some("mp4"));
+
+        let ext_from_url = parse_sankaku_post(&serde_json::json!({
+            "id": "v2",
+            "file_url": "https://example.invalid/v.webm?x=1"
+        }));
+        assert!(ext_from_url.is_video());
+
+        let gelbooru = parse_gelbooru_post(&serde_json::json!({
+            "id": "5",
+            "width": 640,
+            "height": 360,
+            "file_url": "https://example.invalid/a.mp4?x=1"
+        }));
+        assert!(gelbooru.is_video());
+        assert_eq!(gelbooru.extension.as_deref(), Some("mp4"));
+
+        let still = parse_gelbooru_post(&serde_json::json!({
+            "id": "6",
+            "file_url": "https://example.invalid/pic.png?x=1"
+        }));
+        assert!(!still.is_video());
     }
 
     #[test]

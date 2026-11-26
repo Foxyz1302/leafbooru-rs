@@ -6,7 +6,7 @@ Experimental Rust port of **leafbooru** in pursuit of better performance. **Goal
 
 - Always: `CARGO_TARGET_DIR=/home/foxyz/opencode-probe-target`. Never build into `/mnt/torrents` (disk was full; ~13 GB free).
 - `cargo check --workspace`
-- `cargo test -p leafbooru-core` (26 tests, offline/synthetic)
+- `cargo test -p leafbooru-core` (27 tests, offline/synthetic)
 - `cargo check -p leafbooru-renderer --features mpv,color-chain`
 - `cargo run -p leafbooru-desktop` (egui baseline/reference)
 - `cargo run -p leafbooru-gpui` (gpui-ce 0.3 experiment)
@@ -38,6 +38,8 @@ Experimental Rust port of **leafbooru** in pursuit of better performance. **Goal
 - Sankaku `/posts/keyset` ignores `page`: it repeats the first 20 posts forever unless the previous response's `meta.next` is sent back as the `next` query param. `Page.next_cursor` + `SearchQuery.cursor` carry it; `AppState::apply_more` drops duplicate IDs and stops when a page adds nothing. Regression test: `core::tests::paging_forwards_cursor_and_dedupes`.
 - Sankaku tag `type` is a JSON **number** (1 artist, 3 copyright, 4 character, 8 meta; 5 and others general). Treating numeric types as strings made every tag General. Page size is authoritative at 20 (`AppState::page_size`), matching Flutter.
 - Gelbooru image CDN requests need `Referer: https://gelbooru.com/` (Flutter sends it in `thumbnailHeaders`). Without it the CDN answers 302 and a 200 HTML page, which decodes as an image failure with no logged fetch error. Search also needs `Cookie: fringeBenefits=yup`; the anonymous API is 401 now.
+- Animated GIF/WebP (`img`) needs a **stable element id** (`.id(("thumb-img", post_id))`). GPUI keeps frame state in `with_optional_element_state(global_id, …)` and only advances/requests animation frames when `global_id` is Some, the window is active and reduce motion is off. Without an id the image is frozen on frame 0.
+- Video posts are classified from `file_type` (`video/*`), `file_ext` or the URL path extension — never `url.ends_with(".mp4")`, because CDN URLs carry query strings. Misclassification shows “image” in facts and tries to decode an MP4 as a picture.
 - Settings persist at `$XDG_CONFIG_HOME/leafbooru/config.json` (fallback `~/.config`), written atomically with `0600`: source, last submitted query, and per-source user/key accounts. Login state is never persisted. Credentials are plain text on disk (same policy as Flutter's Hive `booru_auth`); never log them. Startup restores the source/query/fields and silently re-authenticates in the background. Gelbooru credentials can come from `SourceCredentials::from_gelbooru_paste` (full API URL or `&api_key=…&user_id=…`).
 - Motion policy: read `docs/08-ANIMATION-AUDIT.md` before adding animation. One-shots only (150–250 ms, `ease_out_quint`), springs only for reversible state, no scroll-driven motion, loops, shimmer, scale/rotate, or per-list layout animation. Every animation must have a correct static end state. `LEAFBOORU_REDUCE_MOTION=1|true|on|yes` enables GPUI reduce motion (GPUI does not read the OS).
 - Anonymous Sankaku browsing is capped at 200 posts (`browsing-limit-post` header); later keyset pages return HTTP 408. Do **not** retry 408 — `send_retrying` reports `browsing limit reached (N posts)`. The gpui shell stops auto-paging at the cap, shows a Sign-in footer, and clears `thumb_failed`/`more_error` on successful sign-in. Auto-paging is gated to `Page::Grid` so browsing detail does not burn quota.
