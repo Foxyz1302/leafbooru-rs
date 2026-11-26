@@ -1461,6 +1461,29 @@ impl Root {
         }));
     }
 
+    /// Mirror the persisted playback preferences onto a fresh mpv session.
+    /// `volume`, `mute` and `loop-file` are session properties, so they are
+    /// applied before playback starts; failures are reported in the status
+    /// line without aborting the session.
+    fn apply_video_settings(&mut self, engine: &Engine) {
+        let volume = self.settings.video_volume.min(100) as f64;
+        let muted = self.settings.video_muted;
+        let looping = self.settings.video_loop;
+        let mut errors = Vec::new();
+        if let Err(err) = engine.set_property("volume", volume) {
+            errors.push(format!("volume: {err}"));
+        }
+        if let Err(err) = engine.set_property("mute", muted) {
+            errors.push(format!("mute: {err}"));
+        }
+        if let Err(err) = engine.set_property("loop-file", if looping { "inf" } else { "no" }) {
+            errors.push(format!("loop-file: {err}"));
+        }
+        if !errors.is_empty() {
+            self.status = format!("mpv settings: {}", errors.join(" · "));
+        }
+    }
+
     fn start_video(&mut self, path: PathBuf, width: u32, height: u32, cx: &mut Context<Self>) {
         if self.forced_software {
             self.start_software_video(path, width, height, cx);
@@ -1485,6 +1508,7 @@ impl Root {
         if let Err(err) = engine.load_when_ready(&path.to_string_lossy()) {
             self.status = format!("mpv load failed: {err}");
         }
+        self.apply_video_settings(&engine);
         self.video = Some(VideoSession {
             engine,
             mode: VideoMode::Export,
@@ -1524,6 +1548,11 @@ impl Root {
         if let Err(err) = engine.load_when_ready(&path.to_string_lossy()) {
             self.status = format!("mpv load failed: {err}");
         }
+        self.status = format!(
+            "software readback · {}x{} · starting…",
+            width, height
+        );
+        self.apply_video_settings(&engine);
         self.video = Some(VideoSession {
             engine,
             mode: VideoMode::Software,
@@ -1537,10 +1566,6 @@ impl Root {
             buffer: Vec::new(),
         });
         self.spawn_video_timer(cx);
-        self.status = format!(
-            "software readback · {}x{} · starting…",
-            width, height
-        );
     }
 
     fn poll_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3248,6 +3273,18 @@ impl Root {
                     }
                 }
             }
+            fn volume_percent(hitbox: &gpui::Hitbox, position: Point<Pixels>) -> u8 {
+                (seek_fraction(hitbox, position) * 100.0).round() as u8
+            }
+            fn apply_volume(this: &mut Root, percent: u8) {
+                let percent = percent.min(100);
+                this.settings.video_volume = percent;
+                if let Some(video) = this.video.as_ref() {
+                    if let Err(err) = video.engine.set_property("volume", percent as f64) {
+                        this.status = err.to_string();
+                    }
+                }
+            }
             let position = self
                 .video
                 .as_ref()
@@ -3263,6 +3300,11 @@ impl Root {
                 .as_ref()
                 .and_then(|video| video.engine.speed())
                 .unwrap_or(1.0);
+            // Volume/mute/loop are mirrored into the persisted settings, so
+            // the UI reads the settings rather than querying mpv.
+            let volume = self.settings.video_volume.min(100);
+            let muted = self.settings.video_muted;
+            let looping = self.settings.video_loop;
             let progress = if duration > 0.0 {
                 (position / duration).clamp(0.0, 1.0) as f32
             } else {
@@ -3278,6 +3320,7 @@ impl Root {
                 format!("{:02}:{:02}", total / 60, total % 60)
             };
             let seek_view = cx.entity();
+            let volume_view = cx.entity();
 
             div()
                 .id("controls")
@@ -3474,6 +3517,173 @@ impl Root {
                                     if let Some(video) = &this.video {
                                         let _ = video.engine.stop();
                                     }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("volume-row")
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .id("volume-label")
+                                        .w(px(36.0))
+                                        .text_sm()
+                                        .child(format!("{volume}%")),
+                                )
+                                .child(
+                                    div()
+                                        .id("volume-bar")
+                                        .w(px(96.0))
+                                        .h(px(16.0))
+                                        .flex()
+                                        .items_center()
+                                        .cursor_pointer()
+                                        .child(
+                                            div()
+                                                .id("volume-track")
+                                                .relative()
+                                                .w_full()
+                                                .h(px(6.0))
+                                                .rounded_full()
+                                                .bg(rgb(0x4a4a4a))
+                                                .child(
+                                                    div()
+                                                        .id("volume-fill")
+                                                        .absolute()
+                                                        .top_0()
+                                                        .left_0()
+                                                        .h_full()
+                                                        .w(gpui::relative(volume as f32 / 100.0))
+                                                        .rounded_full()
+                                                        .bg(rgb(0x2563eb)),
+                                                ),
+                                        )
+                                        .on_mouse_down_all({
+                                            let view = volume_view.clone();
+                                            move |event, phase, hitbox, window, cx| {
+                                                if phase == gpui::DispatchPhase::Bubble
+                                                    && event.button == gpui::MouseButton::Left
+                                                    && hitbox.contains(&event.position)
+                                                {
+                                                    window.capture_pointer(hitbox.id);
+                                                    cx.stop_propagation();
+                                                    let percent =
+                                                        volume_percent(hitbox, event.position);
+                                                    view.update(cx, |this, cx| {
+                                                        apply_volume(this, percent);
+                                                        cx.notify();
+                                                    });
+                                                }
+                                            }
+                                        })
+                                        .on_mouse_move_all({
+                                            let view = volume_view.clone();
+                                            move |event, phase, hitbox, window, cx| {
+                                                if phase == gpui::DispatchPhase::Bubble
+                                                    && event.dragging()
+                                                    && (hitbox.is_hovered(window)
+                                                        || window.captured_hitbox()
+                                                            == Some(hitbox.id))
+                                                {
+                                                    let percent =
+                                                        volume_percent(hitbox, event.position);
+                                                    view.update(cx, |this, cx| {
+                                                        apply_volume(this, percent);
+                                                        cx.notify();
+                                                    });
+                                                }
+                                            }
+                                        })
+                                        .on_mouse_up_all({
+                                            let view = volume_view.clone();
+                                            move |event, phase, hitbox, window, cx| {
+                                                if phase == gpui::DispatchPhase::Bubble
+                                                    && event.button == gpui::MouseButton::Left
+                                                    && (hitbox.contains(&event.position)
+                                                        || window.captured_hitbox()
+                                                            == Some(hitbox.id))
+                                                {
+                                                    cx.stop_propagation();
+                                                    let percent =
+                                                        volume_percent(hitbox, event.position);
+                                                    view.update(cx, |this, cx| {
+                                                        apply_volume(this, percent);
+                                                        this.persist_settings(cx);
+                                                        cx.notify();
+                                                    });
+                                                }
+                                            }
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("mute-toggle")
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .bg(if muted { rgb(0x2563eb) } else { rgb(0x3a3a3a) })
+                                .cursor_pointer()
+                                .hover(move |style| {
+                                    if muted {
+                                        style.bg(rgb(0x3b82f6))
+                                    } else {
+                                        style.bg(rgb(0x4a4a4a))
+                                    }
+                                })
+                                .transitions(|transitions| transitions.bg(millis(120)))
+                                .active(|style| style.opacity(0.85))
+                                .child(if muted { "Unmute" } else { "Mute" })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let muted = !this.settings.video_muted;
+                                    this.settings.video_muted = muted;
+                                    if let Some(video) = this.video.as_ref() {
+                                        if let Err(err) = video.engine.set_property("mute", muted) {
+                                            this.status = err.to_string();
+                                        }
+                                    }
+                                    this.persist_settings(cx);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("loop-toggle")
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .bg(if looping {
+                                    rgb(0x2563eb)
+                                } else {
+                                    rgb(0x3a3a3a)
+                                })
+                                .cursor_pointer()
+                                .hover(move |style| {
+                                    if looping {
+                                        style.bg(rgb(0x3b82f6))
+                                    } else {
+                                        style.bg(rgb(0x4a4a4a))
+                                    }
+                                })
+                                .transitions(|transitions| transitions.bg(millis(120)))
+                                .active(|style| style.opacity(0.85))
+                                .child("Loop")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let looping = !this.settings.video_loop;
+                                    this.settings.video_loop = looping;
+                                    if let Some(video) = this.video.as_ref() {
+                                        let value = if looping { "inf" } else { "no" };
+                                        if let Err(err) =
+                                            video.engine.set_property("loop-file", value)
+                                        {
+                                            this.status = err.to_string();
+                                        }
+                                    }
+                                    this.persist_settings(cx);
                                     cx.notify();
                                 })),
                         )
