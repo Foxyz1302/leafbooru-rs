@@ -152,6 +152,14 @@ fn software_render_size(width: u32, height: u32) -> (u32, u32) {
     )
 }
 
+fn avg_ms(previous: f32, sample: f32) -> f32 {
+    if previous <= 0.0 {
+        sample
+    } else {
+        previous * 0.8 + sample * 0.2
+    }
+}
+
 fn friendly_more_error(error: &str) -> String {
     if error.contains("browsing limit")
         || error.contains("HTTP 408")
@@ -708,6 +716,10 @@ struct VideoSession {
     /// A paused software load may not signal its first frame; seek to 0 once
     /// after a grace period to force mpv to decode one.
     startup_nudged: bool,
+    /// Render-update callbacks/wakes seen, for the performance overlay.
+    update_hits: u64,
+    /// Smoothed time spent producing/importing one frame, in milliseconds.
+    work_ms: f32,
     buffer: Vec<u8>,
 }
 
@@ -799,6 +811,16 @@ struct Root {
     signing_started: Option<Instant>,
     save_timer: Option<Task<()>>,
     save_gen: u64,
+    // Performance overlay (Settings → Diagnostics).
+    perf_last_render: Instant,
+    perf_window_start: Instant,
+    perf_frames: u32,
+    perf_ui_fps: f32,
+    perf_frame_ms: f32,
+    perf_video_frames_seen: u64,
+    perf_video_fps: f32,
+    perf_timer: Option<Task<()>>,
+    perf_timer_active: bool,
     chrome: bool,
     /// Bottom facts/tags sheet on the detail page. Persists across ←/→ so the
     /// panel stays open while browsing; starts closed on the first open.
@@ -962,6 +984,15 @@ impl Root {
             signing_started: None,
             save_timer: None,
             save_gen: 0,
+            perf_last_render: Instant::now(),
+            perf_window_start: Instant::now(),
+            perf_frames: 0,
+            perf_ui_fps: 0.0,
+            perf_frame_ms: 0.0,
+            perf_video_frames_seen: 0,
+            perf_video_fps: 0.0,
+            perf_timer: None,
+            perf_timer_active: false,
             _subscriptions: subscriptions,
             page: Page::Grid,
             detail: None,
@@ -1011,6 +1042,9 @@ impl Root {
             searching: false,
         };
         root.maybe_restore_auth(cx);
+        if root.settings.perf_hud {
+            root.start_perf_timer(cx);
+        }
         root
     }
 
@@ -1473,11 +1507,13 @@ impl Root {
                         let mut changed = video.engine.render_update();
                         if changed {
                             video.frame_pending = true;
+                            video.update_hits = video.update_hits.saturating_add(1);
                         }
                         // The callbacks only set this flag; drain the event
                         // queue here, on the UI thread. A wake can also mean
                         // "a new export frame was published".
                         if this.wake.swap(false, Ordering::Acquire) {
+                            video.update_hits = video.update_hits.saturating_add(1);
                             for event in video.engine.pump_events() {
                                 match event {
                                     PlaybackEvent::Failed { message, .. } => {
@@ -1591,6 +1627,8 @@ impl Root {
             frame_no: 0,
             frame_pending: false,
             startup_nudged: false,
+            update_hits: 0,
+            work_ms: 0.0,
             buffer: Vec::new(),
         });
         self.spawn_video_timer(cx);
@@ -1646,6 +1684,8 @@ impl Root {
             frame_no: 0,
             frame_pending: false,
             startup_nudged: false,
+            update_hits: 0,
+            work_ms: 0.0,
             buffer: Vec::new(),
         });
         self.spawn_video_timer(cx);
@@ -1725,6 +1765,7 @@ impl Root {
                 video.importer = Some(DmaBufImporter::new(context.device(), context.queue(), &adapter));
             }
             let importer = video.importer.as_ref().unwrap();
+            let work_start = Instant::now();
             let texture = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 importer.copy_to_texture(dmabuf)
             })) {
@@ -1734,6 +1775,9 @@ impl Root {
                     return;
                 }
             };
+            let work_ms = work_start.elapsed().as_secs_f32() * 1000.0;
+            video.work_ms = avg_ms(video.work_ms, work_ms);
+            video.frame_no = video.frame_no.saturating_add(1);
             video.size = (width, height);
             video.source = Some(SurfaceSource::Texture {
                 texture,
@@ -1799,6 +1843,7 @@ impl Root {
             // Clear before drawing: `render_update` obligated this frame, and
             // a failed draw must not retry on every unrelated animation.
             video.frame_pending = false;
+            let work_start = Instant::now();
             if let Err(err) = video.engine.render_sw(width as i32, height as i32, &mut video.buffer) {
                 self.status = format!("mpv software render failed: {err}");
                 return;
@@ -1830,6 +1875,8 @@ impl Root {
                     depth_or_array_layers: 1,
                 },
             );
+            let work_ms = work_start.elapsed().as_secs_f32() * 1000.0;
+            video.work_ms = avg_ms(video.work_ms, work_ms);
             video.frame_no += 1;
             video.source = Some(SurfaceSource::Texture {
                 texture: Arc::new(texture.clone()) as Arc<dyn Any + Send + Sync>,
@@ -2364,6 +2411,69 @@ impl Root {
             }
         }
 
+        let perf_enabled = self.settings.perf_hud;
+        let diagnostics_section = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(rgb(0x8a8a8a))
+                    .child("DIAGNOSTICS"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(rgb(0x262626))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_sm().child("Performance overlay"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x999999))
+                                    .child(
+                                        "UI frame rate, video mode and per-frame work, media queue.",
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("perf-toggle")
+                            .px_3()
+                            .py_1()
+                            .rounded_md()
+                            .bg(if perf_enabled {
+                                rgb(0x2563eb)
+                            } else {
+                                rgb(0x3a3a3a)
+                            })
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(0x4a4a4a)))
+                            .transitions(|transitions| transitions.bg(millis(120)))
+                            .child(if perf_enabled { "On" } else { "Off" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.perf_hud = !this.settings.perf_hud;
+                                this.persist_settings(cx);
+                                if this.settings.perf_hud {
+                                    this.start_perf_timer(cx);
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            );
+
         let content = div()
             .id("settings-content")
             .flex_1()
@@ -2378,7 +2488,8 @@ impl Root {
             .px_5()
             .pb_4()
             .child(source_section)
-            .child(account_section);
+            .child(account_section)
+            .child(diagnostics_section);
 
         let footer = div()
             .flex_none()
@@ -2438,7 +2549,120 @@ impl Root {
             .into_any_element()
     }
 
+    fn record_perf_render(&mut self) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.perf_last_render).as_secs_f32();
+        self.perf_last_render = now;
+        self.perf_frames = self.perf_frames.saturating_add(1);
+        if dt > 0.0 {
+            let ms = dt * 1000.0;
+            self.perf_frame_ms = if self.perf_frame_ms <= 0.0 {
+                ms
+            } else {
+                self.perf_frame_ms * 0.9 + ms * 0.1
+            };
+        }
+    }
+
+    fn sample_perf_window(&mut self) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.perf_window_start).as_secs_f32();
+        if dt > 0.0 {
+            self.perf_ui_fps = self.perf_frames as f32 / dt;
+            let frames = self.video.as_ref().map(|video| video.frame_no).unwrap_or(0);
+            let delta = frames.saturating_sub(self.perf_video_frames_seen);
+            self.perf_video_fps = if self.video.is_some() {
+                delta as f32 / dt
+            } else {
+                0.0
+            };
+            self.perf_video_frames_seen = frames;
+        }
+        self.perf_frames = 0;
+        self.perf_window_start = now;
+    }
+
+    fn start_perf_timer(&mut self, cx: &mut Context<Self>) {
+        if self.perf_timer_active {
+            return;
+        }
+        self.perf_timer_active = true;
+        self.perf_timer = Some(cx.spawn(
+            async move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(500))
+                        .await;
+                    let keep = this
+                        .update(cx, |this, cx| {
+                            if !this.settings.perf_hud {
+                                this.perf_timer_active = false;
+                                return false;
+                            }
+                            this.sample_perf_window();
+                            cx.notify();
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !keep {
+                        break;
+                    }
+                }
+            },
+        ));
+    }
+
+    fn perf_hud(&self) -> Option<gpui::AnyElement> {
+        if !self.settings.perf_hud {
+            return None;
+        }
+        let mut lines = vec![format!(
+            "UI {:.0} fps · {:.1} ms",
+            self.perf_ui_fps, self.perf_frame_ms
+        )];
+        if let Some(video) = &self.video {
+            let mode = match video.mode {
+                VideoMode::Export => "GPU",
+                VideoMode::Software => "SW",
+            };
+            lines.push(format!(
+                "VIDEO {:.1} fps · {mode} {}×{} · {:.1} ms · {} f · {} upd",
+                self.perf_video_fps,
+                video.size.0,
+                video.size.1,
+                video.work_ms,
+                video.frame_no,
+                video.update_hits
+            ));
+        }
+        lines.push(format!(
+            "MEDIA thumbs {} pending · paging {}",
+            self.thumb_pending.len(),
+            if self.more_loading { "yes" } else { "no" }
+        ));
+        let top = if self.page == Page::Detail { 8.0 } else { 56.0 };
+        Some(
+            div()
+                .id("perf-hud")
+                .absolute()
+                .top(px(top))
+                .right(px(8.0))
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(rgba(0x000000cc))
+                .text_xs()
+                .text_color(rgb(0x9ae6b4))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .children(lines)
+                .into_any_element(),
+        )
+    }
+
     fn render_root(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        self.record_perf_render();
         let available = window.viewport_size();
         let window_width = available.width.as_f32();
         let window_height = available.height.as_f32();
@@ -2626,6 +2850,9 @@ impl Root {
                 .children(status_bar)
                 .children(progress_bar)
                 .child(body);
+        }
+        if let Some(hud) = self.perf_hud() {
+            root = root.child(hud);
         }
         root.child(settings).children(toast).into_any_element()
     }
