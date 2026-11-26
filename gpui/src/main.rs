@@ -60,9 +60,11 @@ fn spinner(id: &'static str, size: f32, color: gpui::Rgba) -> gpui::AnyElement {
         .text_color(color)
         .with_animation(
             id,
-            Animation::new(millis(900))
-                .repeat_synced()
-                .with_max_fps(60.),
+            // No with_max_fps: each capped animation owns its own timer and
+            // notifies independently of vsync, so two indicators double the
+            // renders (and judder on 75 Hz). request_animation_frame is
+            // coalesced to one render per display frame.
+            Animation::new(millis(1100)).repeat_synced(),
             |icon, delta| {
                 // Draw-only rotation: layout and hitbox stay put.
                 icon.with_transformation(Transformation::rotate(radians(360.0 * delta)))
@@ -105,9 +107,8 @@ fn grid_progress_bar(reduce_motion: bool) -> gpui::AnyElement {
             .bg(rgb(0x3b82f6))
             .with_animation(
                 "grid-progress-runner-anim",
-                Animation::new(millis(1100))
-                    .repeat_synced()
-                    .with_max_fps(60.),
+                // Display-frame driven; see the spinner note above.
+                Animation::new(millis(1100)).repeat_synced(),
                 |runner, delta| {
                     // The head grows toward the middle of the bar, then
                     // shrinks again as it reaches the far edge.
@@ -2808,8 +2809,16 @@ impl Root {
                 VideoMode::Export => "GPU",
                 VideoMode::Software => "SW",
             };
+            let source_fps = video
+                .engine
+                .get_property::<f64>("container-fps")
+                .ok()
+                .filter(|fps| fps.is_finite() && *fps > 0.0);
+            let source = source_fps
+                .map(|fps| format!(" · src {fps:.2} fps"))
+                .unwrap_or_default();
             lines.push(format!(
-                "VIDEO {:.1} fps · {mode} {}×{} · {:.1} ms · {} f · {} upd",
+                "VIDEO {:.1} fps{source} · {mode} {}×{} · {:.1} ms · {} f · {} upd",
                 self.perf_video_fps,
                 video.size.0,
                 video.size.1,
@@ -2819,7 +2828,8 @@ impl Root {
             ));
         }
         lines.push(format!(
-            "MEDIA thumbs {} pending · paging {}",
+            "MEDIA {} tiles · {} thumbs pending · paging {}",
+            self.visible.len(),
             self.thumb_pending.len(),
             if self.more_loading { "yes" } else { "no" }
         ));
