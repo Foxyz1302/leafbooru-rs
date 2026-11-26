@@ -1919,6 +1919,9 @@ impl Root {
     }
 
     fn start_video(&mut self, path: PathBuf, width: u32, height: u32, cx: &mut Context<Self>) {
+        // Export at display-useful size; a 4K source costs extra GPU copy and
+        // sampling for pixels the window cannot show.
+        let (width, height) = software_render_size(width, height);
         if self.forced_software {
             self.start_software_video(path, width, height, cx);
             return;
@@ -3599,7 +3602,6 @@ impl Root {
                         .border_color(rgba(0x00000000))
                         .cursor_pointer()
                         .hover(|style| style.border_color(rgb(0x6ea8ff)))
-                        .transitions(|transitions| transitions.border_color(millis(120)))
                         // The click layer is a transparent overlay, so dim the
                         // tile itself for press feedback; hit-testing reports
                         // the tile as hovered while its overlay is pressed.
@@ -4028,21 +4030,23 @@ impl Root {
                 .flex()
                 .items_center()
                 .justify_center()
+                .children(loading_preview.map(|preview| {
+                    img(preview)
+                        .absolute()
+                        .inset_0()
+                        .size_full()
+                        .object_fit(ObjectFit::Contain)
+                        .opacity(0.85)
+                }))
                 .child(
                     img(path.clone())
                         // Required for animated GIF/WebP frame state.
                         .id(("detail-img", post.id))
                         .size_full()
                         .object_fit(ObjectFit::Contain)
-                        .with_loading(|| {
-                            div()
-                                .size_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child("Loading image…")
-                                .into_any_element()
-                        })
+                        // The thumbnail preview stays visible while a large
+                        // GIF decodes its frames.
+                        .with_loading(|| div().size_full().into_any_element())
                         .with_fallback(move || {
                             div()
                                 .size_full()
