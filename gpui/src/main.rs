@@ -10,12 +10,12 @@ use std::time::{Duration, Instant};
 use std::ops::Range;
 
 use gpui::{
-    Animation, AnimationExt, App, Bounds, ClipboardItem, Context, ElementInputHandler,
-    EntityInputHandler, FocusHandle, Focusable as _, ImageSource, IntoElement, KeyDownEvent,
-    ObjectFit, Pixels, Point, Render, ScrollHandle, SpringAnimation, Subscription, SurfaceSource,
-    Task,
-    UTF16Selection, Window, WindowOptions, canvas, div, ease_out_quint, img, millis,
-    prelude::*, px, rgb, rgba, spring, surface, utf16_to_utf8_offset,
+    Animation, AnimationExt, App, Bounds, ClipboardItem, ContentMask, Context,
+    ElementInputHandler, EntityInputHandler, FocusHandle, Focusable as _, Font, ImageSource,
+    IntoElement, KeyDownEvent, ObjectFit, PaintQuad, Pixels, Point, Render, ScrollHandle,
+    ShapedLine, SpringAnimation, Subscription, SurfaceSource, Task, TextAlign, TextRun,
+    UTF16Selection, Window, WindowOptions, canvas, div, ease_out_quint, img, millis, point,
+    prelude::*, px, rgb, rgb_to_hsla, rgba, size, spring, surface, utf16_to_utf8_offset,
     utf8_to_utf16_offset,
 };
 use gpui_ce_elements::editable_text::{
@@ -280,13 +280,24 @@ fn compact_duration(ms: u64) -> String {
     }
 }
 
+const TILE_OVERLAY_FONT_SIZE: f32 = 10.0;
+const TILE_OVERLAY_LINE_HEIGHT: f32 = 14.0;
+
+/// A tag badge reduced to a shaped line and its chip colors. The glyph color
+/// lives in the line's run, so it is not stored separately.
+#[derive(Clone)]
+struct TileBadgePaint {
+    line: ShapedLine,
+    background: gpui::Rgba,
+    border: gpui::Rgba,
+    max_width: f32,
+}
+
 #[derive(Clone)]
 struct TileOverlayData {
-    info: gpui::SharedString,
-    duration: Option<gpui::SharedString>,
-    ai: bool,
-    copyright: Option<gpui::SharedString>,
-    artist: Option<gpui::SharedString>,
+    info: ShapedLine,
+    duration: Option<ShapedLine>,
+    badges: Vec<TileBadgePaint>,
 }
 
 fn ellipsize(text: &str, max_chars: usize) -> String {
@@ -301,9 +312,52 @@ fn ellipsize(text: &str, max_chars: usize) -> String {
     out
 }
 
-/// Everything a tile overlay needs, computed once per post instead of on every
+/// Shapes one chip label once, so scroll frames only paint the cached line.
+fn shape_tile_line(text: &str, color: gpui::Rgba, font: &Font, window: &Window) -> ShapedLine {
+    let run = TextRun {
+        len: text.len(),
+        font: font.clone(),
+        color: rgb_to_hsla(color),
+        ..Default::default()
+    };
+    window.text_system().shape_line(
+        gpui::SharedString::from(text),
+        px(TILE_OVERLAY_FONT_SIZE),
+        &[run],
+    )
+}
+
+/// Shapes a badge label and trims it, with an ellipsis, until its chip
+/// (`line.width() + 10px` of horizontal padding) fits in `max_width`.
+fn shape_tile_badge_line(
+    text: &str,
+    color: gpui::Rgba,
+    max_width: f32,
+    font: &Font,
+    window: &Window,
+) -> ShapedLine {
+    let mut line = shape_tile_line(text, color, font, window);
+    if line.width().as_f32() + 10.0 <= max_width {
+        return line;
+    }
+    let mut chars: Vec<char> = text.chars().collect();
+    while chars.len() > 1 {
+        chars.pop();
+        let mut candidate: String = chars.iter().collect();
+        candidate.push('…');
+        line = shape_tile_line(&candidate, color, font, window);
+        if line.width().as_f32() + 10.0 <= max_width {
+            return line;
+        }
+    }
+    line
+}
+
+/// Everything a tile overlay needs, shaped once per post instead of on every
 /// scroll/animation frame.
-fn tile_overlay_data(post: &Post) -> TileOverlayData {
+fn tile_overlay_data(post: &Post, window: &Window) -> TileOverlayData {
+    let font = window.text_style().font();
+    let text_color = rgba(0xffffffb3);
     let extension = tile_extension(post);
     let mut info_parts: Vec<String> = Vec::new();
     if let Some(size) = post.file_size {
@@ -315,18 +369,23 @@ fn tile_overlay_data(post: &Post) -> TileOverlayData {
     if let Some(extension) = extension.as_ref() {
         info_parts.push(extension.clone());
     }
+    let info = shape_tile_line(&info_parts.join(" · "), text_color, &font, window);
     let duration = post.duration_ms.map(|duration| {
         let marker = if post.is_video() {
             "▶ "
-        } else if extension
-            .as_deref()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("GIF") || extension.eq_ignore_ascii_case("WEBP"))
-        {
+        } else if extension.as_deref().is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("GIF") || extension.eq_ignore_ascii_case("WEBP")
+        }) {
             "GIF "
         } else {
             ""
         };
-        gpui::SharedString::from(format!("{marker}{}", compact_duration(duration)))
+        shape_tile_line(
+            &format!("{marker}{}", compact_duration(duration)),
+            text_color,
+            &font,
+            window,
+        )
     });
 
     let mut ai = false;
@@ -347,21 +406,48 @@ fn tile_overlay_data(post: &Post) -> TileOverlayData {
             _ => {}
         }
     }
-    let copyright = copyright.map(|name| gpui::SharedString::from(ellipsize(&name, 16)));
+    let copyright = copyright.map(|name| ellipsize(&name, 16));
     let artist = artist.map(|(name, count)| {
         let suffix = if artist_extra > 0 {
             format!(" +{artist_extra}")
         } else {
             String::new()
         };
-        gpui::SharedString::from(ellipsize(&format!("{name}{suffix} {count}"), 20))
+        ellipsize(&format!("{name}{suffix} {count}"), 20)
     });
+
+    let mut badges = Vec::with_capacity(3);
+    if ai {
+        let color = rgba(0xf59e0b);
+        badges.push(TileBadgePaint {
+            line: shape_tile_badge_line("AI", color, 80.0, &font, window),
+            background: rgba(0x1d130184),
+            border: rgba(0xf59e0b59),
+            max_width: 80.0,
+        });
+    }
+    if let Some(name) = copyright {
+        let color = rgba(0xa855f7);
+        badges.push(TileBadgePaint {
+            line: shape_tile_badge_line(&name, color, 100.0, &font, window),
+            background: rgba(0x140a1e84),
+            border: rgba(0xa855f759),
+            max_width: 100.0,
+        });
+    }
+    if let Some(name) = artist {
+        let color = rgba(0xef4444);
+        badges.push(TileBadgePaint {
+            line: shape_tile_badge_line(&name, color, 130.0, &font, window),
+            background: rgba(0x1d080884),
+            border: rgba(0xef444459),
+            max_width: 130.0,
+        });
+    }
     TileOverlayData {
-        info: gpui::SharedString::from(info_parts.join(" · ")),
+        info,
         duration,
-        ai,
-        copyright,
-        artist,
+        badges,
     }
 }
 
@@ -370,44 +456,135 @@ fn debug_tiles_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("LEAFBOORU_DEBUG_TILES").is_some())
 }
 
-/// Small translucent info chip over a grid tile.
-fn tile_info_chip(text: gpui::SharedString) -> gpui::AnyElement {
-    div()
-        .flex_none()
-        .p(px(4.0))
-        .rounded(px(4.0))
-        .bg(rgba(0x00000073))
-        .text_size(px(10.0))
-        .text_color(rgba(0xffffffb3))
-        .whitespace_nowrap()
-        .child(text)
-        .into_any_element()
+/// Paints the cached chips into `bounds`, the tile's inner rect in logical
+/// pixels. Quads go down first, then the pre-shaped lines, so a scroll frame
+/// does no text layout and allocates no element tree for the overlay.
+fn paint_tile_overlay(
+    data: &TileOverlayData,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    const EDGE: f32 = 4.0;
+    const GAP: f32 = 4.0;
+    const CHIP_PAD_X: f32 = 4.0;
+    const CHIP_PAD_Y: f32 = 3.0;
+    const BADGE_PAD_X: f32 = 5.0;
+    const BADGE_PAD_Y: f32 = 2.0;
+
+    let tile_left = bounds.origin.x.as_f32();
+    let tile_top = bounds.origin.y.as_f32();
+    let tile_w = bounds.size.width.as_f32();
+    let tile_h = bounds.size.height.as_f32();
+    if tile_w <= 0.0 || tile_h <= 0.0 {
+        return;
+    }
+
+    let chip_h = TILE_OVERLAY_LINE_HEIGHT + CHIP_PAD_Y * 2.0;
+    let top = tile_top + EDGE;
+    let max_chip_w = (tile_w - EDGE * 2.0).max(0.0);
+
+    let info_w = (data.info.width().as_f32() + CHIP_PAD_X * 2.0).min(max_chip_w);
+    let info_bounds = Bounds::new(
+        point(px(tile_left + EDGE), px(top)),
+        size(px(info_w), px(chip_h)),
+    );
+    window.paint_quad(
+        PaintQuad::new(info_bounds)
+            .corner_radii(px(4.0))
+            .background(rgba(0x00000073)),
+    );
+
+    let duration_bounds = data.duration.as_ref().map(|duration| {
+        let width = (duration.width().as_f32() + CHIP_PAD_X * 2.0).min(max_chip_w);
+        let left = tile_left + tile_w - EDGE - width;
+        let bounds = Bounds::new(
+            point(px(left), px(top)),
+            size(px(width), px(chip_h)),
+        );
+        window.paint_quad(
+            PaintQuad::new(bounds)
+                .corner_radii(px(4.0))
+                .background(rgba(0x00000073)),
+        );
+        bounds
+    });
+
+    let badge_h = TILE_OVERLAY_LINE_HEIGHT + BADGE_PAD_Y * 2.0;
+    let badge_top = tile_top + tile_h - EDGE - badge_h;
+    let right_limit = tile_left + tile_w - EDGE;
+    let mut badge_x = tile_left + EDGE;
+    let mut badge_text = Vec::with_capacity(data.badges.len());
+    for badge in &data.badges {
+        let width = (badge.line.width().as_f32() + BADGE_PAD_X * 2.0).min(badge.max_width);
+        if badge_x + width > right_limit {
+            break;
+        }
+        let bounds = Bounds::new(
+            point(px(badge_x), px(badge_top)),
+            size(px(width), px(badge_h)),
+        );
+        window.paint_quad(
+            PaintQuad::new(bounds)
+                .corner_radii(px(6.0))
+                .background(badge.background)
+                .border_widths(px(1.0))
+                .border_color(badge.border),
+        );
+        badge_text.push((
+            &badge.line,
+            point(px(badge_x + BADGE_PAD_X), px(badge_top + BADGE_PAD_Y)),
+            bounds,
+        ));
+        badge_x += width + GAP;
+    }
+
+    paint_tile_line(
+        &data.info,
+        point(px(tile_left + EDGE + CHIP_PAD_X), px(top + CHIP_PAD_Y)),
+        info_bounds,
+        window,
+        cx,
+    );
+    if let (Some(duration), Some(bounds)) = (&data.duration, duration_bounds) {
+        paint_tile_line(
+            duration,
+            point(
+                px(bounds.origin.x.as_f32() + CHIP_PAD_X),
+                px(top + CHIP_PAD_Y),
+            ),
+            bounds,
+            window,
+            cx,
+        );
+    }
+    for (line, origin, clip) in badge_text {
+        paint_tile_line(line, origin, clip, window, cx);
+    }
 }
 
-/// Tinted, translucent tag badge over a grid tile. The inner label truncates
-/// with an ellipsis at `max_width`.
-fn tile_tag_badge(
-    text: gpui::SharedString,
-    color: gpui::Rgba,
-    background: gpui::Rgba,
-    border: gpui::Rgba,
-    max_width: f32,
-) -> gpui::AnyElement {
-    div()
-        .flex_none()
-        .max_w(px(max_width))
-        .overflow_hidden()
-        .px(px(5.0))
-        .py(px(2.0))
-        .rounded(px(6.0))
-        .bg(background)
-        .border_1()
-        .border_color(border)
-        .text_size(px(10.0))
-        .text_color(color)
-        .whitespace_nowrap()
-        .child(text)
-        .into_any_element()
+/// Paints one cached line, clipped to its chip, with no lookup or shaping.
+fn paint_tile_line(
+    line: &ShapedLine,
+    origin: Point<Pixels>,
+    clip: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let mask = ContentMask {
+        bounds: clip,
+        fade_out: Default::default(),
+    };
+    let _ = window.with_content_mask(Some(mask), |window| {
+        line.paint(
+            origin,
+            px(TILE_OVERLAY_LINE_HEIGHT),
+            TextAlign::Left,
+            None,
+            window,
+            cx,
+        )
+    });
 }
 
 /// The detail page's loading state: the grid thumbnail as a dim preview with
@@ -1066,7 +1243,7 @@ struct Root {
     thumb_pending: HashSet<PostId>,
     thumb_failed: HashSet<PostId>,
     thumb_no_preview: HashSet<PostId>,
-    tile_overlays: HashMap<PostId, TileOverlayData>,
+    tile_overlays: HashMap<PostId, Arc<TileOverlayData>>,
     thumb_timer: Option<Task<()>>,
     thumb_poll_active: bool,
     more_job: Option<(u64, Receiver<leafbooru_core::Result<ResultPage>>)>,
@@ -3173,7 +3350,7 @@ impl Root {
         let body = if detail_mode {
             self.detail_view(window_width, window_height, cx)
         } else {
-            self.grid_view(width, viewport_height, cx)
+            self.grid_view(width, viewport_height, window, cx)
         };
         let toast = self.toast_banner();
         let progress_bar = (!detail_mode && (self.searching || self.more_loading))
@@ -3383,6 +3560,7 @@ impl Root {
         &mut self,
         width: f32,
         viewport_height: f32,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         if self.state.post_count() == 0 {
@@ -3420,7 +3598,7 @@ impl Root {
                 if self.visible.contains(&post.id) {
                     self.tile_overlays
                         .entry(post.id)
-                        .or_insert_with(|| tile_overlay_data(post));
+                        .or_insert_with(|| Arc::new(tile_overlay_data(post, window)));
                 }
             }
         }
@@ -3518,71 +3696,26 @@ impl Root {
                         .child(format!("{index}:{source_id}"))
                         .into_any_element()
                 });
-                // Flutter-style overlays: info chips along the top, tag badges
-                // along the bottom, all absolute inside the image area and
-                // below the transparent click layer.
+                // Flutter-style overlays: chips along the top, tag badges along
+                // the bottom. Canvas paint reuses pre-shaped lines, so the
+                // per-frame overlay cost is quads and glyphs, not text layout.
                 let overlay = if show_overlays {
-                    self.tile_overlays.get(&id).map(|data| {
-                        let mut info_row = div()
-                            .flex()
-                            .items_start()
-                            .gap(px(2.0))
-                            .w_full()
-                            .p(px(4.0))
-                            .child(tile_info_chip(data.info.clone()))
-                            .child(div().flex_1());
-                        if let Some(duration) = &data.duration {
-                            info_row = info_row.child(tile_info_chip(duration.clone()));
-                        }
-                        let mut tag_row = div()
-                            .flex()
-                            .flex_wrap()
-                            .items_end()
-                            .gap(px(4.0))
-                            .w_full()
-                            .p(px(4.0));
-                        let mut has_badges = false;
-                        if data.ai {
-                            tag_row = tag_row.child(tile_tag_badge(
-                                gpui::SharedString::from("AI"),
-                                rgb(0xf59e0b),
-                                rgba(0x1d130184),
-                                rgba(0xf59e0b59),
-                                80.0,
-                            ));
-                            has_badges = true;
-                        }
-                        if let Some(name) = &data.copyright {
-                            tag_row = tag_row.child(tile_tag_badge(
-                                name.clone(),
-                                rgb(0xa855f7),
-                                rgba(0x140a1e84),
-                                rgba(0xa855f759),
-                                100.0,
-                            ));
-                            has_badges = true;
-                        }
-                        if let Some(name) = &data.artist {
-                            tag_row = tag_row.child(tile_tag_badge(
-                                name.clone(),
-                                rgb(0xef4444),
-                                rgba(0x1d080884),
-                                rgba(0xef444459),
-                                130.0,
-                            ));
-                            has_badges = true;
-                        }
-                        let mut overlay = div()
+                    self.tile_overlays.get(&id).cloned().map(|data| {
+                        div()
+                            .id(format!("tile-overlay-{id}"))
                             .absolute()
                             .inset_0()
-                            .flex()
-                            .flex_col()
-                            .justify_between()
-                            .child(info_row);
-                        if has_badges {
-                            overlay = overlay.child(tag_row);
-                        }
-                        overlay.into_any_element()
+                            .child(
+                                canvas(
+                                    move |_bounds, _window, _cx| (),
+                                    move |bounds, (), window, cx| {
+                                        paint_tile_overlay(&data, bounds, window, cx);
+                                    },
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
+                            .into_any_element()
                     })
                 } else {
                     None
