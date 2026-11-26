@@ -153,6 +153,13 @@ fn software_render_size(width: u32, height: u32) -> (u32, u32) {
     )
 }
 
+/// Diagnostic kill switch for the per-tile info/tag overlays. Run with
+/// `LEAFBOORU_NO_TILE_OVERLAYS=1` to compare grid scroll cost.
+fn tile_overlays_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("LEAFBOORU_NO_TILE_OVERLAYS").is_none())
+}
+
 fn avg_ms(previous: f32, sample: f32) -> f32 {
     if previous <= 0.0 {
         sample
@@ -3461,6 +3468,7 @@ impl Root {
                 if has_badges {
                     overlay = overlay.child(tag_row);
                 }
+                let overlay = tile_overlays_enabled().then(|| overlay.into_any_element());
                 Some(
                     div()
                         .id(format!("tile-{id}"))
@@ -3482,7 +3490,7 @@ impl Root {
                         // the tile as hovered while its overlay is pressed.
                         .active(|style| style.opacity(0.85))
                         .child(image)
-                        .child(overlay)
+                        .children(overlay)
                         .children(debug_label)
                         .child(
                             div()
