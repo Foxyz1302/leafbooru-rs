@@ -670,6 +670,8 @@ struct Root {
     last_parsed_paste: String,
     toast: Option<Toast>,
     toast_gen: u64,
+    /// True for the brief exit animation before `toast` is cleared.
+    toast_leaving: bool,
     toast_timer: Option<Task<()>>,
     sign_in_job: Option<(u64, Receiver<(u64, Result<(), String>)>)>,
     sign_in_timer: Option<Task<()>>,
@@ -683,7 +685,8 @@ struct Root {
     save_timer: Option<Task<()>>,
     save_gen: u64,
     chrome: bool,
-    /// Bottom facts/tags sheet on the detail page. Reset to closed per post.
+    /// Bottom facts/tags sheet on the detail page. Persists across ←/→ so the
+    /// panel stays open while browsing; starts closed on the first open.
     sheet_open: bool,
     options_open: bool,
     hwdec: String,
@@ -698,6 +701,19 @@ struct Root {
 
 impl Root {
     fn new(cx: &mut Context<Self>) -> Self {
+        // Reduce-motion override for accessibility testing and users who
+        // prefer no motion. Animations then render their static end state.
+        let reduce_motion = std::env::var("LEAFBOORU_REDUCE_MOTION")
+            .ok()
+            .is_some_and(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "on" | "yes"
+                )
+            });
+        if reduce_motion {
+            cx.set_reduce_motion(true);
+        }
         let cache_root = std::env::temp_dir().join("leafbooru-gpui-cache");
         let settings = load_settings();
         let source_choice = SourceChoice::from_stored(&settings.source);
@@ -817,6 +833,7 @@ impl Root {
             settings_scroll: ScrollHandle::new(),
             toast: None,
             toast_gen: 0,
+            toast_leaving: false,
             toast_timer: None,
             sign_in_job: None,
             sign_in_timer: None,
@@ -1269,7 +1286,6 @@ impl Root {
         self.detail = Some(index);
         self.forced_software = false;
         self.chrome = true;
-        self.sheet_open = false;
         self.options_open = false;
         self.reset_detail_media();
         cx.notify();
@@ -1655,12 +1671,22 @@ impl Root {
             .border_color(border)
             .text_sm()
             .text_color(text)
-            .child(toast.text.clone())
-            .with_animation(
+            .child(toast.text.clone());
+        let card: gpui::AnyElement = if self.toast_leaving {
+            card.with_animation(
+                ("toast-exit", self.toast_gen),
+                Animation::new(millis(150)).with_easing(ease_out_quint()),
+                |card, delta| card.opacity(1.0 - delta),
+            )
+            .into_any_element()
+        } else {
+            card.with_animation(
                 ("toast-enter", self.toast_gen),
                 Animation::new(millis(180)).with_easing(ease_out_quint()),
                 |card, delta| card.opacity(delta).mt(px(-6.0 * (1.0 - delta))),
-            );
+            )
+            .into_any_element()
+        };
         Some(
             div()
                 .id("toast")
@@ -1721,6 +1747,8 @@ impl Root {
                     .bg(rgb(0x333333))
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(0x4a4a4a)))
+                    .transitions(|transitions| transitions.bg(millis(120)))
+                    .active(|style| style.opacity(0.85))
                     .child("Close")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.close_settings(window, cx);
@@ -1753,7 +1781,17 @@ impl Root {
                     .border_1()
                     .border_color(if selected { rgb(0x3b82f6) } else { rgb(0x3a3a3a) })
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(0x2f2f2f)))
+                    .hover(move |style| {
+                        if selected {
+                            style
+                        } else {
+                            style.bg(rgb(0x2f2f2f))
+                        }
+                    })
+                    .transitions(|transitions| {
+                        transitions.bg(millis(160)).border_color(millis(160))
+                    })
+                    .active(|style| style.opacity(0.85))
                     .child(
                         div()
                             .text_sm()
@@ -1762,8 +1800,10 @@ impl Root {
                     )
                     .child(
                         div()
+                            .id(format!("source-desc-{}", choice.label()))
                             .text_xs()
                             .text_color(if selected { rgb(0xbfdbfe) } else { rgb(0x999999) })
+                            .transitions(|transitions| transitions.text_color(millis(160)))
                             .child(choice.description()),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1774,6 +1814,7 @@ impl Root {
             );
         }
 
+        let signing_in = self.signing_in;
         let signed_in = self
             .http
             .as_ref()
@@ -1816,7 +1857,15 @@ impl Root {
                         rgb(0x2563eb)
                     })
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(0x3b82f6)))
+                    .hover(move |style| {
+                        if signing_in {
+                            style.bg(rgb(0x3d5f43))
+                        } else {
+                            style.bg(rgb(0x3b82f6))
+                        }
+                    })
+                    .transitions(|transitions| transitions.bg(millis(120)))
+                    .active(|style| style.opacity(0.85))
                     .child(if self.signing_in {
                         "Signing in…"
                     } else {
@@ -1833,6 +1882,8 @@ impl Root {
                     .bg(rgb(0x7f2f2f))
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(0x9f3f3f)))
+                    .transitions(|transitions| transitions.bg(millis(120)))
+                    .active(|style| style.opacity(0.85))
                     .child("Sign out")
                     .on_click(cx.listener(|this, _, _, cx| this.sign_out(cx))),
             );
@@ -2073,6 +2124,11 @@ impl Root {
                 this.close_settings(window, cx);
             }))
             .child(card)
+            .with_animation(
+                ("settings-backdrop", self.settings_gen),
+                Animation::new(millis(170)).with_easing(ease_out_quint()),
+                |backdrop, delta| backdrop.bg(rgba((0x8c as f32 * delta) as u32)),
+            )
             .into_any_element()
     }
 
@@ -2128,6 +2184,8 @@ impl Root {
                             .bg(rgb(0x2563eb))
                             .cursor_pointer()
                             .hover(|style| style.bg(rgb(0x3b82f6)))
+                            .transitions(|transitions| transitions.bg(millis(120)))
+                            .active(|style| style.opacity(0.85))
                             .child("Search")
                             .on_click(cx.listener(|this, _, _, cx| this.do_search(cx))),
                     )
@@ -2159,6 +2217,10 @@ impl Root {
                             .text_color(color)
                             .cursor_pointer()
                             .hover(|style| style.bg(rgb(0x3a3a3a)))
+                            .transitions(|transitions| {
+                                transitions.bg(millis(120)).text_color(millis(200))
+                            })
+                            .active(|style| style.opacity(0.85))
                             .child(text)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.settings_open = true;
@@ -2175,6 +2237,8 @@ impl Root {
                             .bg(rgb(0x333333))
                             .cursor_pointer()
                             .hover(|style| style.bg(rgb(0x4a4a4a)))
+                            .transitions(|transitions| transitions.bg(millis(120)))
+                            .active(|style| style.opacity(0.85))
                             .child("Settings")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if this.settings_open {
@@ -2490,6 +2554,11 @@ impl Root {
                                     .into_any_element()
                             }
                         })
+                        .with_animation(
+                            ("thumb-in", id),
+                            Animation::new(millis(150)).with_easing(ease_out_quint()),
+                            |image, delta| image.opacity(delta),
+                        )
                         .into_any_element()
                 } else if self.thumb_no_preview.contains(&id) {
                     div()
@@ -2544,8 +2613,15 @@ impl Root {
                         .overflow_hidden()
                         .rounded_sm()
                         .bg(rgb(0x2b2b2b))
+                        .border_2()
+                        .border_color(rgba(0x00000000))
                         .cursor_pointer()
-                        .hover(|style| style.border_2().border_color(rgb(0x6ea8ff)))
+                        .hover(|style| style.border_color(rgb(0x6ea8ff)))
+                        .transitions(|transitions| transitions.border_color(millis(120)))
+                        // The click layer is a transparent overlay, so dim the
+                        // tile itself for press feedback; hit-testing reports
+                        // the tile as hovered while its overlay is pressed.
+                        .active(|style| style.opacity(0.85))
                         .child(image)
                         .children(debug_label)
                         .child(
@@ -3116,6 +3192,8 @@ impl Root {
                                 .bg(rgb(0x3a3a3a))
                                 .cursor_pointer()
                                 .hover(|style| style.bg(rgb(0x4a4a4a)))
+                                .transitions(|transitions| transitions.bg(millis(120)))
+                                .active(|style| style.opacity(0.85))
                                 .child("-10s")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(video) = &this.video {
@@ -3136,6 +3214,8 @@ impl Root {
                                 .bg(rgb(0x2563eb))
                                 .cursor_pointer()
                                 .hover(|style| style.bg(rgb(0x3b82f6)))
+                                .transitions(|transitions| transitions.bg(millis(120)))
+                                .active(|style| style.opacity(0.85))
                                 .child("Play / Pause")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(video) = &this.video {
@@ -3156,6 +3236,8 @@ impl Root {
                                 .bg(rgb(0x3a3a3a))
                                 .cursor_pointer()
                                 .hover(|style| style.bg(rgb(0x4a4a4a)))
+                                .transitions(|transitions| transitions.bg(millis(120)))
+                                .active(|style| style.opacity(0.85))
                                 .child("+10s")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(video) = &this.video {
@@ -3180,6 +3262,8 @@ impl Root {
                                 .bg(rgb(0x7f2f2f))
                                 .cursor_pointer()
                                 .hover(|style| style.bg(rgb(0x9f3f3f)))
+                                .transitions(|transitions| transitions.bg(millis(120)))
+                                .active(|style| style.opacity(0.85))
                                 .child("Stop")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(video) = &this.video {
@@ -3196,18 +3280,27 @@ impl Root {
                                 .gap_1()
                                 .child(div().text_sm().child("Speed"))
                                 .children([0.5_f64, 1.0, 1.5, 2.0].into_iter().map(|rate| {
+                                    let selected = (speed - rate).abs() < 0.01;
                                     div()
                                         .id(format!("speed-{rate}"))
                                         .px_2()
                                         .py_1()
                                         .rounded_md()
-                                        .bg(if (speed - rate).abs() < 0.01 {
+                                        .bg(if selected {
                                             rgb(0x2563eb)
                                         } else {
                                             rgb(0x3a3a3a)
                                         })
                                         .cursor_pointer()
-                                        .hover(|style| style.bg(rgb(0x4a4a4a)))
+                                        .hover(move |style| {
+                                            if selected {
+                                                style.bg(rgb(0x3b82f6))
+                                            } else {
+                                                style.bg(rgb(0x4a4a4a))
+                                            }
+                                        })
+                                        .transitions(|transitions| transitions.bg(millis(120)))
+                                        .active(|style| style.opacity(0.85))
                                         .child(format!("{rate}x"))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if let Some(video) = &this.video {
@@ -3228,6 +3321,8 @@ impl Root {
                                 .bg(rgb(0x3a3a3a))
                                 .cursor_pointer()
                                 .hover(|style| style.bg(rgb(0x4a4a4a)))
+                                .transitions(|transitions| transitions.bg(millis(120)))
+                                .active(|style| style.opacity(0.85))
                                 .child("Playback options")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.options_open = !this.options_open;
@@ -3245,14 +3340,23 @@ impl Root {
                 .gap_2()
                 .child("hwdec")
                 .children(["default", "auto-safe", "no"].into_iter().map(|choice| {
+                    let selected = self.hwdec == choice;
                     div()
                         .id(format!("hwdec-{choice}"))
                         .px_2()
                         .py_1()
                         .rounded_md()
-                        .bg(if self.hwdec == choice { rgb(0x2563eb) } else { rgb(0x3a3a3a) })
+                        .bg(if selected { rgb(0x2563eb) } else { rgb(0x3a3a3a) })
                         .cursor_pointer()
-                        .hover(|style| style.bg(rgb(0x4a4a4a)))
+                        .hover(move |style| {
+                            if selected {
+                                style.bg(rgb(0x3b82f6))
+                            } else {
+                                style.bg(rgb(0x4a4a4a))
+                            }
+                        })
+                        .transitions(|transitions| transitions.bg(millis(120)))
+                        .active(|style| style.opacity(0.85))
                         .child(choice)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.hwdec = choice.to_owned();
@@ -3311,6 +3415,7 @@ impl Root {
                                     .text_color(color)
                                     .cursor_pointer()
                                     .hover(|style| style.bg(rgb(0x3a3a3a)))
+                                    .transitions(|transitions| transitions.bg(millis(120)))
                                     .child(format!("#{name}"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.query
@@ -3411,6 +3516,8 @@ impl Root {
                         .bg(rgb(0x333333))
                         .cursor_pointer()
                         .hover(|style| style.bg(rgb(0x4a4a4a)))
+                        .transitions(|transitions| transitions.bg(millis(120)))
+                        .active(|style| style.opacity(0.85))
                         .child("← Back")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.close_detail(cx);
@@ -3425,6 +3532,8 @@ impl Root {
                         .bg(rgb(0x333333))
                         .cursor_pointer()
                         .hover(|style| style.bg(rgb(0x4a4a4a)))
+                        .transitions(|transitions| transitions.bg(millis(120)))
+                        .active(|style| style.opacity(0.85))
                         .child("← Prev")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if index > 0 {
@@ -3441,6 +3550,8 @@ impl Root {
                         .bg(rgb(0x333333))
                         .cursor_pointer()
                         .hover(|style| style.bg(rgb(0x4a4a4a)))
+                        .transitions(|transitions| transitions.bg(millis(120)))
+                        .active(|style| style.opacity(0.85))
                         .child("Next →")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.select_detail(index + 1, cx);
@@ -3477,7 +3588,15 @@ impl Root {
                             rgb(0x333333)
                         })
                         .cursor_pointer()
-                        .hover(|style| style.bg(rgb(0x4a4a4a)))
+                        .hover(|style| {
+                            if self.sheet_open {
+                                style.bg(rgb(0x3b82f6))
+                            } else {
+                                style.bg(rgb(0x4a4a4a))
+                            }
+                        })
+                        .transitions(|transitions| transitions.bg(millis(120)))
+                        .active(|style| style.opacity(0.85))
                         .child(if self.sheet_open {
                             "Hide details"
                         } else {
@@ -3569,7 +3688,7 @@ impl Root {
             )
             .with_spring(
                 "detail-sheet",
-                SpringAnimation::new(spring(320., 24., 1.)).to(sheet_target),
+                SpringAnimation::new(spring(320., 30., 1.)).to(sheet_target),
                 move |element, position| {
                     element.top(px(
                         sheet_closed_top + (sheet_open_top - sheet_closed_top) * position,
@@ -3633,6 +3752,9 @@ impl Root {
             kind,
             until,
         });
+        // A new toast cancels any exit animation left over from the previous
+        // one and starts a fresh entrance.
+        self.toast_leaving = false;
         let delay = self
             .toast
             .as_ref()
@@ -3641,9 +3763,28 @@ impl Root {
         self.toast_timer = Some(cx.spawn(
             async move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 cx.background_executor().timer(delay).await;
+                let still_current = this
+                    .update(cx, |this, cx| {
+                        if this.toast_gen == generation {
+                            this.toast_leaving = true;
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !still_current {
+                    return;
+                }
+                // Give the exit animation time to play, then drop the toast.
+                cx.background_executor()
+                    .timer(Duration::from_millis(160))
+                    .await;
                 let _ = this.update(cx, |this, cx| {
                     if this.toast_gen == generation {
                         this.toast = None;
+                        this.toast_leaving = false;
                         cx.notify();
                     }
                 });
