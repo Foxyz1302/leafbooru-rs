@@ -46,6 +46,8 @@ pub struct StoredSettings {
     pub video_volume: u8,
     pub video_muted: bool,
     pub video_loop: bool,
+    /// Show the diagnostic performance overlay (UI/video frame pacing).
+    pub perf_hud: bool,
 }
 
 impl Default for StoredSettings {
@@ -58,6 +60,7 @@ impl Default for StoredSettings {
             video_volume: 100,
             video_muted: false,
             video_loop: false,
+            perf_hud: false,
         }
     }
 }
@@ -206,6 +209,7 @@ mod tests {
         assert_eq!(settings.video_volume, 100);
         assert!(!settings.video_muted);
         assert!(!settings.video_loop);
+        assert!(!settings.perf_hud);
         // The rest of the document survives too.
         assert_eq!(
             settings.account(SOURCE_SANKAKU).user,
@@ -222,12 +226,14 @@ mod tests {
         settings.video_volume = 0;
         settings.video_muted = true;
         settings.video_loop = true;
+        settings.perf_hud = true;
         save_settings_to(&path, &settings).unwrap();
         let loaded = load_settings_from(&path);
         assert_eq!(loaded, settings);
         assert_eq!(loaded.video_volume, 0);
         assert!(loaded.video_muted);
         assert!(loaded.video_loop);
+        assert!(loaded.perf_hud);
     }
 
     #[cfg(unix)]
