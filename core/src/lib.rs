@@ -95,6 +95,27 @@ mod tests {
     }
 
     #[test]
+    fn avif_media_decodes_for_ui_shells() {
+        // Sankaku previews are AVIF. The shells decode through the shared
+        // `image` crate, so the decoder feature must stay enabled.
+        use image::ImageEncoder as _;
+
+        let pixels = image::RgbaImage::from_pixel(8, 6, image::Rgba([200, 30, 60, 255]));
+        let mut encoded = Vec::new();
+        image::codecs::avif::AvifEncoder::new_with_speed_quality(&mut encoded, 10, 60)
+            .write_image(
+                pixels.as_raw(),
+                pixels.width(),
+                pixels.height(),
+                image::ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+        assert_eq!(&encoded[4..8], b"ftyp");
+        let decoded = image::load_from_memory(&encoded).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (8, 6));
+    }
+
+    #[test]
     fn disk_cache_round_trip_and_safe_keys() {
         let cache = DiskCache::new(temp_dir("cache")).unwrap();
         let key = "fixture/thumb/../weird id?/1.png";
@@ -187,6 +208,151 @@ mod tests {
     }
 
     #[test]
+    fn cache_uses_the_media_extension() {
+        struct JpegSource;
+
+        impl BooruSource for JpegSource {
+            fn id(&self) -> &str {
+                "jpeg-fixture"
+            }
+
+            fn search(&self, query: &SearchQuery) -> Result<Page> {
+                Ok(Page {
+                    posts: vec![Post {
+                        id: 7,
+                        source_id: "7".to_owned(),
+                        width: 640,
+                        height: 360,
+                        tags: vec![Tag {
+                            name: "synthetic".to_owned(),
+                            kind: TagKind::Meta,
+                            count: 1,
+                        }],
+                        kind: MediaKind::Image,
+                        score: 0,
+                        preview_url: None,
+                        sample_url: None,
+                        file_url: None,
+                        post_url: None,
+                        rating: Some("s".to_owned()),
+                        file_size: Some(12_345),
+                        duration_ms: None,
+                        created_at: Some("2026-01-01T00:00:00Z".to_owned()),
+                        uploader: Some("fixture".to_owned()),
+                        source_url: None,
+                        extension: Some("png".to_owned()),
+                        parent_id: None,
+                        has_children: None,
+                    }],
+                    page: query.page,
+                    has_more: false,
+                    next_cursor: None,
+                })
+            }
+
+            fn media(&self, _id: PostId, _variant: MediaVariant) -> Result<MediaData> {
+                Ok(MediaData {
+                    bytes: b"not-really-a-jpeg".to_vec(),
+                    extension: "jpg".to_owned(),
+                })
+            }
+        }
+
+        let mut state = AppState::new(
+            Arc::new(JpegSource),
+            DiskCache::new(temp_dir("jpeg-cache")).unwrap(),
+        );
+        state.search("").unwrap();
+        let path = state.thumbnail_path(7).unwrap();
+        assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some("jpg"));
+        assert_eq!(state.thumbnail_bytes(7).unwrap(), b"not-really-a-jpeg");
+    }
+
+    #[test]
+    fn paging_forwards_cursor_and_dedupes() {
+        struct CursorSource {
+            queries: Arc<std::sync::Mutex<Vec<SearchQuery>>>,
+        }
+
+        fn post(id: u64) -> Post {
+            Post {
+                id,
+                source_id: id.to_string(),
+                width: 640,
+                height: 360,
+                tags: Vec::new(),
+                kind: MediaKind::Image,
+                score: 0,
+                preview_url: None,
+                sample_url: None,
+                file_url: None,
+                post_url: None,
+                rating: Some("s".to_owned()),
+                file_size: Some(12_345),
+                duration_ms: None,
+                created_at: Some("2026-01-01T00:00:00Z".to_owned()),
+                uploader: Some("fixture".to_owned()),
+                source_url: None,
+                extension: Some("png".to_owned()),
+                parent_id: None,
+                has_children: None,
+            }
+        }
+
+        impl BooruSource for CursorSource {
+            fn id(&self) -> &str {
+                "cursor-fixture"
+            }
+
+            fn search(&self, query: &SearchQuery) -> Result<Page> {
+                self.queries.lock().unwrap().push(query.clone());
+                // Page two repeats the last post of page one: the app must
+                // drop it and stop once a page adds nothing new.
+                let posts = if query.cursor.is_none() {
+                    vec![post(1), post(2)]
+                } else {
+                    vec![post(2), post(3)]
+                };
+                let next = if query.cursor.is_none() { "c1" } else { "c2" };
+                Ok(Page {
+                    posts,
+                    page: query.page,
+                    has_more: true,
+                    next_cursor: Some(next.to_owned()),
+                })
+            }
+
+            fn media(&self, id: PostId, _variant: MediaVariant) -> Result<MediaData> {
+                Err(CoreError::NoSuchPost { id })
+            }
+        }
+
+        let queries = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut s = AppState::new(
+            Arc::new(CursorSource {
+                queries: Arc::clone(&queries),
+            }),
+            DiskCache::new(temp_dir("cursor")).unwrap(),
+        );
+        s.search("q").unwrap();
+        assert_eq!(s.post_count(), 2);
+        let next = s.next_page_query().unwrap();
+        assert_eq!(next.page, 1);
+        assert_eq!(next.cursor.as_deref(), Some("c1"));
+
+        s.load_more().unwrap();
+        assert_eq!(s.post_count(), 3);
+        let recorded = queries.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[1].cursor.as_deref(), Some("c1"));
+        drop(recorded);
+
+        s.load_more().unwrap();
+        assert_eq!(s.post_count(), 3);
+        assert!(!s.has_more());
+    }
+
+    #[test]
     fn app_state_caches_media() {
         let mut s = state();
         s.search("").unwrap();
@@ -194,7 +360,7 @@ mod tests {
         let a = s.thumbnail_bytes(id).unwrap();
         let b = s.thumbnail_bytes(id).unwrap();
         assert_eq!(a, b);
-        let path = s.cache().path_for(&format!("fixture/thumb/{id}.png"));
+        let path = s.thumbnail_path(id).unwrap();
         assert_eq!(std::fs::read(path).unwrap(), a);
         let video_id = s.posts().iter().find(|p| p.is_video()).unwrap().id;
         assert!(s.thumbnail_bytes(video_id).is_ok());

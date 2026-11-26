@@ -6,7 +6,7 @@ Experimental Rust port of **leafbooru** in pursuit of better performance. **Goal
 
 - Always: `CARGO_TARGET_DIR=/home/foxyz/opencode-probe-target`. Never build into `/mnt/torrents` (disk was full; ~13 GB free).
 - `cargo check --workspace`
-- `cargo test -p leafbooru-core` (14 tests, offline/synthetic)
+- `cargo test -p leafbooru-core` (22 tests, offline/synthetic)
 - `cargo check -p leafbooru-renderer --features mpv,color-chain`
 - `cargo run -p leafbooru-desktop` (egui baseline/reference)
 - `cargo run -p leafbooru-gpui` (gpui-ce 0.3 experiment)
@@ -26,13 +26,19 @@ Experimental Rust port of **leafbooru** in pursuit of better performance. **Goal
 
 ## Gotchas
 
-- Content: synthetic fixtures only. Never open, decode, describe or screenshot real booru media (mostly adult); never log live URLs/tags/credentials.
+- Content: default to synthetic fixtures. The user explicitly permits real Sankaku testing with `rating:s` (safe) only. Never open, describe or screenshot adult media; do not log credentials. Keep real-media inspection to the minimum needed for the bug.
 - `leafbooru-rs` is not a git repo; initialize one before substantial work. Audit hashes are in `docs/AGENT-WORK-REVIEW.md`.
 - Xvfb is not a visual gate: `khronos-egl` panics at `lib.rs:1779`; mpv GBM export fails (`gbm_bo_create ... AR24/XR24`). Use the real display.
 - No UI stack is settled yet. egui/eframe is the baseline; GPUI (gpui-kit, gpui-ce, wgpui, NSH embedding) is the main candidate family. Do not declare a winner before the leafbooru probe.
 - gpui-pre 0.3.14 surfaces are macOS/iOS CVPixelBuffer-only; gpui-kit cannot composite an mpv wgpu texture on Linux/Windows through its public API. Verify any workaround (native overlay, patch, separate surface) before choosing it.
 - gpui-ce 0.3 uses wgpu 29; `mpv-engine`'s `wgpu` feature targets wgpu 30. The bridge is export + `wgpu_external_frame` (a copy path, not zero-copy). Measure it.
+- `gpui_ce_elements = "0.3.0"` provides the real editable text input (`text_input`, `EditableTextState`, `TextChanged`, `default_bindings`). Register `default_bindings()` under `DEFAULT_INPUT_CONTEXT`; it intentionally has no password mask, so the API-key field remains a small masked widget.
+- Sankaku post IDs are opaque strings (e.g. `Jbag3Lqq6aQ`), not numeric. `Post.source_id` is the display/source ID; `Post.id` is a stable internal key (numeric IDs preserved, opaque IDs hashed with the high bit set). Never display `Post.id` as the source ID.
+- Sankaku `preview_url` thumbnails are AVIF (`image/avif`, magic `ftypavif`), even though `file_url` is JPEG. The `image` crate's `avif` feature only encodes; decoding needs `avif-native` (mp4parse + `dav1d`). Without it, every gpui `img(path)` hits `with_fallback` and the grid reads “Image unavailable”. The workspace enables `avif-native`; `dav1d` links the system `libdav1d` through pkg-config (no meson needed when `dav1d.pc` is present). Regression test: `core::tests::avif_media_decodes_for_ui_shells`.
+- Sankaku `/posts/keyset` ignores `page`: it repeats the first 20 posts forever unless the previous response's `meta.next` is sent back as the `next` query param. `Page.next_cursor` + `SearchQuery.cursor` carry it; `AppState::apply_more` drops duplicate IDs and stops when a page adds nothing. Regression test: `core::tests::paging_forwards_cursor_and_dedupes`.
+- The gpui shell must not call `AppState::thumbnail_path` / `load_more` from `render`: both do blocking network. Thumbnails go through a worker thread keyed by a generation counter; next pages go through `request_more` + `poll_more`.
 - wgpui 0.4.1 advertises a first-class `WgpuSurface`, but it is a tiny/young project; verify API support and maintenance before betting on it.
 - `mpv-engine` export is macOS/Linux/Windows only; Android needs MediaCodec → AHardwareBuffer → wgpu or a native SurfaceView.
 - `media_kit` fork is the Flutter baseline: `Flutter/media-kit-wt/integration`, `docs/rewrite/STATE.md`; ~119 fps overlay/4K60 after fixes. Measure against it when the Android phase starts.
 - Do not overclaim. Keep a verified/unverified table; every non-obvious API/version decision gets a primary source.
+- Real-display testing is user-owned. Do not launch GUI apps, send input, or kill processes while the user is testing. Ask for an agreed window, or use an isolated display/VM/remote. If a process exits 143, do not assume user action or a crash: check with the user. The gpui-kit probe's 143 was an agent kill while the user was interacting with it; record that as an agent error, not a crash, hang, or user action.

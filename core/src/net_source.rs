@@ -183,16 +183,16 @@ impl HttpBooru {
         }
     }
 
-    pub fn query_params(&self, query: &str, page: u32) -> Vec<(String, String)> {
+    pub fn query_params(&self, query: &SearchQuery) -> Vec<(String, String)> {
         match self.kind {
             BooruKind::Gelbooru => {
                 let mut params = vec![
                     ("page".to_owned(), "dapi".to_owned()),
                     ("s".to_owned(), "post".to_owned()),
                     ("q".to_owned(), "index".to_owned()),
-                    ("tags".to_owned(), query.to_owned()),
+                    ("tags".to_owned(), query.tags.clone()),
                     ("limit".to_owned(), self.limit.to_string()),
-                    ("pid".to_owned(), page.to_string()),
+                    ("pid".to_owned(), query.page.to_string()),
                     ("json".to_owned(), "1".to_owned()),
                 ];
                 if let Ok(credentials) = self.credentials.lock() {
@@ -206,12 +206,17 @@ impl HttpBooru {
                 params
             }
             BooruKind::Sankaku => {
-                let params = vec![
-                    ("tags".to_owned(), query.to_owned()),
+                // Keyset API: `page` is echoed but ignored by the server;
+                // without `next` every page returns the same first batch.
+                let mut params = vec![
+                    ("tags".to_owned(), query.tags.clone()),
                     ("limit".to_owned(), self.limit.to_string()),
-                    ("page".to_owned(), page.to_string()),
+                    ("page".to_owned(), query.page.to_string()),
                     ("lang".to_owned(), "en".to_owned()),
                 ];
+                if let Some(cursor) = query.cursor.as_deref().filter(|c| !c.is_empty()) {
+                    params.push(("next".to_owned(), cursor.to_owned()));
+                }
                 params
             }
         }
@@ -219,7 +224,12 @@ impl HttpBooru {
 
     fn remember(&self, post: &Post) {
         if let Ok(mut urls) = self.media_urls.lock() {
-            if let Some(url) = &post.preview_url {
+            if let Some(url) = post
+                .preview_url
+                .as_ref()
+                .or(post.sample_url.as_ref())
+                .or(post.file_url.as_ref())
+            {
                 urls.insert(
                     (post.id, MediaVariant::Thumbnail),
                     MediaUrl {
@@ -228,7 +238,12 @@ impl HttpBooru {
                     },
                 );
             }
-            if let Some(url) = post.sample_url.as_ref().or(post.file_url.as_ref()) {
+            let full = if post.is_video() {
+                post.file_url.as_ref().or(post.sample_url.as_ref())
+            } else {
+                post.sample_url.as_ref().or(post.file_url.as_ref())
+            };
+            if let Some(url) = full {
                 urls.insert(
                     (post.id, MediaVariant::Full),
                     MediaUrl {
@@ -269,13 +284,30 @@ impl HttpBooru {
                 posts.push(parse_sankaku_post(item));
             }
         }
-        let next = value
-            .get("meta")
-            .and_then(|m| m.get("next"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty());
-        let has_more = next.is_some() || posts.len() as u32 >= limit;
+        let has_more = sankaku_next(value).is_some() || posts.len() as u32 >= limit;
         (posts, has_more)
+    }
+}
+
+fn sankaku_next(value: &Value) -> Option<String> {
+    value
+        .get("meta")
+        .and_then(|m| m.get("next"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn extension_from_content_type(value: &str) -> &'static str {
+    match value.split(';').next().unwrap_or("").trim() {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/avif" => "avif",
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        _ => "bin",
     }
 }
 
@@ -310,9 +342,168 @@ fn num_field(value: &Value, key: &str) -> u64 {
         .unwrap_or(0)
 }
 
+fn id_text(value: &Value) -> String {
+    match value.get("id") {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Number(number)) => number.to_string(),
+        Some(Value::Bool(value)) => value.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn internal_post_id(source_id: &str) -> u64 {
+    if let Ok(numeric) = source_id.parse::<u64>() {
+        return numeric;
+    }
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in source_id.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash | (1 << 63)
+}
+
 fn is_video_url(url: &Option<String>) -> bool {
     url.as_deref()
         .is_some_and(|u| u.ends_with(".mp4") || u.ends_with(".webm"))
+}
+
+/// Optional unsigned integer field: accepts JSON numbers or numeric strings.
+fn opt_num_field(value: &Value, key: &str) -> Option<u64> {
+    value.get(key).and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.as_i64().and_then(|i| u64::try_from(i).ok()))
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+            .or_else(|| {
+                v.as_f64()
+                    .filter(|f| f.is_finite() && *f >= 0.0)
+                    .map(|f| f.round() as u64)
+            })
+    })
+}
+
+/// Optional signed integer field: accepts JSON numbers or numeric strings.
+fn opt_i64_field(value: &Value, key: &str) -> Option<i64> {
+    value.get(key).and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok()))
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+    })
+}
+
+/// Seconds (JSON number or string) → milliseconds, retaining sub-second
+/// precision. Rejects non-finite/negative values.
+fn opt_seconds_to_ms(value: &Value, key: &str) -> Option<u64> {
+    let raw = value.get(key)?;
+    let secs = match raw {
+        Value::Number(n) => n.as_f64()?,
+        Value::String(s) => s.trim().parse::<f64>().ok()?,
+        _ => return None,
+    };
+    if !secs.is_finite() || secs < 0.0 {
+        return None;
+    }
+    Some((secs * 1000.0).round() as u64)
+}
+
+fn normalize_extension(raw: &str) -> Option<String> {
+    let ext = raw.trim().trim_start_matches('.').to_ascii_lowercase();
+    if ext.is_empty() {
+        None
+    } else {
+        Some(ext)
+    }
+}
+
+/// Extension from a URL path, or `None` when it has no usable suffix.
+fn extension_from_url(url: &str) -> Option<String> {
+    let path = url.split('?').next().unwrap_or(url);
+    let last = path.rsplit('/').next()?;
+    let (_, ext) = last.rsplit_once('.')?;
+    normalize_extension(ext)
+}
+
+fn opt_id_text(value: &Value, key: &str) -> Option<String> {
+    match value.get(key)? {
+        Value::String(text) if !text.trim().is_empty() => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+fn opt_bool_field(value: &Value, key: &str) -> Option<bool> {
+    match value.get(key)? {
+        Value::Bool(flag) => Some(*flag),
+        Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => Some(true),
+            "false" | "0" => Some(false),
+            _ => None,
+        },
+        Value::Number(number) => number.as_i64().map(|n| n != 0),
+        _ => None,
+    }
+}
+
+/// Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let year = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
+    let year = if month <= 2 { year + 1 } else { year };
+    (year, month, day)
+}
+
+/// Unix seconds → RFC3339 UTC (`2026-01-01T00:00:00Z`). Dependency-free so
+/// the core crate needs no date library.
+fn unix_seconds_to_rfc3339(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let secs_of_day = secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// Sankaku `created_at`: an ISO string, unix seconds, or `{"s": <unix>}`.
+fn sankaku_created_at(value: &Value) -> Option<String> {
+    match value.get("created_at")? {
+        Value::String(text) if !text.trim().is_empty() => Some(text.clone()),
+        Value::Number(_) => opt_i64_field(value, "created_at").map(unix_seconds_to_rfc3339),
+        Value::Object(map) => {
+            let secs = map.get("s").and_then(|s| {
+                s.as_i64()
+                    .or_else(|| s.as_u64().and_then(|u| i64::try_from(u).ok()))
+                    .or_else(|| s.as_str().and_then(|t| t.trim().parse::<i64>().ok()))
+            })?;
+            Some(unix_seconds_to_rfc3339(secs))
+        }
+        _ => None,
+    }
+}
+
+/// Sakaku `author` is an object; prefer `name`, fall back to `display_name`.
+/// Accept a bare string too, defensively.
+fn sankaku_uploader(value: &Value) -> Option<String> {
+    match value.get("author")? {
+        Value::Object(_) => {
+            str_field(value.get("author")?, "name")
+                .or_else(|| str_field(value.get("author")?, "display_name"))
+        }
+        Value::String(text) if !text.is_empty() => Some(text.clone()),
+        _ => None,
+    }
+}
+
+/// Upstream `source`, ignoring Sankaku's literal `"removed"` marker.
+fn upstream_source(value: &Value) -> Option<String> {
+    str_field(value, "source").filter(|source| source != "removed")
 }
 
 fn gelbooru_tag_type(raw: &str) -> TagKind {
@@ -327,7 +518,8 @@ fn gelbooru_tag_type(raw: &str) -> TagKind {
 
 fn parse_gelbooru_post(value: &Value) -> Post {
     let file_url = str_field(value, "file_url");
-    let id = num_field(value, "id");
+    let source_id = id_text(value);
+    let id = internal_post_id(&source_id);
     let tags = str_field(value, "tags")
         .unwrap_or_default()
         .split_whitespace()
@@ -337,8 +529,13 @@ fn parse_gelbooru_post(value: &Value) -> Post {
             count: 0,
         })
         .collect();
+    let extension = file_url.as_deref().and_then(extension_from_url);
+    let created_at = opt_i64_field(value, "change")
+        .map(unix_seconds_to_rfc3339)
+        .or_else(|| str_field(value, "created_at"));
     Post {
         id,
+        source_id: source_id.clone(),
         width: num_field(value, "width") as u32,
         height: num_field(value, "height") as u32,
         tags,
@@ -351,13 +548,25 @@ fn parse_gelbooru_post(value: &Value) -> Post {
         preview_url: str_field(value, "preview_url"),
         sample_url: str_field(value, "sample_url"),
         file_url: file_url.clone(),
-        post_url: Some(format!("{GELBOORU_BASE}/index.php?page=post&s=view&id={id}")),
+        post_url: Some(format!(
+            "{GELBOORU_BASE}/index.php?page=post&s=view&id={source_id}"
+        )),
+        rating: str_field(value, "rating"),
+        file_size: opt_num_field(value, "file_size"),
+        duration_ms: None,
+        created_at,
+        uploader: str_field(value, "owner"),
+        source_url: upstream_source(value),
+        extension,
+        parent_id: None,
+        has_children: None,
     }
 }
 
 fn parse_sankaku_post(value: &Value) -> Post {
     let file_url = str_field(value, "file_url");
-    let id = num_field(value, "id");
+    let source_id = id_text(value);
+    let id = internal_post_id(&source_id);
     let tags = value
         .get("tags")
         .and_then(Value::as_array)
@@ -384,6 +593,7 @@ fn parse_sankaku_post(value: &Value) -> Post {
         .unwrap_or_default();
     Post {
         id,
+        source_id: source_id.clone(),
         width: num_field(value, "width") as u32,
         height: num_field(value, "height") as u32,
         tags,
@@ -396,7 +606,18 @@ fn parse_sankaku_post(value: &Value) -> Post {
         preview_url: str_field(value, "preview_url"),
         sample_url: str_field(value, "sample_url").or_else(|| file_url.clone()),
         file_url: file_url.clone(),
-        post_url: Some(format!("{SANAKU_WEB}/post/show/{id}")),
+        post_url: Some(format!("{SANAKU_WEB}/post/show/{source_id}")),
+        rating: str_field(value, "rating"),
+        file_size: opt_num_field(value, "file_size"),
+        duration_ms: opt_seconds_to_ms(value, "duration"),
+        created_at: sankaku_created_at(value),
+        uploader: sankaku_uploader(value),
+        source_url: upstream_source(value),
+        extension: str_field(value, "file_ext")
+            .and_then(|raw| normalize_extension(&raw))
+            .or_else(|| file_url.as_deref().and_then(extension_from_url)),
+        parent_id: opt_id_text(value, "parent_id"),
+        has_children: opt_bool_field(value, "has_children"),
     }
 }
 
@@ -406,7 +627,7 @@ impl BooruSource for HttpBooru {
     }
 
     fn search(&self, query: &SearchQuery) -> Result<Page> {
-        let params = self.query_params(&query.tags, query.page);
+        let params = self.query_params(query);
         let request = match self.kind {
             BooruKind::Gelbooru => self
                 .client
@@ -444,6 +665,10 @@ impl BooruSource for HttpBooru {
             BooruKind::Gelbooru => Self::parse_gelbooru(&body, query.page, query.limit),
             BooruKind::Sankaku => Self::parse_sankaku(&body, query.page, query.limit),
         };
+        let next_cursor = match self.kind {
+            BooruKind::Gelbooru => None,
+            BooruKind::Sankaku => sankaku_next(&body),
+        };
         for post in &posts {
             self.remember(post);
         }
@@ -451,6 +676,7 @@ impl BooruSource for HttpBooru {
             posts,
             page: query.page,
             has_more,
+            next_cursor,
         })
     }
 
@@ -480,12 +706,22 @@ impl BooruSource for HttpBooru {
                 response.status().as_u16()
             )));
         }
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("");
+        let extension = if entry.extension == "bin" {
+            extension_from_content_type(content_type).to_owned()
+        } else {
+            entry.extension
+        };
         let bytes = response
             .bytes()
             .map_err(|_| CoreError::Source("media body unreadable".to_owned()))?;
         Ok(MediaData {
             bytes: bytes.to_vec(),
-            extension: entry.extension,
+            extension,
         })
     }
 }
@@ -545,12 +781,129 @@ mod tests {
         let (posts, more) = HttpBooru::parse_sankaku(&value, 1, 20);
         assert_eq!(posts.len(), 1);
         assert!(more);
+        assert_eq!(sankaku_next(&value).as_deref(), Some("cursor-value"));
         let post = &posts[0];
         assert_eq!(post.id, 22);
         assert!(!post.is_video());
         assert_eq!(post.tags[0].kind, TagKind::Artist);
         assert_eq!(post.tags[1].kind, TagKind::Character);
         assert_eq!(post.tags[0].count, 12);
+    }
+
+    #[test]
+    fn sankaku_parses_extended_fields() {
+        let value = serde_json::json!({
+            "data": [{
+                "id": "33",
+                "width": 640,
+                "height": 480,
+                "file_url": "https://example.invalid/still.webp",
+                "rating": "q",
+                "file_size": "54321",
+                "duration": "3.5",
+                "created_at": {"s": 1767225600},
+                "author": {"name": "author_account", "display_name": "Author Display"},
+                "source": "https://example.invalid/upstream",
+                "file_ext": "WEBP",
+                "parent_id": 42,
+                "has_children": true
+            }, {
+                "id": "34",
+                "file_url": "https://example.invalid/clip.mp4",
+                "created_at": {"s": "1767225601"},
+                "author": {"display_name": "Only Display"},
+                "source": "removed",
+                "duration": 2,
+                "parent_id": "7",
+                "has_children": "false"
+            }, {
+                "id": "35",
+                "file_url": "https://example.invalid/iso.png",
+                "created_at": "2025-12-31T23:59:59Z"
+            }]
+        });
+        let (posts, _) = HttpBooru::parse_sankaku(&value, 1, 20);
+        assert_eq!(posts.len(), 3);
+
+        let first = &posts[0];
+        assert_eq!(first.rating.as_deref(), Some("q"));
+        assert_eq!(first.file_size, Some(54_321));
+        assert_eq!(first.duration_ms, Some(3_500));
+        assert_eq!(first.created_at.as_deref(), Some("2026-01-01T00:00:00Z"));
+        assert_eq!(first.uploader.as_deref(), Some("author_account"));
+        assert_eq!(
+            first.source_url.as_deref(),
+            Some("https://example.invalid/upstream")
+        );
+        // file_ext wins and is lowercased.
+        assert_eq!(first.extension.as_deref(), Some("webp"));
+        assert_eq!(first.parent_id.as_deref(), Some("42"));
+        assert_eq!(first.has_children, Some(true));
+
+        let second = &posts[1];
+        assert_eq!(second.duration_ms, Some(2_000));
+        assert_eq!(second.created_at.as_deref(), Some("2026-01-01T00:00:01Z"));
+        // Falls back to display_name when author.name is absent.
+        assert_eq!(second.uploader.as_deref(), Some("Only Display"));
+        // "removed" means no usable upstream source.
+        assert_eq!(second.source_url, None);
+        // Extension derived from the file URL when file_ext is missing.
+        assert_eq!(second.extension.as_deref(), Some("mp4"));
+        assert_eq!(second.parent_id.as_deref(), Some("7"));
+        assert_eq!(second.has_children, Some(false));
+        assert_eq!(second.rating, None);
+        assert_eq!(second.file_size, None);
+
+        // ISO-8601 strings pass through unchanged.
+        assert_eq!(
+            posts[2].created_at.as_deref(),
+            Some("2025-12-31T23:59:59Z")
+        );
+    }
+
+    #[test]
+    fn gelbooru_parses_extended_fields() {
+        let value = serde_json::json!({
+            "post": [{
+                "id": "44",
+                "width": "800",
+                "height": "600",
+                "file_url": "https://example.invalid/pic.PNG?token=1",
+                "rating": "s",
+                "file_size": 98765,
+                "change": 1767225600,
+                "owner": "uploader_account",
+                "source": "https://example.invalid/source"
+            }]
+        });
+        let (posts, _) = HttpBooru::parse_gelbooru(&value, 0, 20);
+        let post = &posts[0];
+        assert_eq!(post.rating.as_deref(), Some("s"));
+        assert_eq!(post.file_size, Some(98_765));
+        assert_eq!(post.created_at.as_deref(), Some("2026-01-01T00:00:00Z"));
+        assert_eq!(post.uploader.as_deref(), Some("uploader_account"));
+        assert_eq!(
+            post.source_url.as_deref(),
+            Some("https://example.invalid/source")
+        );
+        // Lowercased extension from the URL, query string ignored.
+        assert_eq!(post.extension.as_deref(), Some("png"));
+        assert_eq!(post.duration_ms, None);
+        assert_eq!(post.parent_id, None);
+        assert_eq!(post.has_children, None);
+    }
+
+    #[test]
+    fn unix_seconds_normalize_to_rfc3339_utc() {
+        assert_eq!(unix_seconds_to_rfc3339(0), "1970-01-01T00:00:00Z");
+        assert_eq!(
+            unix_seconds_to_rfc3339(1_767_225_600),
+            "2026-01-01T00:00:00Z"
+        );
+        assert_eq!(
+            unix_seconds_to_rfc3339(1_767_225_599),
+            "2025-12-31T23:59:59Z"
+        );
     }
 
     #[test]
@@ -561,7 +914,7 @@ mod tests {
             logged_in: false,
         }));
         let gelbooru = HttpBooru::new(BooruKind::Gelbooru, Arc::clone(&credentials)).unwrap();
-        let params = gelbooru.query_params("alpha", 0);
+        let params = gelbooru.query_params(&SearchQuery::new("alpha"));
         assert!(params.iter().any(|(k, v)| k == "page" && v == "dapi"));
         assert!(params.iter().any(|(k, v)| k == "s" && v == "post"));
         assert!(params.iter().any(|(k, v)| k == "pid" && v == "0"));
@@ -569,13 +922,46 @@ mod tests {
         assert!(params.iter().any(|(k, _)| k == "api_key"));
         assert!(params.iter().any(|(k, _)| k == "user_id"));
         let sankaku = HttpBooru::new(BooruKind::Sankaku, credentials).unwrap();
-        let params = sankaku.query_params("alpha", 1);
+        let params = sankaku.query_params(&SearchQuery::new("alpha").with_page(1));
         assert!(params.iter().any(|(k, v)| k == "page" && v == "1"));
         assert!(params.iter().any(|(k, v)| k == "lang" && v == "en"));
+        assert!(!params.iter().any(|(k, _)| k == "next"));
         assert!(!params.iter().any(|(k, _)| k == "api_key"));
+        let params = sankaku.query_params(
+            &SearchQuery::new("alpha")
+                .with_page(2)
+                .with_cursor(Some("cursor-value".to_owned())),
+        );
+        assert!(params.iter().any(|(k, v)| k == "next" && v == "cursor-value"));
         assert_eq!(BooruKind::Gelbooru.initial_page(), 0);
         assert_eq!(BooruKind::Sankaku.initial_page(), 1);
         assert_eq!(SearchQuery::new("x").limit, 24);
+    }
+
+    #[test]
+    fn opaque_and_numeric_post_ids_are_distinct() {
+        let opaque = parse_sankaku_post(&serde_json::json!({
+            "id": "Jbag3Lqq6aQ",
+            "width": 640,
+            "height": 360
+        }));
+        let numeric = parse_gelbooru_post(&serde_json::json!({
+            "id": "12345",
+            "width": 640,
+            "height": 360
+        }));
+        let numeric_number = parse_sankaku_post(&serde_json::json!({
+            "id": 12345,
+            "width": 640,
+            "height": 360
+        }));
+        assert_eq!(opaque.source_id, "Jbag3Lqq6aQ");
+        assert_eq!(numeric.source_id, "12345");
+        assert_eq!(numeric.id, 12345);
+        assert_eq!(numeric_number.id, 12345);
+        assert_ne!(opaque.id, numeric.id);
+        assert_ne!(opaque.id, numeric_number.id);
+        assert_ne!(opaque.source_id, numeric.source_id);
     }
 
     #[test]

@@ -79,10 +79,16 @@ impl FixtureSource {
                         count: 80,
                     });
                 }
+                let (width, height) = if kind == MediaKind::Video {
+                    (640, 360)
+                } else {
+                    (640, [360, 480, 640, 800][(id as usize) % 4])
+                };
                 Post {
                     id: id as PostId,
-                    width: 640,
-                    height: [360, 480, 640, 800][(id as usize) % 4],
+                    source_id: id.to_string(),
+                    width,
+                    height,
                     tags,
                     kind,
                     score: (next_rand(&mut seed) % 1000) as i32,
@@ -90,6 +96,19 @@ impl FixtureSource {
                     sample_url: None,
                     file_url: None,
                     post_url: None,
+                    rating: Some("s".to_owned()),
+                    file_size: Some(12_345),
+                    duration_ms: (kind == MediaKind::Video).then_some(3_000),
+                    created_at: Some("2026-01-01T00:00:00Z".to_owned()),
+                    uploader: Some("fixture".to_owned()),
+                    source_url: None,
+                    extension: Some(if kind == MediaKind::Video {
+                        "mp4".to_owned()
+                    } else {
+                        "png".to_owned()
+                    }),
+                    parent_id: None,
+                    has_children: None,
                 }
             })
             .collect();
@@ -205,6 +224,7 @@ impl BooruSource for FixtureSource {
             has_more: start + posts.len() < matched.len(),
             posts,
             page: query.page,
+            next_cursor: None,
         })
     }
 
@@ -223,5 +243,32 @@ impl BooruSource for FixtureSource {
             });
         }
         self.render_png(post, variant)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixture_posts_carry_synthetic_metadata() {
+        let source = FixtureSource::new(11);
+
+        let image = source.post(1).expect("image fixture");
+        assert_eq!(image.rating.as_deref(), Some("s"));
+        assert_eq!(image.file_size, Some(12_345));
+        assert_eq!(image.duration_ms, None);
+        assert_eq!(image.created_at.as_deref(), Some("2026-01-01T00:00:00Z"));
+        assert_eq!(image.uploader.as_deref(), Some("fixture"));
+        assert_eq!(image.source_url, None);
+        assert_eq!(image.extension.as_deref(), Some("png"));
+        assert_eq!(image.parent_id, None);
+        assert_eq!(image.has_children, None);
+
+        // id % 11 == 0 is the video fixture.
+        let video = source.post(11).expect("video fixture");
+        assert!(video.is_video());
+        assert_eq!(video.duration_ms, Some(3_000));
+        assert_eq!(video.extension.as_deref(), Some("mp4"));
     }
 }

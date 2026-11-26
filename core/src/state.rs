@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -19,6 +20,7 @@ pub struct AppState {
     selected: Option<usize>,
     last_error: Option<String>,
     limit: u32,
+    next_cursor: Option<String>,
 }
 
 impl AppState {
@@ -33,11 +35,55 @@ impl AppState {
             selected: None,
             last_error: None,
             limit: 24,
+            next_cursor: None,
         }
     }
 
     pub fn source_id(&self) -> &str {
         self.source.id()
+    }
+
+    pub fn source(&self) -> Arc<dyn BooruSource> {
+        Arc::clone(&self.source)
+    }
+
+    pub fn apply_page(&mut self, query: String, page: Page) {
+        self.query = query;
+        self.posts = page.posts;
+        self.page = page.page;
+        self.has_more = page.has_more;
+        self.next_cursor = page.next_cursor;
+        self.selected = None;
+        self.last_error = None;
+    }
+
+    /// Append a page fetched by a UI worker. Duplicate IDs are dropped so a
+    /// source that ignores paging cannot grow the list with the same posts.
+    pub fn apply_more(&mut self, page: Page) {
+        let mut known: HashSet<PostId> = self.posts.iter().map(|post| post.id).collect();
+        let before = self.posts.len();
+        for post in page.posts {
+            if known.insert(post.id) {
+                self.posts.push(post);
+            }
+        }
+        self.page = page.page;
+        self.next_cursor = page.next_cursor;
+        self.has_more = page.has_more && self.posts.len() > before;
+        self.last_error = None;
+    }
+
+    /// Query for the next page, or `None` when the source is exhausted.
+    pub fn next_page_query(&self) -> Option<SearchQuery> {
+        if !self.has_more {
+            return None;
+        }
+        Some(
+            SearchQuery::new(self.query.clone())
+                .with_page(self.page + 1)
+                .with_limit(self.limit)
+                .with_cursor(self.next_cursor.clone()),
+        )
     }
 
     pub fn cache(&self) -> &DiskCache {
@@ -84,75 +130,96 @@ impl AppState {
         self.last_error = Some(message.into());
     }
 
-    fn key(&self, id: PostId, variant: MediaVariant) -> String {
-        let is_video = self
-            .posts
-            .iter()
-            .find(|p| p.id == id)
-            .is_some_and(Post::is_video);
-        let ext = if is_video { "mp4" } else { "png" };
+    fn is_video(&self, id: PostId) -> bool {
+        self.posts.iter().find(|p| p.id == id).is_some_and(Post::is_video)
+    }
+
+    fn key(&self, id: PostId, variant: MediaVariant, extension: &str) -> String {
         format!(
-            "{}/{}/{}.{}",
+            "v3/{}/{}/{}.{}",
             self.source.id(),
             variant.key_segment(),
             id,
-            ext
+            extension
         )
     }
 
-    fn fetch(&self, id: PostId, variant: MediaVariant) -> Result<MediaData> {
-        let key = self.key(id, variant);
-        if let Some(bytes) = self.cache.get(&key) {
-            return Ok(MediaData {
-                bytes,
-                extension: if variant == MediaVariant::Full {
-                    "png".to_owned()
-                } else {
-                    "png".to_owned()
-                },
-            });
+    fn extensions(&self, id: PostId, variant: MediaVariant) -> &'static [&'static str] {
+        if variant == MediaVariant::Full && self.is_video(id) {
+            &["mp4", "webm", "bin"]
+        } else {
+            &["png", "jpg", "jpeg", "webp", "gif", "avif", "bin"]
+        }
+    }
+
+    fn normalized_extension(extension: &str) -> &'static str {
+        match extension.to_ascii_lowercase().as_str() {
+            "png" => "png",
+            "jpg" => "jpg",
+            "jpeg" => "jpeg",
+            "webp" => "webp",
+            "gif" => "gif",
+            "avif" => "avif",
+            "mp4" => "mp4",
+            "webm" => "webm",
+            _ => "bin",
+        }
+    }
+
+    fn cached(&self, id: PostId, variant: MediaVariant) -> Option<(MediaData, PathBuf)> {
+        for extension in self.extensions(id, variant) {
+            let key = self.key(id, variant, extension);
+            let path = self.cache.path_for(&key);
+            if let Some(bytes) = self.cache.get(&key) {
+                return Some((
+                    MediaData {
+                        bytes,
+                        extension: (*extension).to_owned(),
+                    },
+                    path,
+                ));
+            }
+        }
+        None
+    }
+
+    fn fetch(&self, id: PostId, variant: MediaVariant) -> Result<(MediaData, PathBuf)> {
+        if let Some(cached) = self.cached(id, variant) {
+            return Ok(cached);
         }
         let data = self.source.media(id, variant)?;
-        self.cache.put(&key, &data.bytes)?;
-        Ok(data)
+        let extension = Self::normalized_extension(&data.extension);
+        let key = self.key(id, variant, extension);
+        let path = self.cache.put(&key, &data.bytes)?;
+        Ok((
+            MediaData {
+                bytes: data.bytes,
+                extension: extension.to_owned(),
+            },
+            path,
+        ))
     }
 
     pub fn thumbnail_bytes(&self, id: PostId) -> Result<Vec<u8>> {
-        Ok(self.fetch(id, MediaVariant::Thumbnail)?.bytes)
+        Ok(self.fetch(id, MediaVariant::Thumbnail)?.0.bytes)
     }
 
     pub fn full_bytes(&self, id: PostId) -> Result<Vec<u8>> {
-        Ok(self.fetch(id, MediaVariant::Full)?.bytes)
+        Ok(self.fetch(id, MediaVariant::Full)?.0.bytes)
     }
 
     pub fn thumbnail_path(&self, id: PostId) -> Result<PathBuf> {
-        let key = self.key(id, MediaVariant::Thumbnail);
-        let path = self.cache.path_for(&key);
-        if !path.exists() {
-            self.fetch(id, MediaVariant::Thumbnail)?;
-        }
-        Ok(path)
+        Ok(self.fetch(id, MediaVariant::Thumbnail)?.1)
     }
 
     pub fn full_path(&self, id: PostId) -> Result<PathBuf> {
-        let key = self.key(id, MediaVariant::Full);
-        let path = self.cache.path_for(&key);
-        if !path.exists() {
-            self.fetch(id, MediaVariant::Full)?;
-        }
-        Ok(path)
+        Ok(self.fetch(id, MediaVariant::Full)?.1)
     }
 
     /// Materialise media on disk and return its path. Used for video:
     /// libmpv needs a filesystem path rather than an in-memory buffer.
     pub fn media_file(&self, id: PostId, variant: MediaVariant) -> Result<PathBuf> {
-        let key = self.key(id, variant);
-        let path = self.cache.path_for(&key);
-        if !path.exists() {
-            let data = self.source.media(id, variant)?;
-            self.cache.put(&key, &data.bytes)?;
-        }
-        Ok(path)
+        Ok(self.fetch(id, variant)?.1)
     }
 
     pub fn clear(&mut self) {
@@ -160,25 +227,25 @@ impl AppState {
         self.selected = None;
         self.has_more = false;
         self.page = 0;
+        self.next_cursor = None;
     }
 
     fn load_page(&mut self, page: u32) -> Result<()> {
         let q = SearchQuery::new(self.query.clone())
             .with_page(page)
-            .with_limit(self.limit);
-        let Page {
-            posts,
-            has_more,
-            page: actual,
-        } = self.source.search(&q)?;
+            .with_limit(self.limit)
+            .with_cursor(if page == 0 {
+                None
+            } else {
+                self.next_cursor.clone()
+            });
+        let result = self.source.search(&q)?;
         if page == 0 {
-            self.posts.clear();
-            self.selected = None;
+            let query = self.query.clone();
+            self.apply_page(query, result);
+        } else {
+            self.apply_more(result);
         }
-        self.posts.extend(posts);
-        self.page = actual;
-        self.has_more = has_more;
-        self.last_error = None;
         Ok(())
     }
 
