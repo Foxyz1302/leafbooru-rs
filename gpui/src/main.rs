@@ -2798,10 +2798,11 @@ impl Root {
         if !self.settings.perf_hud {
             return None;
         }
-        let mut lines = vec![format!(
-            "UI {:.0} fps · {:.1} ms",
-            self.perf_ui_fps, self.perf_frame_ms
-        )];
+        let mut lines = vec![if self.perf_ui_fps < 3.0 {
+            format!("UI idle · last {:.1} ms", self.perf_frame_ms)
+        } else {
+            format!("UI {:.0} fps · {:.1} ms", self.perf_ui_fps, self.perf_frame_ms)
+        }];
         if let Some(video) = &self.video {
             let mode = match video.mode {
                 VideoMode::Export => "GPU",
