@@ -14,7 +14,6 @@ use jni::{
     objects::{JClass, JObject, JString},
     sys::{jfloat, jint, jlong},
 };
-use std::sync::atomic::Ordering;
 
 /// Starts the render thread and registers the window builder. Called once per
 /// Activity creation, but `host::start` is idempotent.
@@ -217,11 +216,6 @@ pub extern "system" fn Java_dev_foxyz_leafbooru_LeafbooruActivity_nativeRefreshR
     gpui_mobile::set_refresh_rate(hz);
 }
 
-/// Safe-area insets in logical px, published from Java and consumed by the
-/// shared shell.
-pub static INSET_TOP: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-pub static INSET_BOTTOM: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_foxyz_leafbooru_LeafbooruActivity_nativeInsets<'caller>(
     _env: EnvUnowned<'caller>,
@@ -230,10 +224,19 @@ pub extern "system" fn Java_dev_foxyz_leafbooru_LeafbooruActivity_nativeInsets<'
     bottom: jint,
     left: jint,
     right: jint,
+    ime_bottom: jint,
 ) {
-    INSET_TOP.store(top.max(0), Ordering::Relaxed);
-    INSET_BOTTOM.store(bottom.max(0), Ordering::Relaxed);
-    leafbooru_gpui::set_safe_area(top, bottom, left, right);
+    let safe = gpui_mobile::android::SafeAreaInsets {
+        top: top.max(0) as f32,
+        bottom: bottom.max(0) as f32,
+        left: left.max(0) as f32,
+        right: right.max(0) as f32,
+    };
+    let ime = gpui_mobile::android::SafeAreaInsets {
+        bottom: ime_bottom.max(0) as f32,
+        ..Default::default()
+    };
+    gpui_mobile::android::host::update_insets(safe, ime);
 }
 
 #[unsafe(no_mangle)]

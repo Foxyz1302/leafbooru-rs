@@ -70,12 +70,12 @@ public class LeafbooruActivity extends Activity implements SurfaceHolder.Callbac
         view.setOnApplyWindowInsetsListener((v, insets) -> {
             android.graphics.Insets bars = insets.getInsets(
                     WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-            float density = density();
-            nativeInsets(
-                    Math.round(bars.top / density),
-                    Math.round(bars.bottom / density),
-                    Math.round(bars.left / density),
-                    Math.round(bars.right / density));
+            android.graphics.Insets ime = insets.getInsets(WindowInsets.Type.ime());
+            android.util.Log.i("Leafbooru", "insets safe=" + bars.top + "/" + bars.bottom
+                    + "/" + bars.left + "/" + bars.right + " imeBottom=" + ime.bottom);
+            // Physical pixels: the platform stores insets in device pixels and
+            // converts with the surface scale factor.
+            nativeInsets(bars.top, bars.bottom, bars.left, bars.right, ime.bottom);
             return insets;
         });
     }
@@ -422,7 +422,7 @@ public class LeafbooruActivity extends Activity implements SurfaceHolder.Callbac
 
     private static native void nativeStart(long hostId, Activity activity, String filesDir);
     private static native void nativeRefreshRate(float hz);
-    private static native void nativeInsets(int top, int bottom, int left, int right);
+    private static native void nativeInsets(int top, int bottom, int left, int right, int imeBottom);
     private static native void nativeSurfaceCreated(long hostId, Surface surface, float scale);
     private static native void nativeSurfaceDestroyed(long hostId);
     private static native void nativeResumed(long hostId);

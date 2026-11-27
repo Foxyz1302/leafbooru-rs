@@ -63,15 +63,45 @@ const ANDROID_CHROME_GUARD: f32 = 64.0;
 #[cfg(target_os = "android")]
 #[derive(Default)]
 struct DetailSwipe {
-    /// The gesture started inside the media area, not on the top chrome or the
-    /// details sheet.
+    /// The current gesture started inside the media area, not on the top chrome
+    /// or the details sheet.
     active: bool,
-    /// One page change per gesture: fling momentum and later Moved events must
-    /// not navigate again until the next touch starts.
-    consumed: bool,
     dx: f32,
     dy: f32,
+    /// Set when the finger lifts: the page strip springs to `to`, then the post
+    /// switch happens when it has settled.
+    settle: Option<SwipeSettle>,
+    /// Identifies the current settle (spring element id + timer guard).
+    settle_gen: u64,
 }
+
+/// One release animation of the Android page strip.
+#[cfg(target_os = "android")]
+#[derive(Clone, Copy)]
+struct SwipeSettle {
+    settle_id: u64,
+    /// Offset the finger left the page at, in logical px.
+    from: f32,
+    /// `±width` to commit a page change, `0.0` to snap back.
+    to: f32,
+    /// Page to open once the strip reaches `to`; `None` for a snap back.
+    target: Option<usize>,
+    /// The detail index the gesture started on, so a post change from another
+    /// path cancels this settle instead of switching from a stale index.
+    from_index: usize,
+}
+
+/// Critically damped, stiff enough to settle a full phone-width page in about
+/// 230 ms (motion policy: springs only for reversible state, damping ~1).
+#[cfg(target_os = "android")]
+fn swipe_spring() -> gpui::SpringConfig {
+    spring(900.0, 60.0, 1.0)
+}
+
+/// Spring-settle tolerance for the page strip. Sub-pixel motion is invisible,
+/// and this keeps a full-width page transition near 230 ms.
+#[cfg(target_os = "android")]
+const SWIPE_SPRING_EPSILON: f32 = 0.5;
 
 /// A 270° arc over a faint full ring. GPUI rasterizes it as an alpha mask and
 /// tints it with the element's `text_color`, so the two stroke opacities keep
@@ -1286,33 +1316,6 @@ fn media_cache_root() -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("leafbooru-gpui-cache"))
 }
 
-/// Safe-area insets in logical pixels, published by the host (Android status
-/// bar, cutout, gesture bar). Desktop hosts leave these at zero.
-#[cfg(target_os = "android")]
-static SAFE_AREA: [std::sync::atomic::AtomicI32; 4] =
-    [const { std::sync::atomic::AtomicI32::new(0) }; 4];
-
-/// Called from the Android host on every insets callback.
-#[cfg(target_os = "android")]
-pub fn set_safe_area(top: i32, bottom: i32, left: i32, right: i32) {
-    use std::sync::atomic::Ordering;
-    SAFE_AREA[0].store(top.max(0), Ordering::Relaxed);
-    SAFE_AREA[1].store(bottom.max(0), Ordering::Relaxed);
-    SAFE_AREA[2].store(left.max(0), Ordering::Relaxed);
-    SAFE_AREA[3].store(right.max(0), Ordering::Relaxed);
-}
-
-#[cfg(target_os = "android")]
-fn safe_area() -> (f32, f32, f32, f32) {
-    use std::sync::atomic::Ordering;
-    (
-        SAFE_AREA[0].load(Ordering::Relaxed) as f32,
-        SAFE_AREA[1].load(Ordering::Relaxed) as f32,
-        SAFE_AREA[2].load(Ordering::Relaxed) as f32,
-        SAFE_AREA[3].load(Ordering::Relaxed) as f32,
-    )
-}
-
 pub struct Root {
     state: AppState,
     source_choice: SourceChoice,
@@ -1346,6 +1349,9 @@ pub struct Root {
     /// Android-only horizontal swipe state over the detail media.
     #[cfg(target_os = "android")]
     detail_swipe: DetailSwipe,
+    /// Runs until the swipe's release spring has settled, then commits or resets.
+    #[cfg(target_os = "android")]
+    detail_settle_timer: Option<Task<()>>,
     scroll: ScrollHandle,
     /// Pointer position of the last left press on the custom titlebar. The
     /// compositor move starts only once the pointer passes a small drag
@@ -1611,6 +1617,8 @@ impl Root {
             detail_scroll: ScrollHandle::new(),
             #[cfg(target_os = "android")]
             detail_swipe: DetailSwipe::default(),
+            #[cfg(target_os = "android")]
+            detail_settle_timer: None,
             scroll: ScrollHandle::new(),
             #[cfg(target_os = "linux")]
             titlebar_press: None,
@@ -2083,6 +2091,8 @@ impl Root {
         if index >= self.state.post_count() {
             return;
         }
+        #[cfg(target_os = "android")]
+        self.reset_detail_swipe();
         self.detail = Some(index);
         self.forced_software = false;
         self.chrome = true;
@@ -2098,6 +2108,8 @@ impl Root {
             .detail
             .and_then(|index| self.state.posts().get(index))
             .map(|post| post.id);
+        #[cfg(target_os = "android")]
+        self.reset_detail_swipe();
         self.page = Page::Grid;
         self.forced_software = false;
         self.reset_detail_media();
@@ -2130,9 +2142,11 @@ impl Root {
     /// recognizer turns a touch pan into `ScrollWheelEvent` deltas (a tap stays
     /// a synthesized mouse click), and a pan is axis-locked to the first
     /// movement. A horizontal drag therefore arrives as x deltas here, while a
-    /// vertical drag is y-only and is ignored. Accumulating across frames keeps
-    /// the state stable even though the listener is rebuilt on every paint.
+    /// vertical drag is y-only and is ignored.
     ///
+    /// The strip follows the finger directly (`dx`, no animation lag). On
+    /// release it springs to `±width` (commit) or back to 0, and the post is
+    /// switched only after the spring settles so there is no jump cut.
     /// Finger left (negative dx) goes to the next post, finger right to the
     /// previous one -- the direction a Flutter `PageView` and common gallery
     /// apps use.
@@ -2142,9 +2156,17 @@ impl Root {
         event: &gpui::ScrollWheelEvent,
         swipe_top: f32,
         swipe_bottom: f32,
+        width: f32,
         cx: &mut Context<Self>,
     ) {
         use gpui::{ScrollDelta, TouchPhase};
+
+        // The release spring owns the strip until it settles. Its window is a
+        // single page transition (~230 ms); further pan samples there are
+        // ignored instead of fighting the animation.
+        if self.detail_swipe.settle.is_some() {
+            return;
+        }
 
         let ScrollDelta::Pixels(delta) = event.delta else {
             return;
@@ -2157,58 +2179,173 @@ impl Root {
         match event.touch_phase {
             TouchPhase::Started => {
                 // A new touch always resets the gesture, including one that
-                // began on the chrome or the sheet (it stays inactive).
+                // began on the chrome or the sheet (it stays inactive and must
+                // not move the strip). The first pan sample already carries the
+                // distance past touch slop, so the strip starts under the
+                // finger without a jump.
+                let settle_id = self.detail_swipe.settle_gen;
+                let (dx, dy) = if in_media {
+                    (delta.x.as_f32(), delta.y.as_f32())
+                } else {
+                    (0.0, 0.0)
+                };
                 self.detail_swipe = DetailSwipe {
                     active: in_media,
-                    consumed: false,
-                    dx: delta.x.as_f32(),
-                    dy: delta.y.as_f32(),
+                    dx,
+                    dy,
+                    settle: None,
+                    settle_gen: settle_id,
                 };
-                self.commit_detail_swipe(cx);
+                if in_media {
+                    cx.notify();
+                }
             }
             TouchPhase::Moved => {
-                if !self.detail_swipe.active || self.detail_swipe.consumed {
+                if !self.detail_swipe.active {
                     return;
                 }
-                self.detail_swipe.dx += delta.x.as_f32();
+                let dx = delta.x.as_f32();
                 self.detail_swipe.dy += delta.y.as_f32();
-                self.commit_detail_swipe(cx);
+                // Vertical pans are y-only; do not repaint the root for them.
+                if dx != 0.0 {
+                    self.detail_swipe.dx += dx;
+                    cx.notify();
+                }
             }
             TouchPhase::Ended | TouchPhase::Cancelled => {
-                // Fling momentum continues after Ended; `consumed` is only
-                // cleared by the next Started, so it cannot navigate twice.
-                self.detail_swipe = DetailSwipe::default();
+                if !self.detail_swipe.active {
+                    self.detail_swipe = DetailSwipe {
+                        settle_gen: self.detail_swipe.settle_gen,
+                        ..DetailSwipe::default()
+                    };
+                    return;
+                }
+                self.finish_detail_swipe(event.touch_phase == TouchPhase::Cancelled, width, cx);
             }
         }
     }
 
-    /// Commit one page change once the accumulated pan passes the threshold.
+    /// Turn a released (or cancelled) drag into a spring settle.
     #[cfg(target_os = "android")]
-    fn commit_detail_swipe(&mut self, cx: &mut Context<Self>) {
-        let (dx, dy, consumed) = (
-            self.detail_swipe.dx,
-            self.detail_swipe.dy,
-            self.detail_swipe.consumed,
-        );
-        if consumed || dx.abs() < SWIPE_THRESHOLD || dx.abs() <= dy.abs() {
-            return;
-        }
-        let Some(index) = self.detail else {
+    fn finish_detail_swipe(&mut self, cancelled: bool, width: f32, cx: &mut Context<Self>) {
+        let dx = self.detail_swipe.dx;
+        let dy = self.detail_swipe.dy;
+        self.detail_swipe.active = false;
+
+        let Some(from_index) = self.detail else {
+            self.reset_detail_swipe();
+            cx.notify();
             return;
         };
-        // One post has nothing to navigate to; ignore the gesture entirely.
-        let count = self.state.post_count();
-        if count <= 1 {
+
+        // A page change needs a horizontal gesture past the threshold, another
+        // post to move to, and a result set with more than one post. A
+        // cancelled gesture always springs back.
+        let target_index = if cancelled || dx.abs() < SWIPE_THRESHOLD || dx.abs() <= dy.abs() {
+            None
+        } else {
+            let next = if dx < 0.0 {
+                (from_index + 1 < self.state.post_count()).then_some(from_index + 1)
+            } else {
+                from_index.checked_sub(1)
+            };
+            next.filter(|_| self.state.post_count() > 1)
+        };
+
+        let from = dx.clamp(-width, width);
+        let to = match target_index {
+            Some(_) if dx < 0.0 => -width,
+            Some(_) => width,
+            None => 0.0,
+        };
+        // Already at the destination (a tap-like pan, or a drag past a full
+        // page): apply the end state now; there is nothing to animate.
+        if (from - to).abs() < SWIPE_SPRING_EPSILON {
+            self.detail_swipe.dx = 0.0;
+            self.detail_swipe.dy = 0.0;
+            if let Some(target) = target_index {
+                self.select_detail(target, cx);
+            } else {
+                cx.notify();
+            }
             return;
         }
-        self.detail_swipe.consumed = true;
-        if dx < 0.0 {
-            if index + 1 < count {
-                self.select_detail(index + 1, cx);
-            }
-        } else if index > 0 {
-            self.select_detail(index - 1, cx);
+
+        let settle_id = self.detail_swipe.settle_gen.wrapping_add(1);
+        self.detail_swipe.settle_gen = settle_id;
+        self.detail_swipe.settle = Some(SwipeSettle {
+            settle_id,
+            from,
+            to,
+            target: target_index,
+            from_index,
+        });
+
+        if cx.reduce_motion() {
+            // The static end state: switch/reset with no animation.
+            self.complete_detail_settle(settle_id, cx);
+            return;
         }
+
+        let config = swipe_spring();
+        let settle = config.settle_time(
+            gpui::SpringState {
+                position: from,
+                velocity: 0.0,
+            },
+            to,
+            SWIPE_SPRING_EPSILON,
+        );
+        // Slack: the spring clock starts on the next paint, while this timer
+        // starts now, and frames can be ~20 ms apart on the phone.
+        let delay = settle.min(Duration::from_millis(600)) + Duration::from_millis(64);
+        self.detail_settle_timer = Some(cx.spawn(
+            async move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                cx.background_executor().timer(delay).await;
+                let _ = this.update(cx, |this, cx| this.complete_detail_settle(settle_id, cx));
+            },
+        ));
+        cx.notify();
+    }
+
+    /// End of a release spring: open the target post or return to rest.
+    #[cfg(target_os = "android")]
+    fn complete_detail_settle(&mut self, settle_id: u64, cx: &mut Context<Self>) {
+        let Some(settle) = self.detail_swipe.settle else {
+            return;
+        };
+        if settle.settle_id != settle_id {
+            return;
+        }
+        // Another path changed the post while the strip was springing.
+        if self.page != Page::Detail || self.detail != Some(settle.from_index) {
+            self.reset_detail_swipe();
+            cx.notify();
+            return;
+        }
+        self.detail_swipe.settle = None;
+        self.detail_swipe.dx = 0.0;
+        self.detail_swipe.dy = 0.0;
+        self.detail_swipe.active = false;
+        self.detail_settle_timer = None;
+        if let Some(target) = settle.target {
+            self.select_detail(target, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Drop any in-flight swipe and its release timer.
+    #[cfg(target_os = "android")]
+    fn reset_detail_swipe(&mut self) {
+        // Keep the counter monotonic so a stale settle timer can never match a
+        // later settle after this reset.
+        let settle_gen = self.detail_swipe.settle_gen;
+        self.detail_swipe = DetailSwipe {
+            settle_gen,
+            ..DetailSwipe::default()
+        };
+        self.detail_settle_timer = None;
     }
 
     #[cfg(not(target_os = "android"))]
@@ -5516,8 +5653,19 @@ impl Root {
                 },
             );
 
-        #[allow(unused_mut)]
-        let mut media_box = div()
+        #[cfg(target_os = "android")]
+        let swipe_prev_thumb = index
+            .checked_sub(1)
+            .and_then(|i| self.state.posts().get(i))
+            .and_then(|post| self.thumb_paths.get(&post.id).cloned());
+        #[cfg(target_os = "android")]
+        let swipe_next_thumb = self
+            .state
+            .posts()
+            .get(index + 1)
+            .and_then(|post| self.thumb_paths.get(&post.id).cloned());
+
+        let media_box = div()
             .id("media-box")
             .relative()
             .size_full()
@@ -5527,26 +5675,86 @@ impl Root {
                 this.chrome = !this.chrome;
                 cx.notify();
             }));
-        // Android: a horizontal pan over the media is a PageView-style swipe.
-        // GPUI's touch recognizer reports a pan as `ScrollWheelEvent` deltas
-        // (axis-locked on the first movement), which leaves taps and vertical
-        // sheet scrolling untouched. Scope it to the media area: the top chrome
-        // guard keeps drags that start on a button from navigating, and the
-        // sheet top keeps drags on the details sheet out.
+
+        #[cfg(not(target_os = "android"))]
+        let media_area = div()
+            .id("media")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .overflow_hidden()
+            .child(media_box)
+            .into_any_element();
+
+        // Android: a three-page strip (previous / current / next) that follows
+        // the finger and springs to a page on release. The neighbours are the
+        // already-decoded grid thumbnails, so showing them costs no network
+        // and no full-media load. A missing thumbnail is a black page.
         #[cfg(target_os = "android")]
-        {
+        let media_area = {
+            let page = || div().relative().flex_none().w(px(width)).h_full();
+            let thumb_page = |path: Option<PathBuf>| -> gpui::AnyElement {
+                match path {
+                    Some(path) => img(path)
+                        .size_full()
+                        .object_fit(ObjectFit::Contain)
+                        .into_any_element(),
+                    None => div().size_full().bg(rgb(0x000000)).into_any_element(),
+                }
+            };
+            let strip = div()
+                .absolute()
+                .top_0()
+                .h_full()
+                .w(px(width * 3.0))
+                .flex()
+                .child(page().child(thumb_page(swipe_prev_thumb)))
+                .child(page().child(media_box))
+                .child(page().child(thumb_page(swipe_next_thumb)));
+
+            let media_strip: gpui::AnyElement = if let Some(settle) = self.detail_swipe.settle {
+                // Retargeting is never needed mid-settle; each settle mounts a
+                // fresh spring id and starts exactly at the released offset.
+                strip
+                    .with_spring(
+                        format!("detail-swipe-{}", settle.settle_id),
+                        gpui::SpringAnimation::new(swipe_spring())
+                            .to(settle.to)
+                            .from(settle.from)
+                            .with_epsilon(SWIPE_SPRING_EPSILON),
+                        move |element, offset| element.left(px(offset - width)),
+                    )
+                    .into_any_element()
+            } else {
+                let offset = self.detail_swipe.dx.clamp(-width, width);
+                strip.left(px(offset - width)).into_any_element()
+            };
+
             let swipe_top = if self.chrome { ANDROID_CHROME_GUARD } else { 0.0 };
             let swipe_bottom = if self.sheet_open || self.sheet_visible_until.is_some() {
                 sheet_open_top
             } else {
                 height
             };
-            media_box = media_box.on_scroll_wheel(cx.listener(
-                move |this, event: &gpui::ScrollWheelEvent, _window, cx| {
-                    this.handle_detail_swipe(event, swipe_top, swipe_bottom, cx);
-                },
-            ));
-        }
+            div()
+                .id("media")
+                .absolute()
+                .inset_0()
+                .overflow_hidden()
+                // The listener stays on this stationary full-area element. The
+                // strip moves under the finger, and an element's
+                // `on_scroll_wheel` listener only fires while its own hitbox is
+                // under the pan start.
+                .on_scroll_wheel(cx.listener(
+                    move |this, event: &gpui::ScrollWheelEvent, _window, cx| {
+                        this.handle_detail_swipe(event, swipe_top, swipe_bottom, width, cx);
+                    },
+                ))
+                .child(media_strip)
+                .into_any_element()
+        };
 
         div()
             .id("detail")
@@ -5555,17 +5763,7 @@ impl Root {
             .h(px(height))
             .overflow_hidden()
             .bg(rgb(0x000000))
-            .child(
-                div()
-                    .id("media")
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .overflow_hidden()
-                    .child(media_box),
-            )
+            .child(media_area)
             .children(top_chrome)
             .child(sheet)
             .into_any_element()
@@ -6140,7 +6338,15 @@ impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(target_os = "android")]
         {
-            let (top, bottom, left, right) = safe_area();
+            // Real platform insets (safe area + keyboard); GPUI updates the
+            // window when Android reports a change.
+            let insets = window.insets().effective();
+            let (top, bottom, left, right) = (
+                insets.top.as_f32(),
+                insets.bottom.as_f32(),
+                insets.left.as_f32(),
+                insets.right.as_f32(),
+            );
             // Paint the insets with the page's own background so the status
             // bar does not sit on a black band above the app.
             let background = if self.page == Page::Detail {

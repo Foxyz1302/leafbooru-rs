@@ -77,6 +77,7 @@ use jni::{objects::JObject, refs::Global};
 use ndk::native_window::NativeWindow;
 
 use super::platform::{AndroidPlatform, SharedPlatform};
+use super::window::SafeAreaInsets;
 use crate::android::{AndroidKeyEvent, TouchPoint};
 
 /// The render thread's `ALooper`, so other threads can wake it.
@@ -135,6 +136,11 @@ enum Command {
     /// render thread, so both go through the queue like everything else.
     Touch(TouchPoint),
     Key(AndroidKeyEvent),
+    /// Safe-area and IME insets in physical pixels, from the host Activity.
+    Insets {
+        safe: SafeAreaInsets,
+        ime: SafeAreaInsets,
+    },
 }
 
 /// `MotionEvent.getActionMasked()` values.
@@ -196,6 +202,9 @@ static GPU_BACKEND_GL: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 
 type GpuOutcomeCallback = Arc<dyn Fn(GpuOutcome) + Send + Sync>;
 static GPU_OUTCOME: Mutex<Option<GpuOutcomeCallback>> = Mutex::new(None);
+
+/// Latest insets received before a window existed, applied when one opens.
+static PENDING_INSETS: Mutex<Option<(SafeAreaInsets, SafeAreaInsets)>> = Mutex::new(None);
 
 /// Pick the backend for the next fresh GPU context. Call before the first surface.
 ///
@@ -413,6 +422,11 @@ fn render_thread(launch: Launch) {
                         win.handle_key_event(event);
                     }
                 }
+                Command::Insets { safe, ime } => {
+                    if let Some(win) = attached_window(&app) {
+                        win.update_window_insets(safe, ime);
+                    }
+                }
             }
         }
 
@@ -483,6 +497,7 @@ fn on_surface_created(
             Ok(()) => {
                 CURRENT_SURFACE.store(incoming, Ordering::SeqCst);
                 app.attached = Some(host);
+                apply_pending_insets(&existing);
                 log::info!("gpui-main: host {host} re-attached to its window");
                 // The Java `InputProxy` died with the old Activity while GPUI still
                 // considers the same field focused; ask the new Activity for the IME.
@@ -516,6 +531,7 @@ fn on_surface_created(
     win.set_active(true);
     app.windows.insert(host, Arc::clone(&win));
     app.attached = Some(host);
+    apply_pending_insets(&win);
 
     if app.handle.is_none() {
         // Without an `AndroidApp` to drive, `AndroidPlatform::run` invokes the
@@ -723,6 +739,23 @@ pub fn key(key_code: i32, action: i32, meta_state: i32) {
 ///
 /// `kind` matches the Java side: `0` composing, `1` commit, `2` delete-surrounding,
 /// `3` delete-in-code-points, `4` done/dismiss.
+/// Apply safe-area and IME insets from the host Activity, in physical pixels.
+/// Queued for the render thread; GPUI's `WindowInsets` and its callback pick
+/// the change up like a platform-driven inset update.
+pub fn update_insets(safe: SafeAreaInsets, ime: SafeAreaInsets) {
+    *PENDING_INSETS.lock().expect("poisoned") = Some((safe, ime));
+    post(Command::Insets { safe, ime });
+}
+
+/// Apply the newest insets to a window that just became attached. The Java
+/// insets callback can run before the first surface exists; without this the
+/// command would be dropped and the shell would render under the status bar.
+fn apply_pending_insets(win: &Arc<super::window::AndroidWindow>) {
+    if let Some((safe, ime)) = *PENDING_INSETS.lock().expect("poisoned") {
+        win.update_window_insets(safe, ime);
+    }
+}
+
 pub fn ime_event(session: u64, kind: i32, text: String, start: usize, end: usize) {
     super::text_input::enqueue(super::text_input::ImeEvent {
         session,
