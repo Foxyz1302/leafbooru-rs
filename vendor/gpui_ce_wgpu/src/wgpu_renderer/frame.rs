@@ -28,22 +28,35 @@ pub(super) fn render_to_view(
     // texture that reappears after an intervening primitive and recreate its platform view.
     renderer.retain_surface_cache(&scene.surfaces);
 
-    match FrameEncoder::new(renderer, scene, targets).encode(readback) {
+    // Take a readback slot before encoding. It is only used when the device enabled
+    // timestamp queries; otherwise this is `None` and no timestamp commands are emitted.
+    let timestamp_slot = renderer.begin_gpu_timestamp_capture();
+
+    match FrameEncoder::new(renderer, scene, targets, timestamp_slot).encode(readback) {
         Ok(command_buffers) => {
-            let queue = &renderer.resources().queue;
-            Some(match command_buffers.upload {
-                // Both command buffers enter one queue submission. This orders the mapped
-                // staging writes and data-texture copy before any vertex shader samples it.
-                Some(upload) => queue.submit([upload, command_buffers.draw]),
-                None => queue.submit([command_buffers.draw]),
-            })
+            let submission = {
+                let queue = &renderer.resources().queue;
+                match command_buffers.upload {
+                    // Both command buffers enter one queue submission. This orders the mapped
+                    // staging writes and data-texture copy before any vertex shader samples it.
+                    Some(upload) => queue.submit([upload, command_buffers.draw]),
+                    None => queue.submit([command_buffers.draw]),
+                }
+            };
+            renderer.arm_gpu_timestamp_capture(timestamp_slot);
+            Some(submission)
         }
-        Err(DrawError::ExternalSurface) => None,
+        Err(DrawError::ExternalSurface) => {
+            renderer.cancel_gpu_timestamp_capture(timestamp_slot);
+            None
+        }
         Err(DrawError::CapacityPlanningInvariant) => {
+            renderer.cancel_gpu_timestamp_capture(timestamp_slot);
             log::error!("frame storage exceeded its precomputed capacity");
             None
         }
         Err(DrawError::MissingIntermediateTarget) => {
+            renderer.cancel_gpu_timestamp_capture(timestamp_slot);
             log::error!("frame preparation did not create a required intermediate target");
             None
         }
@@ -345,10 +358,17 @@ struct FrameEncoder<'a> {
     offscreen: Option<wgpu::TextureView>,
     presentation: wgpu::TextureView,
     instances: InstanceUpload,
+    /// Readback slot to fill with this frame's GPU timestamps, if enabled.
+    timestamps: Option<usize>,
 }
 
 impl<'a> FrameEncoder<'a> {
-    fn new(renderer: &'a WgpuRenderer, scene: &'a Scene, targets: PreparedTargets) -> Self {
+    fn new(
+        renderer: &'a WgpuRenderer,
+        scene: &'a Scene,
+        targets: PreparedTargets,
+        timestamps: Option<usize>,
+    ) -> Self {
         let encoder =
             renderer
                 .resources()
@@ -364,6 +384,7 @@ impl<'a> FrameEncoder<'a> {
             offscreen: targets.offscreen,
             presentation: targets.presentation,
             instances: targets.instances,
+            timestamps,
         }
     }
 
@@ -406,6 +427,12 @@ impl<'a> FrameEncoder<'a> {
     }
 
     fn encode_commands(&mut self) -> DrawResult {
+        // Mark the start of all scene GPU work, before the first scene pass.
+        if self.timestamps.is_some() {
+            self.renderer
+                .write_gpu_timestamp_begin(&mut self.encoder);
+        }
+
         let mut pass = begin_scene_render_pass(
             self.renderer,
             &mut self.encoder,
@@ -550,6 +577,13 @@ impl<'a> FrameEncoder<'a> {
             }
         }
         drop(pass);
+        // Mark the end of scene work after the last scene command and resolve the pair
+        // into this frame's readback slot. The offscreen blit and readback copies that
+        // `encode` appends are outside the measured region.
+        if let Some(slot) = self.timestamps {
+            self.renderer.write_gpu_timestamp_end(&mut self.encoder);
+            self.renderer.resolve_gpu_timestamps(&mut self.encoder, slot);
+        }
         self.targets.assert_balanced();
         Ok(())
     }

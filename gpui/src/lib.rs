@@ -4383,8 +4383,7 @@ impl Root {
                 } else {
                     None
                 };
-                Some(
-                    div()
+                let tile = div()
                         .id(format!("tile-{id}"))
                         .absolute()
                         .left(px(x))
@@ -4392,8 +4391,14 @@ impl Root {
                         .w(px(tile_width))
                         .h(px(height))
                         .overflow_hidden()
-                        .rounded_sm()
-                        .bg(rgb(0x2b2b2b))
+                        .rounded_sm();
+                // Android: the tile background underneath a full-bleed image
+                // is pure overdraw (it costs a full extra solid fill per
+                // tile). The clear colour shows through any gaps.
+                #[cfg(not(target_os = "android"))]
+                let tile = tile.bg(rgb(0x2b2b2b));
+                Some(
+                    tile
                         .border_2()
                         .border_color(rgba(0x00000000))
                         .cursor_pointer()

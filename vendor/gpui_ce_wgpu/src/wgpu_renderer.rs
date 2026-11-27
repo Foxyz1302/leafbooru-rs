@@ -31,6 +31,7 @@ mod drawing;
 mod filters;
 mod frame;
 pub(crate) mod frame_stats;
+mod gpu_timings;
 #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
 mod headless;
 mod path_types;
@@ -86,6 +87,8 @@ pub struct WgpuRenderer {
     dual_source_blending: bool,
     adapter_info: wgpu::AdapterInfo,
     uploaded_globals: Option<frame::GlobalUniformState>,
+    /// Non-blocking GPU timestamps around scene encoding (Android probe).
+    gpu_timings: RefCell<gpu_timings::GpuTimings>,
     faults: GpuFaultState,
 }
 
@@ -131,6 +134,11 @@ impl WgpuRenderer {
             dual_source_blending,
         )?;
         let ResourceMetadata { globals } = metadata;
+        let gpu_timings = RefCell::new(gpu_timings::GpuTimings::new(
+            &context.device,
+            &context.queue,
+            cfg!(target_os = "android"),
+        ));
 
         Ok(Self {
             context: gpu_context,
@@ -145,6 +153,7 @@ impl WgpuRenderer {
             dual_source_blending,
             adapter_info,
             uploaded_globals: None,
+            gpu_timings,
             faults: GpuFaultState {
                 device_errors: Arc::clone(context.errors()),
                 observed_error_generation,
@@ -274,6 +283,45 @@ impl WgpuRenderer {
 
     pub fn max_texture_size(&self) -> u32 {
         self.target.maximum_dimension()
+    }
+
+    /// Picks a readback slot and harvests any completed timing from a previous
+    /// frame. Never waits on the GPU.
+    fn begin_gpu_timestamp_capture(&self) -> Option<usize> {
+        let device = Arc::clone(&self.resources().device);
+        self.gpu_timings.borrow_mut().begin(&device)
+    }
+
+    fn write_gpu_timestamp_begin(&self, encoder: &mut wgpu::CommandEncoder) {
+        self.gpu_timings.borrow().write_begin(encoder);
+    }
+
+    fn write_gpu_timestamp_end(&self, encoder: &mut wgpu::CommandEncoder) {
+        self.gpu_timings.borrow().write_end(encoder);
+    }
+
+    fn resolve_gpu_timestamps(&self, encoder: &mut wgpu::CommandEncoder, slot: usize) {
+        self.gpu_timings.borrow().resolve(encoder, slot);
+    }
+
+    /// Arms the asynchronous readback for the frame just submitted.
+    fn arm_gpu_timestamp_capture(&self, slot: Option<usize>) {
+        if let Some(slot) = slot {
+            self.gpu_timings.borrow_mut().arm(slot);
+        }
+    }
+
+    /// Frees a slot for a frame that produced no submission.
+    fn cancel_gpu_timestamp_capture(&self, slot: Option<usize>) {
+        if let Some(slot) = slot {
+            self.gpu_timings.borrow_mut().cancel(slot);
+        }
+    }
+
+    /// Takes the latest scene GPU duration (nanoseconds), if a new one arrived.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    fn take_gpu_timestamp_ns(&self) -> Option<f64> {
+        self.gpu_timings.borrow_mut().take_latest_ns()
     }
 
     /// Encodes and submits a complete scene into an arbitrary color target.

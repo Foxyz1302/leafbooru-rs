@@ -20,6 +20,13 @@ impl WgpuRenderer {
         instances: &mut InstanceUpload,
         pass: &mut wgpu::RenderPass<'_>,
     ) -> frame::DrawResult {
+        #[cfg(target_os = "android")]
+        frame_stats::record_shaded(
+            quads,
+            (self.target.width() as f32, self.target.height() as f32),
+            false,
+            |quad| (quad.bounds, quad.content_mask.bounds),
+        );
         let pipelines = &self.resources().pipelines;
         let pipeline = if smoothed {
             &pipelines.smoothed_quads
@@ -36,6 +43,13 @@ impl WgpuRenderer {
         instances: &mut InstanceUpload,
         pass: &mut wgpu::RenderPass<'_>,
     ) -> frame::DrawResult {
+        #[cfg(target_os = "android")]
+        frame_stats::record_shaded(
+            shadows,
+            (self.target.width() as f32, self.target.height() as f32),
+            false,
+            |shadow| (shadow.bounds, shadow.content_mask.bounds),
+        );
         let pipelines = &self.resources().pipelines;
         let pipeline = if smoothed {
             &pipelines.smoothed_shadows
@@ -51,6 +65,15 @@ impl WgpuRenderer {
         instances: &mut InstanceUpload,
         pass: &mut wgpu::RenderPass<'_>,
     ) -> frame::DrawResult {
+        #[cfg(target_os = "android")]
+        frame_stats::record_shaded(
+            underlines,
+            (self.target.width() as f32, self.target.height() as f32),
+            false,
+            // The line's visible extent is already narrowed by `clip_bounds`; the
+            // content mask may narrow it further.
+            |underline| (underline.clip_bounds, underline.content_mask.bounds),
+        );
         self.draw_instances(
             underlines,
             &self.resources().pipelines.underlines,
@@ -72,6 +95,13 @@ impl WgpuRenderer {
         let Some(texture) = self.atlas.get_texture_info(texture_id) else {
             return Ok(());
         };
+        #[cfg(target_os = "android")]
+        frame_stats::record_shaded(
+            sprites,
+            (self.target.width() as f32, self.target.height() as f32),
+            true,
+            |sprite| (sprite.bounds, sprite.content_mask.bounds),
+        );
         self.draw_instances_with_texture(
             sprites,
             texture_id,
@@ -95,6 +125,13 @@ impl WgpuRenderer {
         let Some(texture) = self.atlas.get_texture_info(texture_id) else {
             return Ok(());
         };
+        #[cfg(target_os = "android")]
+        frame_stats::record_shaded(
+            sprites,
+            (self.target.width() as f32, self.target.height() as f32),
+            true,
+            |sprite| (sprite.bounds, sprite.content_mask.bounds),
+        );
         let resources = self.resources();
         let pipeline = resources
             .pipelines
@@ -118,6 +155,13 @@ impl WgpuRenderer {
         let Some(texture) = self.atlas.get_texture_info(texture_id) else {
             return Ok(());
         };
+        #[cfg(target_os = "android")]
+        frame_stats::record_shaded(
+            sprites,
+            (self.target.width() as f32, self.target.height() as f32),
+            true,
+            |sprite| (sprite.bounds, sprite.content_mask.bounds),
+        );
         let pipelines = &self.resources().pipelines;
         let pipeline = if smoothed {
             &pipelines.smoothed_polychrome_sprites
@@ -206,6 +250,15 @@ impl WgpuRenderer {
         instances: &mut InstanceUpload,
         pass: &mut wgpu::RenderPass<'_>,
     ) -> frame::DrawResult {
+        #[cfg(target_os = "android")]
+        frame_stats::record_shaded(
+            paths,
+            (self.target.width() as f32, self.target.height() as f32),
+            // Paths are solid/gradient fills composited from the intermediate target,
+            // not atlas image samples.
+            false,
+            |path| (path.bounds, path.content_mask.bounds),
+        );
         let sprite_count = path_types::sprite_count(paths);
         let Some(sprite_slice) = instances.write_iter(sprite_count, path_types::sprites(paths))
         else {

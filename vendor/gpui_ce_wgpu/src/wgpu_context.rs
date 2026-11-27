@@ -705,6 +705,20 @@ impl WgpuContext {
             );
         }
 
+        // GPU frame timings for the Android renderer measurements. Request the feature
+        // pair only when the adapter exposes them; the renderer degrades to `gpu=n/a`
+        // otherwise. `TIMESTAMP_QUERY_INSIDE_ENCODERS` implies `TIMESTAMP_QUERY` on the
+        // Vulkan backend, but request both explicitly as the WebGPU spec requires.
+        if cfg!(target_os = "android") {
+            let adapter_features = adapter.features();
+            if adapter_features.contains(wgpu::Features::TIMESTAMP_QUERY) {
+                required_features |= wgpu::Features::TIMESTAMP_QUERY;
+                if adapter_features.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS) {
+                    required_features |= wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+                }
+            }
+        }
+
         let color_texture_format = Self::select_color_texture_format(adapter)?;
 
         let baseline = match renderer_tier {

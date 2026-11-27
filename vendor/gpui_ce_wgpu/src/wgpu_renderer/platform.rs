@@ -234,7 +234,23 @@ impl WgpuRenderer {
         {
             let counters = frame_stats::take_frame();
             let atlas_stats = self.atlas.take_frame_stats();
-            log_draw_phases(phase_start, phase_acquired, phase_rendered, counters, atlas_stats);
+            // The skip-scene experiment submits only a clear pass, which the timestamps
+            // do not cover; do not attribute a stale scene timing to it.
+            let gpu_ns = if skip_scene() {
+                None
+            } else {
+                self.take_gpu_timestamp_ns()
+            };
+            let target_px = u64::from(self.target.width()) * u64::from(self.target.height());
+            log_draw_phases(
+                phase_start,
+                phase_acquired,
+                phase_rendered,
+                counters,
+                atlas_stats,
+                gpu_ns,
+                target_px,
+            );
         }
         rendered
     }
@@ -673,6 +689,11 @@ struct PhaseTotals {
     present: std::time::Duration,
     passes: u64,
     draws: u64,
+    shaded_solid_px: u64,
+    shaded_img_px: u64,
+    target_px: u64,
+    gpu_ns: f64,
+    gpu_samples: u64,
     atlas_tiles: u64,
     monochrome_tiles: u64,
     subpixel_tiles: u64,
@@ -691,6 +712,8 @@ fn log_draw_phases(
     rendered: std::time::Instant,
     counters: FrameCounters,
     atlas: AtlasUploadStats,
+    gpu_ns: Option<f64>,
+    target_px: u64,
 ) {
     use std::cell::{Cell, RefCell};
     use std::time::Duration;
@@ -715,6 +738,13 @@ fn log_draw_phases(
         totals.present += now - rendered;
         totals.passes += u64::from(counters.passes);
         totals.draws += u64::from(counters.draws);
+        totals.shaded_solid_px += counters.shaded_solid_px;
+        totals.shaded_img_px += counters.shaded_img_px;
+        totals.target_px += target_px;
+        if let Some(ns) = gpu_ns {
+            totals.gpu_ns += ns;
+            totals.gpu_samples += 1;
+        }
         totals.atlas_tiles += u64::from(atlas.tiles);
         totals.monochrome_tiles += u64::from(atlas.monochrome_tiles);
         totals.subpixel_tiles += u64::from(atlas.subpixel_tiles);
@@ -732,16 +762,39 @@ fn log_draw_phases(
             return;
         }
         let n = totals.frames.max(1) as f64;
+        let shaded_px = (totals.shaded_solid_px + totals.shaded_img_px) as f64;
+        let shaded_mpx = shaded_px / 1_000_000.0 / n;
+        let img_mpx = totals.shaded_img_px as f64 / 1_000_000.0 / n;
+        let solid_mpx = totals.shaded_solid_px as f64 / 1_000_000.0 / n;
+        let overdraw = if totals.target_px > 0 {
+            shaded_px / totals.target_px as f64
+        } else {
+            0.0
+        };
+        let gpu = if totals.gpu_samples > 0 {
+            format!(
+                "{:.1}ms",
+                totals.gpu_ns / totals.gpu_samples as f64 / 1_000_000.0
+            )
+        } else {
+            "n/a".to_owned()
+        };
         log::info!(
-            "draw phases: frames={} acquire={:.1}ms render={:.1}ms present={:.1}ms \
-             passes={:.1} draws={:.1} atlas inserts={:.1} (mono={:.1} subpixel={:.1} image={:.1}) \
+            "draw phases: frames={} acquire={:.1}ms render={:.1}ms present={:.1}ms gpu={} \
+             passes={:.1} draws={:.1} shaded={:.2}Mpx overdraw={:.2}x img={:.2}Mpx solid={:.2}Mpx \
+             atlas inserts={:.1} (mono={:.1} subpixel={:.1} image={:.1}) \
              atlas bytes={:.0} write_texture={:.1}/{:.0}B staging_allocs={:.1} copy_cmds={:.1}",
             totals.frames,
             totals.acquire.as_secs_f64() * 1000.0 / n,
             totals.render.as_secs_f64() * 1000.0 / n,
             totals.present.as_secs_f64() * 1000.0 / n,
+            gpu,
             totals.passes as f64 / n,
             totals.draws as f64 / n,
+            shaded_mpx,
+            overdraw,
+            img_mpx,
+            solid_mpx,
             totals.atlas_tiles as f64 / n,
             totals.monochrome_tiles as f64 / n,
             totals.subpixel_tiles as f64 / n,

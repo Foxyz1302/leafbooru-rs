@@ -12,6 +12,10 @@ pub(crate) struct FrameCounters {
     pub passes: u32,
     /// `RenderPass::draw` calls.
     pub draws: u32,
+    /// Clipped area of solid primitives (quads, shadows, underlines, paths).
+    pub shaded_solid_px: u64,
+    /// Clipped area of image/atlas-sampled primitives (sprites, surfaces).
+    pub shaded_img_px: u64,
 }
 
 /// Atlas upload work accumulated between frame log points.
@@ -36,11 +40,17 @@ pub(crate) struct AtlasUploadStats {
 #[cfg(target_os = "android")]
 mod imp {
     use super::FrameCounters;
+    use gpui::{Bounds, ScaledPixels};
     use std::cell::Cell;
 
     thread_local! {
         static FRAME: Cell<FrameCounters> =
-            const { Cell::new(FrameCounters { passes: 0, draws: 0 }) };
+            const { Cell::new(FrameCounters {
+                passes: 0,
+                draws: 0,
+                shaded_solid_px: 0,
+                shaded_img_px: 0,
+            }) };
     }
 
     pub(crate) fn record_pass() {
@@ -59,6 +69,51 @@ mod imp {
         });
     }
 
+    /// Accumulates the viewport-clipped area of a batch of primitives. `extent`
+    /// returns each primitive's draw rectangle and its clip rectangle.
+    pub(crate) fn record_shaded<T>(
+        items: &[T],
+        viewport: (f32, f32),
+        textured: bool,
+        extent: impl Fn(&T) -> (Bounds<ScaledPixels>, Bounds<ScaledPixels>),
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        let mut area = 0_u64;
+        for item in items {
+            let (bounds, clip) = extent(item);
+            area = area.saturating_add(clipped_area(bounds, clip, viewport));
+        }
+        FRAME.with(|frame| {
+            let mut counters = frame.get();
+            if textured {
+                counters.shaded_img_px = counters.shaded_img_px.saturating_add(area);
+            } else {
+                counters.shaded_solid_px = counters.shaded_solid_px.saturating_add(area);
+            }
+            frame.set(counters);
+        });
+    }
+
+    fn clipped_area(
+        bounds: Bounds<ScaledPixels>,
+        clip: Bounds<ScaledPixels>,
+        viewport: (f32, f32),
+    ) -> u64 {
+        let left = bounds.left().0.max(clip.left().0).max(0.0);
+        let top = bounds.top().0.max(clip.top().0).max(0.0);
+        let right = bounds.right().0.min(clip.right().0).min(viewport.0);
+        let bottom = bounds.bottom().0.min(clip.bottom().0).min(viewport.1);
+        let width = right - left;
+        let height = bottom - top;
+        if width <= 0.0 || height <= 0.0 {
+            0
+        } else {
+            (f64::from(width) * f64::from(height)).round() as u64
+        }
+    }
+
     pub(crate) fn take_frame() -> FrameCounters {
         FRAME.with(|frame| frame.replace(FrameCounters::default()))
     }
@@ -74,6 +129,6 @@ mod imp {
 }
 
 #[cfg(target_os = "android")]
-pub(crate) use imp::{record_draw, record_pass, take_frame};
+pub(crate) use imp::{record_draw, record_pass, record_shaded, take_frame};
 #[cfg(not(target_os = "android"))]
 pub(crate) use imp::{record_draw, record_pass};
