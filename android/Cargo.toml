@@ -10,6 +10,8 @@ publish.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+# The real desktop shell, built for Android with its video path gated out.
+leafbooru-gpui = { path = "../gpui", default-features = false }
 # Android has no dav1d yet, so no AVIF decoding there; Gelbooru thumbs are
 # JPEG/PNG. Desktop keeps the default feature.
 leafbooru-core = { path = "../core", default-features = false }

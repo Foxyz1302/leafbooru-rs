@@ -11,8 +11,6 @@
 #![cfg_attr(target_os = "android", allow(unsafe_code))]
 
 #[cfg(target_os = "android")]
-mod app;
-#[cfg(target_os = "android")]
 pub mod host;
 
 /// `gpui_ce_mobile` links `android-activity`, which needs this symbol.

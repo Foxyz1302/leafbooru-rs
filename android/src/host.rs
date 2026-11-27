@@ -86,7 +86,7 @@ pub extern "system" fn Java_dev_foxyz_leafbooru_LeafbooruActivity_nativeStart<'c
                 ..Default::default()
             };
             if let Err(err) =
-                app.open_window(options, |_window, cx| cx.new(crate::app::LeafApp::new))
+                app.open_window(options, |_window, cx| leafbooru_gpui::open_shell(cx))
             {
                 log::error!("open_window failed: {err:#}");
             }
@@ -173,17 +173,23 @@ pub extern "system" fn Java_dev_foxyz_leafbooru_LeafbooruActivity_nativeKey<'cal
     host::key(key_code, action, meta_state);
 }
 
+/// Safe-area insets in logical px, published from Java and consumed by the
+/// shared shell.
+pub static INSET_TOP: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+pub static INSET_BOTTOM: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_foxyz_leafbooru_LeafbooruActivity_nativeInsets<'caller>(
     _env: EnvUnowned<'caller>,
     _class: JClass<'caller>,
     top: jint,
     bottom: jint,
-    _left: jint,
-    _right: jint,
+    left: jint,
+    right: jint,
 ) {
-    crate::app::INSET_TOP.store(top.max(0), Ordering::Relaxed);
-    crate::app::INSET_BOTTOM.store(bottom.max(0), Ordering::Relaxed);
+    INSET_TOP.store(top.max(0), Ordering::Relaxed);
+    INSET_BOTTOM.store(bottom.max(0), Ordering::Relaxed);
+    leafbooru_gpui::set_safe_area(top, bottom, left, right);
 }
 
 #[unsafe(no_mangle)]

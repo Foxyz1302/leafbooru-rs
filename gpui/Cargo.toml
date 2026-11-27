@@ -6,15 +6,33 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lib]
+name = "leafbooru_gpui"
+
+[[bin]]
+name = "leafbooru-gpui"
+path = "src/main.rs"
+
+[features]
+# AVIF preview decoding (Sankaku) links the system dav1d. Desktop enables it;
+# the Android build of this crate turns default features off until dav1d is
+# cross-compiled.
+default = ["avif"]
+avif = ["leafbooru-core/avif-native"]
+
 [dependencies]
-leafbooru-core = { path = "../core" }
+leafbooru-core = { path = "../core", default-features = false }
 gpui = { package = "gpui-ce", version = "0.3.0", features = ["wgpu-surfaces"] }
-gpui_platform = { package = "gpui_ce_platform", version = "0.3.0", features = ["x11", "wayland"] }
 gpui_ce_wgpu = { version = "0.3.0", features = ["wgpu-surfaces"] }
 gpui_ce_elements = "0.3.0"
 wgpu = "29.0.4"
-wgpu-external-frame = "0.1.1"
-mpv-engine = { path = "../vendor/mpv-engine", version = "0.2.1", default-features = false, features = ["export"] }
 anyhow = "1"
 pollster = "0.4"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif", "avif"] }
+
+# Desktop-only: windowing platform, mpv video engine, and the DMA-BUF bridge.
+# The Android host supplies its own platform and has no libmpv yet.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+gpui_platform = { package = "gpui_ce_platform", version = "0.3.0", features = ["x11", "wayland"] }
+wgpu-external-frame = "0.1.1"
+mpv-engine = { path = "../vendor/mpv-engine", version = "0.2.1", default-features = false, features = ["export"] }

@@ -5493,6 +5493,7 @@ dependencies = [
  "gpui_ce_mobile",
  "jni 0.22.4",
  "leafbooru-core",
+ "leafbooru-gpui",
  "log",
  "ndk",
  "rustls-platform-verifier",
