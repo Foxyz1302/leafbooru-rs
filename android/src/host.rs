@@ -173,6 +173,50 @@ pub extern "system" fn Java_dev_foxyz_leafbooru_LeafbooruActivity_nativeKey<'cal
     host::key(key_code, action, meta_state);
 }
 
+/// IME update from `LeafbooruActivity.InputProxy`, called on the Java UI thread.
+///
+/// The event is queued for the render thread; nothing touches GPUI here. `kind`
+/// follows `gpui_ce_mobile`'s contract: 0 composing, 1 commit, 2
+/// delete-surrounding, 3 delete-in-code-points, 4 done/dismiss, 5 back/close,
+/// 6 selection. `start`/`end` are UTF-16 offsets, except for kinds 2/3 where
+/// they are the before/after deletion counts.
+///
+/// The Java declaration has no generation argument; host-level IME events are
+/// generation 0 (the crate's `host::ime_event`).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_foxyz_leafbooru_LeafbooruActivity_nativeIme<'caller>(
+    _env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    session: jlong,
+    kind: jint,
+    text: JString<'caller>,
+    start: jint,
+    end: jint,
+) {
+    let text = if text.is_null() {
+        String::new()
+    } else {
+        text.to_string()
+    };
+    host::ime_event(
+        session.max(0) as u64,
+        kind,
+        text,
+        start.max(0) as usize,
+        end.max(0) as usize,
+    );
+}
+
+/// Panel refresh rate reported from Java before the render thread starts.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_foxyz_leafbooru_LeafbooruActivity_nativeRefreshRate<'caller>(
+    _env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    hz: jfloat,
+) {
+    gpui_mobile::set_refresh_rate(hz);
+}
+
 /// Safe-area insets in logical px, published from Java and consumed by the
 /// shared shell.
 pub static INSET_TOP: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);

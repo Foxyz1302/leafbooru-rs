@@ -8,3 +8,15 @@ though the physical device supports it.
 
 Patch: the same optional-extension push as wgpu-hal 30, guarded by
 `supports_extension`. Remove this fork when the shell moves to wgpu 30.
+
+# wgpu-hal patch: Windows-only swapchain acquire fence
+
+Also in `vulkan/swapchain/native.rs`. wgpu-hal 29 creates a fence per swapchain
+and waits on it after every `vkAcquireNextImageKHR` on all platforms; wgpu-hal
+30 only creates that fence on Windows, where it throttles DXGI acquisition.
+On Android the wait was part of every frame's block time (see
+docs/14-ANDROID-FPS-RESEARCH.md), costing up to a full present interval.
+
+Patch: create the fence only on Windows, and guard destroy/wait/reset with a
+null check; non-Windows passes `vk::Fence::null()` to acquire. Same behavior
+as wgpu-hal 30. Remove this fork when the shell moves to wgpu 30.

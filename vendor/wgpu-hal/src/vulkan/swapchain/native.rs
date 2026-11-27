@@ -3,7 +3,7 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::any::Any;
 
-use ash::{khr, vk};
+use ash::{khr, vk, vk::Handle};
 use parking_lot::{Mutex, MutexGuard};
 
 use crate::vulkan::{
@@ -240,12 +240,19 @@ impl Surface for NativeSurface {
         let images = unsafe { functor.get_swapchain_images(raw) }
             .map_err(crate::vulkan::map_host_device_oom_err)?;
 
-        let fence = unsafe {
-            device
-                .shared
-                .raw
-                .create_fence(&vk::FenceCreateInfo::default(), None)
-                .map_err(crate::vulkan::map_host_device_oom_err)?
+        // wgpu-hal 30 only keeps this fence to throttle acquisition on Windows
+        // (DXGI swapchains). On Android and desktop it adds a full frame of
+        // latency because acquire waits for the fence before returning.
+        let fence = if cfg!(target_os = "windows") {
+            unsafe {
+                device
+                    .shared
+                    .raw
+                    .create_fence(&vk::FenceCreateInfo::default(), None)
+                    .map_err(crate::vulkan::map_host_device_oom_err)?
+            }
+        } else {
+            vk::Fence::null()
         };
 
         // NOTE: It's important that we define the same number of acquire/present semaphores
@@ -352,7 +359,9 @@ impl Swapchain for NativeSwapchain {
             };
         };
 
-        unsafe { device.shared.raw.destroy_fence(self.fence, None) }
+        if !self.fence.is_null() {
+            unsafe { device.shared.raw.destroy_fence(self.fence, None) }
+        }
 
         // We cannot take this by value, as the function returns `self`.
         for semaphore in self.acquire_semaphores.drain(..) {
@@ -466,17 +475,19 @@ impl Swapchain for NativeSwapchain {
         // On other platforms, this wait may serve to slightly decrease frame
         // latency, depending on how the platform implements waiting within
         // acquire.
-        unsafe {
-            // The `wait_all` argument must be `true` to avoid crash on some Android devices. See https://github.com/gfx-rs/wgpu/pull/8769
-            self.device
-                .raw
-                .wait_for_fences(&[self.fence], true, timeout_ns)
-                .map_err(map_host_device_oom_and_lost_err)?;
+        if !self.fence.is_null() {
+            unsafe {
+                // The `wait_all` argument must be `true` to avoid crash on some Android devices. See https://github.com/gfx-rs/wgpu/pull/8769
+                self.device
+                    .raw
+                    .wait_for_fences(&[self.fence], true, timeout_ns)
+                    .map_err(map_host_device_oom_and_lost_err)?;
 
-            self.device
-                .raw
-                .reset_fences(&[self.fence])
-                .map_err(map_host_device_oom_and_lost_err)?;
+                self.device
+                    .raw
+                    .reset_fences(&[self.fence])
+                    .map_err(map_host_device_oom_and_lost_err)?;
+            }
         }
 
         drop(acquire_semaphore_guard);

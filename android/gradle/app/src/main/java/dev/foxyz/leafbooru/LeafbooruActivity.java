@@ -3,12 +3,24 @@ package dev.foxyz.leafbooru;
 import android.app.Activity;
 import android.os.Build;
 import android.os.Bundle;
+import android.text.Editable;
+import android.text.InputType;
+import android.text.Selection;
+import android.text.TextWatcher;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.WindowInsets;
+import android.view.inputmethod.BaseInputConnection;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputConnectionWrapper;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.EditText;
 
 /**
  * Host Activity for the leafbooru GPUI shell.
@@ -27,6 +39,14 @@ public class LeafbooruActivity extends Activity implements SurfaceHolder.Callbac
 
     private SurfaceView view;
 
+    /**
+     * Invisible, zero-sized EditText that owns the InputConnection for the
+     * focused GPUI text field. It is created lazily on the first IME request
+     * and survives until the Activity is destroyed. GPUI owns the real text;
+     * the proxy only holds the current composition (see {@link #endEdit()}).
+     */
+    private InputProxy input;
+
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -34,6 +54,7 @@ public class LeafbooruActivity extends Activity implements SurfaceHolder.Callbac
         view.getHolder().addCallback(this);
         installInsetsListener();
         setContentView(view);
+        nativeRefreshRate(displayRefreshRate());
         nativeStart(HOST_ID, this, getFilesDir().getAbsolutePath());
     }
 
@@ -77,13 +98,32 @@ public class LeafbooruActivity extends Activity implements SurfaceHolder.Callbac
 
     /** The NDK path's API-level probe fails on newer Android; ask from Java. */
     private void requestHighFrameRate(Surface surface) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            return;
-        }
+        // Surface.setFrameRate alone does not move a SurfaceView's layer; the
+        // SurfaceView-level call (API 31+) is the one the compositor honours.
         try {
-            surface.setFrameRate(120f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                surface.setFrameRate(120f, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                surface.setFrameRate(120f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+            }
         } catch (RuntimeException error) {
             android.util.Log.w("Leafbooru", "setFrameRate failed", error);
+        }
+    }
+
+    /** Panel refresh rate, reported to the pacer before the render thread starts. */
+    private float displayRefreshRate() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                android.view.Display display = getDisplay();
+                if (display != null) {
+                    return display.getRefreshRate();
+                }
+            }
+            return getWindowManager().getDefaultDisplay().getRefreshRate();
+        } catch (RuntimeException error) {
+            android.util.Log.w("Leafbooru", "refresh rate unavailable", error);
+            return 60f;
         }
     }
 
@@ -120,7 +160,268 @@ public class LeafbooruActivity extends Activity implements SurfaceHolder.Callbac
         return true;
     }
 
+    // ── IME (soft keyboard) ──────────────────────────────────────────────────
+    //
+    // gpui_ce_mobile calls these three methods on this Activity through JNI
+    // from its render thread. All UI work is posted to the UI thread. The
+    // session id is a generation counter: an InputConnection created for an
+    // older session rejects its callbacks, so a late IME update can never be
+    // applied to a field that has since lost focus.
+
+    /**
+     * Show the soft keyboard for a focused GPUI text field.
+     *
+     * {@code keyboardType} follows gpui_ce_mobile's {@code KeyboardType}:
+     * 0 default, 1 email, 2 phone, 3 number pad, 4 URL, 5 decimal.
+     */
+    public void gpuiShowKeyboard(int keyboardType, long session) {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) {
+                return;
+            }
+            if (input == null) {
+                input = new InputProxy();
+                input.setAlpha(0f);
+                input.setBackground(null);
+                input.setPadding(0, 0, 0, 0);
+                input.setIncludeFontPadding(false);
+                addContentView(input, new ViewGroup.LayoutParams(1, 1));
+            }
+            input.reset(session);
+            int type = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE;
+            switch (keyboardType) {
+                case 1: type = InputType.TYPE_CLASS_TEXT
+                        | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS; break;
+                case 2: type = InputType.TYPE_CLASS_PHONE; break;
+                case 3: type = InputType.TYPE_CLASS_NUMBER; break;
+                case 4: type = InputType.TYPE_CLASS_TEXT
+                        | InputType.TYPE_TEXT_VARIATION_URI; break;
+                case 5: type = InputType.TYPE_CLASS_NUMBER
+                        | InputType.TYPE_NUMBER_FLAG_DECIMAL; break;
+                default: break;
+            }
+            input.setInputType(type);
+            input.setImeOptions(EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+            input.requestFocus();
+            InputMethodManager imm = inputMethodManager();
+            if (imm != null) {
+                imm.restartInput(input);
+                imm.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT);
+            }
+        });
+    }
+
+    /** Hide the soft keyboard (focus left the field). */
+    public void gpuiHideKeyboard(long session) {
+        runOnUiThread(() -> {
+            if (input == null) {
+                return;
+            }
+            input.reset(session);
+            InputMethodManager imm = inputMethodManager();
+            if (imm != null) {
+                imm.hideSoftInputFromWindow(input.getWindowToken(), 0);
+            }
+            input.clearFocus();
+        });
+    }
+
+    /** Restart the IME session after GPUI finished a composition. */
+    public void gpuiResetComposition(long session) {
+        runOnUiThread(() -> {
+            if (input == null) {
+                return;
+            }
+            input.reset(session);
+            InputMethodManager imm = inputMethodManager();
+            if (imm != null) {
+                imm.restartInput(input);
+            }
+        });
+    }
+
+    /**
+     * GPUI publishes its focused document here after every IME update.
+     *
+     * The proxy intentionally holds only the current composition, because the
+     * InputConnection reports its whole buffer as the event text (kind 0/1)
+     * and GPUI applies that to the focused selection. Mirroring the whole
+     * document into the proxy would therefore resend the entire field on every
+     * commit. The method must exist, however: gpui_ce_mobile calls it on every
+     * frame and does not clear a pending JNI exception, so a missing method
+     * would poison the render thread's JNI environment.
+     */
+    public void gpuiUpdateInputSnapshot(long session, String text, int selectionStart,
+            int selectionEnd, int markedStart, int markedEnd, long generation) {
+        // Composition-only proxy: nothing to apply. See the comment above.
+    }
+
+    private InputMethodManager inputMethodManager() {
+        return (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+    }
+
+    /**
+     * Focusable, invisible EditText used only to own an InputConnection.
+     *
+     * Its text is not the document: it receives the IME's composing text, and
+     * is cleared after each commit. When it is empty, a delete is forwarded as
+     * a surrounding-text delete of one code point so backspace still works
+     * against GPUI's real text.
+     */
+    private final class InputProxy extends EditText {
+        private long session;
+        private int depth;
+        private boolean marked;
+
+        InputProxy() {
+            super(LeafbooruActivity.this);
+            addTextChangedListener(new TextWatcher() {
+                public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+                public void onTextChanged(CharSequence s, int start, int before, int count) {}
+                public void afterTextChanged(Editable text) {
+                    // Hardware keyboards edit the widget directly, outside its
+                    // InputConnection. IME mutations are batched by depth below.
+                    if (depth == 0) { depth++; endEdit(); }
+                }
+            });
+        }
+
+        @Override
+        public boolean onKeyDown(int code, KeyEvent event) {
+            if (code == KeyEvent.KEYCODE_DEL && getText().length() == 0 && !marked) {
+                nativeIme(session, 3, "", 1, 0);
+                return true;
+            }
+            return super.onKeyDown(code, event);
+        }
+
+        void reset(long nextSession) {
+            depth++;
+            getText().clear();
+            marked = false;
+            session = nextSession;
+            depth = 0;
+        }
+
+        private void endEdit() {
+            if (--depth != 0) return;
+            Editable text = getText();
+            boolean composing = BaseInputConnection.getComposingSpanStart(text) >= 0;
+            if (composing || marked || text.length() > 0) {
+                nativeIme(session, composing ? 0 : 1, text.toString(),
+                        Math.max(0, Selection.getSelectionStart(text)),
+                        Math.max(0, Selection.getSelectionEnd(text)));
+                marked = composing;
+                if (!composing) {
+                    depth++;
+                    text.clear();
+                    depth--;
+                }
+            }
+        }
+
+        @Override
+        public boolean onKeyPreIme(int code, KeyEvent event) {
+            if (code == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_UP) {
+                nativeIme(session, 5, "", 0, 0);
+            }
+            return super.onKeyPreIme(code, event);
+        }
+
+        @Override
+        public InputConnection onCreateInputConnection(EditorInfo info) {
+            InputConnection connection = super.onCreateInputConnection(info);
+            if (connection == null) return null;
+            final long connectionSession = session;
+            return new InputConnectionWrapper(connection, false) {
+                @Override public boolean beginBatchEdit() {
+                    if (connectionSession != session) return false;
+                    depth++;
+                    return super.beginBatchEdit();
+                }
+                @Override public boolean endBatchEdit() {
+                    if (connectionSession != session) return false;
+                    boolean result = super.endBatchEdit();
+                    if (depth > 0) endEdit();
+                    return result;
+                }
+                @Override public boolean setComposingText(CharSequence text, int cursor) {
+                    if (connectionSession != session) return false;
+                    depth++;
+                    try { return super.setComposingText(text, cursor); }
+                    finally { endEdit(); }
+                }
+                @Override public boolean setComposingRegion(int start, int end) {
+                    if (connectionSession != session) return false;
+                    depth++;
+                    try { return super.setComposingRegion(start, end); }
+                    finally { endEdit(); }
+                }
+                @Override public boolean finishComposingText() {
+                    if (connectionSession != session) return false;
+                    depth++;
+                    try { return super.finishComposingText(); }
+                    finally { endEdit(); }
+                }
+                @Override public boolean commitText(CharSequence text, int cursor) {
+                    if (connectionSession != session) return false;
+                    depth++;
+                    try { return super.commitText(text, cursor); }
+                    finally { endEdit(); }
+                }
+                @Override public boolean setSelection(int start, int end) {
+                    if (connectionSession != session) return false;
+                    depth++;
+                    try { return super.setSelection(start, end); }
+                    finally { endEdit(); }
+                }
+                @Override public boolean deleteSurroundingText(int before, int after) {
+                    if (connectionSession != session) return false;
+                    if (getText().length() == 0 && !marked) {
+                        nativeIme(session, 2, "", before, after);
+                        return true;
+                    }
+                    depth++;
+                    try { return super.deleteSurroundingText(before, after); }
+                    finally { endEdit(); }
+                }
+                @Override public boolean deleteSurroundingTextInCodePoints(int before, int after) {
+                    if (connectionSession != session) return false;
+                    if (getText().length() == 0 && !marked) {
+                        nativeIme(session, 3, "", before, after);
+                        return true;
+                    }
+                    depth++;
+                    try { return super.deleteSurroundingTextInCodePoints(before, after); }
+                    finally { endEdit(); }
+                }
+                @Override public boolean sendKeyEvent(KeyEvent event) {
+                    if (connectionSession != session) return false;
+                    if (event.getKeyCode() == KeyEvent.KEYCODE_DEL) {
+                        if (event.getAction() == KeyEvent.ACTION_DOWN) deleteSurroundingText(1, 0);
+                        return true;
+                    }
+                    if (event.getKeyCode() == KeyEvent.KEYCODE_ENTER) {
+                        if (event.getAction() == KeyEvent.ACTION_DOWN) commitText("\n", 1);
+                        return true;
+                    }
+                    return super.sendKeyEvent(event);
+                }
+                @Override public boolean performEditorAction(int action) {
+                    if (connectionSession != session) return false;
+                    if (action == EditorInfo.IME_ACTION_DONE) {
+                        finishComposingText();
+                        nativeIme(session, 4, "", 0, 0);
+                        return true;
+                    }
+                    return commitText("\n", 1);
+                }
+            };
+        }
+    }
+
     private static native void nativeStart(long hostId, Activity activity, String filesDir);
+    private static native void nativeRefreshRate(float hz);
     private static native void nativeInsets(int top, int bottom, int left, int right);
     private static native void nativeSurfaceCreated(long hostId, Surface surface, float scale);
     private static native void nativeSurfaceDestroyed(long hostId);
@@ -130,4 +431,6 @@ public class LeafbooruActivity extends Activity implements SurfaceHolder.Callbac
     private static native void nativeTouch(int action, int index, float x, float y);
     private static native void nativeKey(int keyCode, int action, int metaState);
     private static native void nativeConfigurationChanged(int uiMode);
+    /** IME update from {@link InputProxy}; queued for the render thread. */
+    private static native void nativeIme(long session, int kind, String text, int start, int end);
 }

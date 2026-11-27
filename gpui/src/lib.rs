@@ -43,6 +43,36 @@ const THUMB_WORKERS: usize = 4;
 const TOAST_LIFETIME: Duration = Duration::from_millis(3000);
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 
+/// Android portrait detail navigation: horizontal pan distance (logical px)
+/// that commits one page change. A PageView-style swipe on a ~508 px wide
+/// screen is deliberate by 60 px, and the portable touch recognizer already
+/// axis-locks the pan so vertical sheet drags never reach this threshold.
+#[cfg(target_os = "android")]
+const SWIPE_THRESHOLD: f32 = 60.0;
+
+/// The Android detail chrome is two stacked rows. Its first row holds every
+/// button (Back/Prev/Next/Details), so a swipe that starts in the top 64 px
+/// may have started on a button and is ignored.
+#[cfg(target_os = "android")]
+const ANDROID_CHROME_GUARD: f32 = 64.0;
+
+/// Accumulated pan for the open detail post on Android. GPUI's portable touch
+/// recognizer reports a pan as a `ScrollWheelEvent` delta stream (see
+/// `handle_detail_swipe`), so the state persists across frames while the
+/// listener itself is rebuilt on every paint.
+#[cfg(target_os = "android")]
+#[derive(Default)]
+struct DetailSwipe {
+    /// The gesture started inside the media area, not on the top chrome or the
+    /// details sheet.
+    active: bool,
+    /// One page change per gesture: fling momentum and later Moved events must
+    /// not navigate again until the next touch starts.
+    consumed: bool,
+    dx: f32,
+    dy: f32,
+}
+
 /// A 270° arc over a faint full ring. GPUI rasterizes it as an alpha mask and
 /// tints it with the element's `text_color`, so the two stroke opacities keep
 /// their contrast after tinting.
@@ -1313,6 +1343,9 @@ pub struct Root {
     detail_timer: Option<Task<()>>,
     detail_poll_active: bool,
     detail_scroll: ScrollHandle,
+    /// Android-only horizontal swipe state over the detail media.
+    #[cfg(target_os = "android")]
+    detail_swipe: DetailSwipe,
     scroll: ScrollHandle,
     /// Pointer position of the last left press on the custom titlebar. The
     /// compositor move starts only once the pointer passes a small drag
@@ -1576,6 +1609,8 @@ impl Root {
             detail_timer: None,
             detail_poll_active: false,
             detail_scroll: ScrollHandle::new(),
+            #[cfg(target_os = "android")]
+            detail_swipe: DetailSwipe::default(),
             scroll: ScrollHandle::new(),
             #[cfg(target_os = "linux")]
             titlebar_press: None,
@@ -2087,6 +2122,93 @@ impl Root {
             }
         }
         cx.notify();
+    }
+
+    /// Android-only PageView-style horizontal swipe over the detail media.
+    ///
+    /// GPUI does not deliver raw touches to element listeners; its portable
+    /// recognizer turns a touch pan into `ScrollWheelEvent` deltas (a tap stays
+    /// a synthesized mouse click), and a pan is axis-locked to the first
+    /// movement. A horizontal drag therefore arrives as x deltas here, while a
+    /// vertical drag is y-only and is ignored. Accumulating across frames keeps
+    /// the state stable even though the listener is rebuilt on every paint.
+    ///
+    /// Finger left (negative dx) goes to the next post, finger right to the
+    /// previous one -- the direction a Flutter `PageView` and common gallery
+    /// apps use.
+    #[cfg(target_os = "android")]
+    fn handle_detail_swipe(
+        &mut self,
+        event: &gpui::ScrollWheelEvent,
+        swipe_top: f32,
+        swipe_bottom: f32,
+        cx: &mut Context<Self>,
+    ) {
+        use gpui::{ScrollDelta, TouchPhase};
+
+        let ScrollDelta::Pixels(delta) = event.delta else {
+            return;
+        };
+        let start_y = event.position.y.as_f32();
+        // Strict bottom bound: the sheet handle starts exactly at the sheet's
+        // top edge and must keep its own gesture.
+        let in_media = start_y >= swipe_top && start_y < swipe_bottom;
+
+        match event.touch_phase {
+            TouchPhase::Started => {
+                // A new touch always resets the gesture, including one that
+                // began on the chrome or the sheet (it stays inactive).
+                self.detail_swipe = DetailSwipe {
+                    active: in_media,
+                    consumed: false,
+                    dx: delta.x.as_f32(),
+                    dy: delta.y.as_f32(),
+                };
+                self.commit_detail_swipe(cx);
+            }
+            TouchPhase::Moved => {
+                if !self.detail_swipe.active || self.detail_swipe.consumed {
+                    return;
+                }
+                self.detail_swipe.dx += delta.x.as_f32();
+                self.detail_swipe.dy += delta.y.as_f32();
+                self.commit_detail_swipe(cx);
+            }
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                // Fling momentum continues after Ended; `consumed` is only
+                // cleared by the next Started, so it cannot navigate twice.
+                self.detail_swipe = DetailSwipe::default();
+            }
+        }
+    }
+
+    /// Commit one page change once the accumulated pan passes the threshold.
+    #[cfg(target_os = "android")]
+    fn commit_detail_swipe(&mut self, cx: &mut Context<Self>) {
+        let (dx, dy, consumed) = (
+            self.detail_swipe.dx,
+            self.detail_swipe.dy,
+            self.detail_swipe.consumed,
+        );
+        if consumed || dx.abs() < SWIPE_THRESHOLD || dx.abs() <= dy.abs() {
+            return;
+        }
+        let Some(index) = self.detail else {
+            return;
+        };
+        // One post has nothing to navigate to; ignore the gesture entirely.
+        let count = self.state.post_count();
+        if count <= 1 {
+            return;
+        }
+        self.detail_swipe.consumed = true;
+        if dx < 0.0 {
+            if index + 1 < count {
+                self.select_detail(index + 1, cx);
+            }
+        } else if index > 0 {
+            self.select_detail(index - 1, cx);
+        }
     }
 
     #[cfg(not(target_os = "android"))]
@@ -3466,6 +3588,14 @@ impl Root {
                                 }
                             })),
                     );
+            // Android portrait is ~508 logical px: title + 360 px search
+            // field + Search + source badge + Settings cannot share one line.
+            // Wrapping moves Search/badge/Settings onto a second row so every
+            // control stays reachable; desktop keeps the single row.
+            #[cfg(target_os = "android")]
+            {
+                top_row = top_row.flex_wrap();
+            }
             #[cfg(target_os = "linux")]
             if client_decorations {
                 top_row = top_row
@@ -5144,16 +5274,117 @@ impl Root {
                 .whitespace_nowrap()
                 .child(self.status.clone())
         } else {
+            // Android has no arrow keys; advertise the gesture instead.
+            let hint = if cfg!(target_os = "android") {
+                "swipe ←/→ to browse"
+            } else {
+                "click image to hide · ←/→ browse"
+            };
             div()
                 .text_xs()
                 .text_color(rgb(0x777777))
-                .child("click image to hide · ←/→ browse")
+                .child(hint)
         };
 
         // Translucent top chrome. It floats above the media and is only built
         // while `chrome` is true.
         let top_chrome = self.chrome.then(|| {
-            div()
+            let back = div()
+                .id("back")
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(rgb(0x333333))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(0x4a4a4a)))
+                .transitions(|transitions| transitions.bg(millis(120)))
+                .active(|style| style.opacity(0.85))
+                .child("← Back")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.close_detail(cx);
+                }))
+                .into_any_element();
+            let prev = div()
+                .id("prev")
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(rgb(0x333333))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(0x4a4a4a)))
+                .transitions(|transitions| transitions.bg(millis(120)))
+                .active(|style| style.opacity(0.85))
+                .child("← Prev")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if index > 0 {
+                        this.select_detail(index - 1, cx);
+                    }
+                }))
+                .into_any_element();
+            let next = div()
+                .id("next")
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(rgb(0x333333))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(0x4a4a4a)))
+                .transitions(|transitions| transitions.bg(millis(120)))
+                .active(|style| style.opacity(0.85))
+                .child("Next →")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.select_detail(index + 1, cx);
+                }))
+                .into_any_element();
+            let counter = div()
+                .text_sm()
+                .text_color(rgb(0xcccccc))
+                .child(format!("{} of {}", index + 1, self.state.post_count()))
+                .into_any_element();
+            let post_chip = div()
+                .text_sm()
+                .text_color(rgb(0x888888))
+                .child(format!("Post {}", post.source_id))
+                .into_any_element();
+            let source_chip = div()
+                .text_sm()
+                .text_color(source_color)
+                .child(source_text)
+                .into_any_element();
+            let details_toggle = div()
+                .id("details-toggle")
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(if self.sheet_open {
+                    rgb(0x2563eb)
+                } else {
+                    rgb(0x333333)
+                })
+                .cursor_pointer()
+                .hover(|style| {
+                    if self.sheet_open {
+                        style.bg(rgb(0x3b82f6))
+                    } else {
+                        style.bg(rgb(0x4a4a4a))
+                    }
+                })
+                .transitions(|transitions| transitions.bg(millis(120)))
+                .active(|style| style.opacity(0.85))
+                .child(if self.sheet_open {
+                    "Hide details"
+                } else {
+                    "Details"
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let open = this.sheet_open;
+                    this.set_sheet_open(!open, cx);
+                }))
+                .into_any_element();
+
+            // Desktop: one fixed 48 px row, unchanged.
+            #[cfg(not(target_os = "android"))]
+            let chrome = div()
                 .id("detail-chrome")
                 .absolute()
                 .top_0()
@@ -5165,108 +5396,54 @@ impl Root {
                 .gap_2()
                 .px_3()
                 .bg(rgba(0x000000b3))
-                .child(
-                    div()
-                        .id("back")
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .bg(rgb(0x333333))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(rgb(0x4a4a4a)))
-                        .transitions(|transitions| transitions.bg(millis(120)))
-                        .active(|style| style.opacity(0.85))
-                        .child("← Back")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.close_detail(cx);
-                        })),
-                )
-                .child(
-                    div()
-                        .id("prev")
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .bg(rgb(0x333333))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(rgb(0x4a4a4a)))
-                        .transitions(|transitions| transitions.bg(millis(120)))
-                        .active(|style| style.opacity(0.85))
-                        .child("← Prev")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if index > 0 {
-                                this.select_detail(index - 1, cx);
-                            }
-                        })),
-                )
-                .child(
-                    div()
-                        .id("next")
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .bg(rgb(0x333333))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(rgb(0x4a4a4a)))
-                        .transitions(|transitions| transitions.bg(millis(120)))
-                        .active(|style| style.opacity(0.85))
-                        .child("Next →")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.select_detail(index + 1, cx);
-                        })),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(0xcccccc))
-                        .child(format!("{} of {}", index + 1, self.state.post_count())),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(0x888888))
-                        .child(format!("Post {}", post.source_id)),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(source_color)
-                        .child(source_text),
-                )
+                .child(back)
+                .child(prev)
+                .child(next)
+                .child(counter)
+                .child(post_chip)
+                .child(source_chip)
                 .child(div().flex_1())
+                .child(details_toggle)
+                .child(detail_hint);
+            // Android portrait: two stacked rows instead of one clipped line.
+            // Row 1 keeps every button (Back/Prev/Next/Details) within ~430 px;
+            // row 2 carries the post/source/hint text and may wrap further.
+            #[cfg(target_os = "android")]
+            let chrome = div()
+                .id("detail-chrome")
+                .absolute()
+                .top_0()
+                .left_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .px_3()
+                .py_2()
+                .bg(rgba(0x000000b3))
                 .child(
                     div()
-                        .id("details-toggle")
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .bg(if self.sheet_open {
-                            rgb(0x2563eb)
-                        } else {
-                            rgb(0x333333)
-                        })
-                        .cursor_pointer()
-                        .hover(|style| {
-                            if self.sheet_open {
-                                style.bg(rgb(0x3b82f6))
-                            } else {
-                                style.bg(rgb(0x4a4a4a))
-                            }
-                        })
-                        .transitions(|transitions| transitions.bg(millis(120)))
-                        .active(|style| style.opacity(0.85))
-                        .child(if self.sheet_open {
-                            "Hide details"
-                        } else {
-                            "Details"
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let open = this.sheet_open;
-                            this.set_sheet_open(!open, cx);
-                        })),
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(back)
+                        .child(prev)
+                        .child(next)
+                        .child(counter)
+                        .child(div().flex_1())
+                        .child(details_toggle),
                 )
-                .child(detail_hint)
-                .into_any_element()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(post_chip)
+                        .child(source_chip)
+                        .child(detail_hint),
+                );
+            chrome.into_any_element()
         });
 
         // Facts + grouped clickable tags in a bottom sheet. It is always in the
@@ -5339,6 +5516,38 @@ impl Root {
                 },
             );
 
+        #[allow(unused_mut)]
+        let mut media_box = div()
+            .id("media-box")
+            .relative()
+            .size_full()
+            .child(media)
+            .child(bottom_overlay)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.chrome = !this.chrome;
+                cx.notify();
+            }));
+        // Android: a horizontal pan over the media is a PageView-style swipe.
+        // GPUI's touch recognizer reports a pan as `ScrollWheelEvent` deltas
+        // (axis-locked on the first movement), which leaves taps and vertical
+        // sheet scrolling untouched. Scope it to the media area: the top chrome
+        // guard keeps drags that start on a button from navigating, and the
+        // sheet top keeps drags on the details sheet out.
+        #[cfg(target_os = "android")]
+        {
+            let swipe_top = if self.chrome { ANDROID_CHROME_GUARD } else { 0.0 };
+            let swipe_bottom = if self.sheet_open || self.sheet_visible_until.is_some() {
+                sheet_open_top
+            } else {
+                height
+            };
+            media_box = media_box.on_scroll_wheel(cx.listener(
+                move |this, event: &gpui::ScrollWheelEvent, _window, cx| {
+                    this.handle_detail_swipe(event, swipe_top, swipe_bottom, cx);
+                },
+            ));
+        }
+
         div()
             .id("detail")
             .relative()
@@ -5355,18 +5564,7 @@ impl Root {
                     .items_center()
                     .justify_center()
                     .overflow_hidden()
-                    .child(
-                        div()
-                            .id("media-box")
-                            .relative()
-                            .size_full()
-                            .child(media)
-                            .child(bottom_overlay)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.chrome = !this.chrome;
-                                cx.notify();
-                            })),
-                    ),
+                    .child(media_box),
             )
             .children(top_chrome)
             .child(sheet)
