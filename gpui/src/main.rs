@@ -3284,11 +3284,15 @@ impl Root {
         }
         self.poll_video(window, cx);
 
+        #[cfg(target_os = "linux")]
+        let client_decorations =
+            matches!(window.window_decorations(), gpui::Decorations::Client { .. });
+
         let top = if detail_mode {
             None
         } else {
-            Some(
-                div()
+            #[allow(unused_mut)]
+            let mut top_row = div()
                     .id("top")
                     .flex()
                     .items_center()
@@ -3391,9 +3395,28 @@ impl Root {
                                     cx.notify();
                                 }
                             })),
+                    );
+            #[cfg(target_os = "linux")]
+            if client_decorations {
+                top_row = top_row
+                    .child(
+                        div()
+                            .id("titlebar-drag")
+                            .flex_1()
+                            .min_w(px(32.0))
+                            .h(px(32.0))
+                            .on_mouse_down(gpui::MouseButton::Left, |event, window, _cx| {
+                                if event.click_count >= 2 {
+                                    window.zoom_window();
+                                    window.refresh();
+                                } else {
+                                    window.start_window_move();
+                                }
+                            }),
                     )
-                        .into_any_element(),
-            )
+                    .child(window_controls(window));
+            }
+            Some(top_row.into_any_element())
         };
 
         let status_is_error = status_has_error(&self.status);
@@ -3434,6 +3457,13 @@ impl Root {
         } else {
             self.grid_view(width, viewport_height, window, cx)
         };
+        // Invisible 4-6 px hit strips along the client-decorated edges. They sit
+        // above the body but below the settings modal and toast so clicking a
+        // modal control near the window border still reaches the modal.
+        #[cfg(target_os = "linux")]
+        let resize_edges = resize_edge_zones(window);
+        #[cfg(not(target_os = "linux"))]
+        let resize_edges: Option<gpui::AnyElement> = None;
         let toast = self.toast_banner();
         let progress_bar = (!detail_mode && (self.searching || self.more_loading))
             .then(|| grid_progress_bar(cx.reduce_motion()));
@@ -3463,6 +3493,9 @@ impl Root {
         }
         if let Some(hud) = self.perf_hud() {
             root = root.child(hud);
+        }
+        if let Some(edges) = resize_edges {
+            root = root.child(edges);
         }
         root.child(settings).children(toast).into_any_element()
     }
@@ -5787,6 +5820,202 @@ impl Render for Root {
     }
 }
 
+/// One client-side titlebar button: a fixed 32 px tall hit target with a
+/// hover tint. `action` receives the window so minimize/maximize/close need no
+/// view state.
+#[cfg(target_os = "linux")]
+fn window_button(
+    id: &'static str,
+    icon: &'static str,
+    hover_bg: gpui::Rgba,
+    hover_text: Option<gpui::Rgba>,
+    action: impl Fn(&mut Window) + 'static,
+) -> gpui::AnyElement {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_none()
+        .h(px(32.0))
+        .w(px(36.0))
+        .rounded_md()
+        .bg(rgb(0x2a2a2a))
+        .text_color(rgb(0xdddddd))
+        .cursor_pointer()
+        .hover(move |style| {
+            let style = style.bg(hover_bg);
+            match hover_text {
+                Some(color) => style.text_color(color),
+                None => style,
+            }
+        })
+        .transitions(|transitions| transitions.bg(millis(120)))
+        .active(|style| style.opacity(0.85))
+        .child(icon)
+        .on_click(move |_, window, _| action(window))
+        .into_any_element()
+}
+
+/// The minimize / maximize-restore / close group drawn at the far right of the
+/// top bar. Hidden entirely unless the window actually uses client-side
+/// decorations (see the caller), and per-button hidden when the platform says
+/// the control is unsupported.
+#[cfg(target_os = "linux")]
+fn window_controls(window: &Window) -> gpui::AnyElement {
+    let supported = window.window_controls();
+    let maximized = window.is_maximized();
+    let mut controls = div()
+        .id("window-controls")
+        .flex()
+        .items_center()
+        .gap_1()
+        .flex_none();
+    if supported.minimize {
+        controls = controls.child(window_button(
+            "window-minimize",
+            "–",
+            rgb(0x3a3a3a),
+            None,
+            |window| window.minimize_window(),
+        ));
+    }
+    if supported.maximize {
+        let icon = if maximized { "❐" } else { "□" };
+        controls = controls.child(window_button(
+            "window-maximize",
+            icon,
+            rgb(0x3a3a3a),
+            None,
+            |window| {
+                window.zoom_window();
+                // Force a frame so the icon reflects the new state even if the
+                // platform's ConfigureNotify arrives a frame later.
+                window.refresh();
+            },
+        ));
+    }
+    controls = controls.child(window_button(
+        "window-close",
+        "✕",
+        rgb(0xc42b1c),
+        Some(rgb(0xffffff)),
+        |window| window.remove_window(),
+    ));
+    controls.into_any_element()
+}
+
+/// Invisible hit strips for resizing a client-decorated window. Returns `None`
+/// under server-side decorations, when the window is not resizable, or when all
+/// four edges are tiled. Tiled sides (and corners touching them) are skipped,
+/// and the right strip is 4 px wide so it does not steal the grid scrollbar.
+#[cfg(target_os = "linux")]
+fn resize_edge_zones(window: &Window) -> Option<gpui::AnyElement> {
+    if !window.is_resizable() {
+        return None;
+    }
+    let gpui::Decorations::Client { tiling } = window.window_decorations() else {
+        return None;
+    };
+    if tiling.top && tiling.bottom && tiling.left && tiling.right {
+        return None;
+    }
+
+    const SIDE: f32 = 6.0;
+    const RIGHT: f32 = 4.0;
+    const CORNER: f32 = 10.0;
+    let size = window.viewport_size();
+    let width = size.width.as_f32();
+    let height = size.height.as_f32();
+
+    let mut zones: Vec<gpui::AnyElement> = Vec::new();
+    let mut push = |id: &'static str, edge: gpui::ResizeEdge, x: f32, y: f32, w: f32, h: f32| {
+        zones.push(
+            div()
+                .id(id)
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .w(px(w))
+                .h(px(h))
+                .cursor(gpui::CursorStyle::from(edge))
+                .on_mouse_down(gpui::MouseButton::Left, move |_, window, _| {
+                    window.start_window_resize(edge);
+                })
+                .into_any_element(),
+        );
+    };
+
+    if !tiling.top {
+        push("resize-top", gpui::ResizeEdge::Top, 0.0, 0.0, width, SIDE);
+    }
+    if !tiling.bottom {
+        let y = (height - SIDE).max(0.0);
+        push("resize-bottom", gpui::ResizeEdge::Bottom, 0.0, y, width, SIDE);
+    }
+    if !tiling.left {
+        push("resize-left", gpui::ResizeEdge::Left, 0.0, 0.0, SIDE, height);
+    }
+    if !tiling.right {
+        let x = (width - RIGHT).max(0.0);
+        push("resize-right", gpui::ResizeEdge::Right, x, 0.0, RIGHT, height);
+    }
+    // Corners are pushed last so they win hit-testing over the edge strips.
+    if !tiling.top && !tiling.left {
+        push(
+            "resize-top-left",
+            gpui::ResizeEdge::TopLeft,
+            0.0,
+            0.0,
+            CORNER,
+            CORNER,
+        );
+    }
+    if !tiling.top && !tiling.right {
+        let x = (width - CORNER).max(0.0);
+        push(
+            "resize-top-right",
+            gpui::ResizeEdge::TopRight,
+            x,
+            0.0,
+            CORNER,
+            CORNER,
+        );
+    }
+    if !tiling.bottom && !tiling.left {
+        let y = (height - CORNER).max(0.0);
+        push(
+            "resize-bottom-left",
+            gpui::ResizeEdge::BottomLeft,
+            0.0,
+            y,
+            CORNER,
+            CORNER,
+        );
+    }
+    if !tiling.bottom && !tiling.right {
+        let x = (width - CORNER).max(0.0);
+        let y = (height - CORNER).max(0.0);
+        push(
+            "resize-bottom-right",
+            gpui::ResizeEdge::BottomRight,
+            x,
+            y,
+            CORNER,
+            CORNER,
+        );
+    }
+
+    Some(
+        div()
+            .id("resize-edges")
+            .absolute()
+            .inset_0()
+            .children(zones)
+            .into_any_element(),
+    )
+}
+
 fn main() {
     #[cfg(target_os = "linux")]
     let application = gpui_platform::linux(gpui::WindowingModes::X11);
@@ -5795,7 +6024,16 @@ fn main() {
     application
         .run(|cx: &mut App| {
             cx.bind_keys(default_bindings().as_keybindings(Some(DEFAULT_INPUT_CONTEXT)));
-            cx.open_window(WindowOptions::default(), |_window, cx| cx.new(Root::new))
+            #[allow(unused_mut)]
+            let mut options = WindowOptions::default();
+            // Linux compositors support client-side decorations; draw the
+            // titlebar and window buttons ourselves. Other platforms keep the
+            // default decorated window.
+            #[cfg(target_os = "linux")]
+            {
+                options.window_decorations = Some(gpui::WindowDecorations::Client);
+            }
+            cx.open_window(options, |_window, cx| cx.new(Root::new))
                 .unwrap();
             cx.activate(true);
         });
