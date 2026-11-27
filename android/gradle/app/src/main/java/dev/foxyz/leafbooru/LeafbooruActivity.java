@@ -65,12 +65,26 @@ public class LeafbooruActivity extends Activity implements SurfaceHolder.Callbac
 
     @Override
     public void surfaceCreated(SurfaceHolder holder) {
+        requestHighFrameRate(holder.getSurface());
         nativeSurfaceCreated(HOST_ID, holder.getSurface(), density());
     }
 
     @Override
     public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+        requestHighFrameRate(holder.getSurface());
         nativeSurfaceCreated(HOST_ID, holder.getSurface(), density());
+    }
+
+    /** The NDK path's API-level probe fails on newer Android; ask from Java. */
+    private void requestHighFrameRate(Surface surface) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return;
+        }
+        try {
+            surface.setFrameRate(120f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+        } catch (RuntimeException error) {
+            android.util.Log.w("Leafbooru", "setFrameRate failed", error);
+        }
     }
 
     @Override

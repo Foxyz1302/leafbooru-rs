@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     Context, IntoElement, ObjectFit, Render, ScrollHandle, Task, Window, div, img, prelude::*, px,
@@ -29,6 +29,8 @@ pub static INSET_BOTTOM: AtomicI32 = AtomicI32::new(0);
 /// returns `count: 0` for `age:<1month` and for `order:random` (Gold-only),
 /// while `sort:date:desc` gives the newest general posts.
 const QUERY: &str = "rating:general sort:date:desc";
+/// Temporary A/B switch for fps measurements.
+const USE_IMAGES: bool = true;
 const COLUMNS: usize = 2;
 const GAP: f32 = 8.0;
 
@@ -53,6 +55,13 @@ pub struct LeafApp {
     scroll: ScrollHandle,
     poll: Option<Task<()>>,
     poll_active: bool,
+    /// Rough UI frame counter (renders per second), shown in the header while
+    /// the spike is being tuned.
+    frames: u32,
+    fps_started: Instant,
+    fps: u32,
+    last_render: Instant,
+    frame_ms_sum: f64,
 }
 
 impl LeafApp {
@@ -68,6 +77,11 @@ impl LeafApp {
             scroll: ScrollHandle::new(),
             poll: None,
             poll_active: false,
+            frames: 0,
+            fps_started: Instant::now(),
+            fps: 0,
+            last_render: Instant::now(),
+            frame_ms_sum: 0.0,
         };
         app.schedule_poll(cx);
         app
@@ -207,6 +221,33 @@ fn load_page(data: Arc<Mutex<Data>>, tx: mpsc::Sender<GridMsg>) {
 
 impl Render for LeafApp {
     fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        self.frames += 1;
+        let now = Instant::now();
+        let delta = now.duration_since(self.last_render);
+        self.last_render = now;
+        if delta < Duration::from_millis(500) {
+            self.frame_ms_sum += delta.as_secs_f64() * 1000.0;
+        }
+        if self.fps_started.elapsed() >= Duration::from_secs(2) {
+            self.fps = self.frames / 2;
+            let avg_ms = if self.frames > 0 {
+                self.frame_ms_sum / f64::from(self.frames)
+            } else {
+                0.0
+            };
+            self.frames = 0;
+            self.frame_ms_sum = 0.0;
+            self.fps_started = Instant::now();
+            log::info!(
+                "ui fps={} avg_frame={:.1}ms scroll_y={:.1} active={} viewport={:?}",
+                self.fps,
+                avg_ms,
+                self.scroll.offset().y.as_f32(),
+                window.is_window_active(),
+                window.viewport_size()
+            );
+        }
+
         let top = INSET_TOP.load(Ordering::Relaxed).max(0) as f32;
         let bottom = INSET_BOTTOM.load(Ordering::Relaxed).max(0) as f32;
 
@@ -239,7 +280,7 @@ impl Render for LeafApp {
             let is_failed = failed.contains(&post.id);
 
             let body: gpui::AnyElement = match path {
-                Some(path) => img(path)
+                Some(path) if USE_IMAGES => img(path)
                     .w_full()
                     .h_full()
                     .object_fit(ObjectFit::Cover)
@@ -253,7 +294,7 @@ impl Render for LeafApp {
                     .text_color(rgb(0x777777))
                     .child("no preview")
                     .into_any_element(),
-                None => div()
+                _ => div()
                     .size_full()
                     .bg(rgb(0x1c1c22))
                     .into_any_element(),
@@ -271,7 +312,7 @@ impl Render for LeafApp {
 
         let header = match status {
             Some(status) => format!("Gelbooru · {status}"),
-            None => format!("Gelbooru · {total} posts"),
+            None => format!("Gelbooru · {total} posts · {} fps", self.fps),
         };
 
         div()
