@@ -74,3 +74,15 @@ Grid previews are also re-encoded at cache time to max 512 px (v5 cache key);
 full media stays native resolution because detail will gain zoom. The grid GPU
 time did not change from preview downscaling (7.1 → 7.2 ms), so the remaining
 grid cost is per-pixel shading, not texture bandwidth.
+
+## Detail overdraw: preview under the full image (2026-11-27)
+
+Idle detail on the phone logged `frames=4 gpu=22.6ms shaded=4.30Mpx (img=4.22)`
+per ~2 s window — more shaded area than the 3.31 Mpx screen. The still drew the
+grid thumbnail preview under the full image for the whole session, so every
+frame sampled both. This is ~2× the image fill and explains detail GPU time not
+matching the earlier 4.7–7.4 ms measurement (which shaded 1.7–3.0 Mpx).
+
+Fix: query the image asset with `Window::use_asset::<ImgResourceLoader>` during
+render and drop the preview as soon as the decoded full image exists
+(`b4986cc`). Expected shaded ≈ 2.1 Mpx; confirmation pending on-device.
