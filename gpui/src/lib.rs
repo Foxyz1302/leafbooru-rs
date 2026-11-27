@@ -68,6 +68,10 @@ struct DetailSwipe {
     active: bool,
     dx: f32,
     dy: f32,
+    /// Offset the strip was actually drawn at on its last drag frame. The
+    /// release spring starts here, so lifting the finger never jumps the strip
+    /// forward to a newer touch sample that was never drawn.
+    rendered_dx: f32,
     /// Set when the finger lifts: the page strip springs to `to`, then the post
     /// switch happens when it has settled.
     settle: Option<SwipeSettle>,
@@ -2201,6 +2205,7 @@ impl Root {
                     active: in_media,
                     dx,
                     dy,
+                    rendered_dx: 0.0,
                     settle: None,
                     settle_gen: settle_id,
                 };
@@ -2260,7 +2265,10 @@ impl Root {
             next.filter(|_| self.state.post_count() > 1)
         };
 
-        let from = dx.clamp(-width, width);
+        // Start the spring from the offset that is actually on screen (the last
+        // drag frame), not from a newer coalesced touch sample. Otherwise the
+        // first settle frame jumps forward at the moment the finger lifts.
+        let from = self.detail_swipe.rendered_dx.clamp(-width, width);
         let to = match target_index {
             Some(_) if dx < 0.0 => -width,
             Some(_) => width,
@@ -2271,9 +2279,10 @@ impl Root {
         if (from - to).abs() < SWIPE_SPRING_EPSILON {
             self.detail_swipe.dx = 0.0;
             self.detail_swipe.dy = 0.0;
+            self.detail_swipe.rendered_dx = 0.0;
             if let Some(target) = target_index {
                 self.land_detail_swipe(target, cx);
-            } else if dx != 0.0 {
+            } else if from != 0.0 {
                 // Only a non-zero offset needs a repaint to return to rest.
                 cx.notify();
             }
@@ -2337,6 +2346,7 @@ impl Root {
         self.detail_swipe.settle = None;
         self.detail_swipe.dx = 0.0;
         self.detail_swipe.dy = 0.0;
+        self.detail_swipe.rendered_dx = 0.0;
         self.detail_swipe.active = false;
         self.detail_settle_timer = None;
         if let Some(target) = settle.target {
@@ -3478,6 +3488,10 @@ impl Root {
             .id("settings-backdrop")
             .absolute()
             .inset_0()
+            // Full-screen blocker: hitboxes behind it (the grid's scroller,
+            // tiles, detail media) are neither hovered nor scrollable. Without
+            // this, touch pans/scrolls reached the grid through the modal.
+            .occlude()
             .flex()
             .items_center()
             .justify_center()
@@ -5672,7 +5686,9 @@ impl Root {
                             .text_color(rgb(0xaaaaaa))
                             .cursor_pointer()
                             .hover(|style| style.bg(rgb(0x333333)))
-                            .child("⌄")
+                            // U+2304 ("⌄") is missing from the Android system
+                            // font fallback; U+00D7 is always available.
+                            .child("×")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.set_sheet_open(false, cx);
                                 cx.stop_propagation();
@@ -5771,6 +5787,9 @@ impl Root {
                     .into_any_element()
             } else {
                 let offset = self.detail_swipe.dx.clamp(-width, width);
+                // Remember what is actually on screen; the release spring
+                // starts from this value, not from a newer touch sample.
+                self.detail_swipe.rendered_dx = offset;
                 strip.left(px(offset - width)).into_any_element()
             };
 
