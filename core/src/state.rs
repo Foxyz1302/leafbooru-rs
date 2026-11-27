@@ -142,9 +142,10 @@ impl AppState {
 
     fn key(&self, id: PostId, variant: MediaVariant, extension: &str) -> String {
         format!(
+            // v5: previews are downscaled before caching (see downscale_media).
             // v4: animated posts now fetch the original file, and a cached
             // v3 static sample would shadow it for the same key.
-            "v4/{}/{}/{}.{}",
+            "v5/{}/{}/{}.{}",
             self.source.id(),
             variant.key_segment(),
             id,
@@ -212,11 +213,21 @@ impl AppState {
         }
         let data = self.source.media_with_progress(id, variant, progress)?;
         let extension = Self::normalized_extension(&data.extension);
+        // Decode-size policy: sampling a 2-4k preview down to a ~250 px tile
+        // without mipmaps is pure texture bandwidth, especially on mobile
+        // GPUs. Re-encode oversized static images once, at cache time.
+        // Full media keeps its native resolution: the detail view will grow a
+        // zoom mode, and it is shown at most one image per page. Only grid
+        // previews (sampled into ~250 px tiles) are re-encoded smaller.
+        let bytes = match variant {
+            MediaVariant::Thumbnail => downscale_media(data.bytes, extension, 512),
+            MediaVariant::Full => data.bytes,
+        };
         let key = self.key(id, variant, extension);
-        let path = self.cache.put(&key, &data.bytes)?;
+        let path = self.cache.put(&key, &bytes)?;
         Ok((
             MediaData {
-                bytes: data.bytes,
+                bytes,
                 extension: extension.to_owned(),
             },
             path,
@@ -341,5 +352,63 @@ impl AppState {
             return Err(CoreError::Source(format!("post {id} is not a video")));
         }
         self.media_file(id, MediaVariant::Full)
+    }
+}
+
+
+/// Shrink oversized static images before they are cached.
+///
+/// Only JPEG and PNG are re-encoded; animated formats (GIF/WebP/AVIF) and
+/// videos are left byte-for-byte intact. Failures return the original bytes,
+/// so this can never lose media.
+fn downscale_media(bytes: Vec<u8>, extension: &str, max_dim: u32) -> Vec<u8> {
+    let is_png = matches!(extension, "png");
+    if !is_png && !matches!(extension, "jpg" | "jpeg") {
+        return bytes;
+    }
+    let Ok(image) = image::load_from_memory(&bytes) else {
+        return bytes;
+    };
+    let (width, height) = (image.width(), image.height());
+    if width <= max_dim && height <= max_dim {
+        return bytes;
+    }
+    let scale = max_dim as f32 / width.max(height) as f32;
+    let new_width = ((width as f32 * scale).round() as u32).max(1);
+    let new_height = ((height as f32 * scale).round() as u32).max(1);
+    let resized = image.resize_exact(new_width, new_height, image::imageops::FilterType::Triangle);
+    let mut out = std::io::Cursor::new(Vec::new());
+    let encoded = if is_png {
+        resized.write_to(&mut out, image::ImageFormat::Png).is_ok()
+    } else {
+        let rgb = resized.to_rgb8();
+        rgb.write_to(&mut out, image::ImageFormat::Jpeg).is_ok()
+    };
+    if encoded { out.into_inner() } else { bytes }
+}
+
+#[cfg(test)]
+mod downscale_tests {
+    use super::downscale_media;
+
+    #[test]
+    fn oversized_png_is_shrunk_and_keeps_aspect() {
+        let image = image::RgbImage::from_fn(1000, 500, |x, y| {
+            image::Rgb([(x % 255) as u8, (y % 255) as u8, 10])
+        });
+        let mut bytes = Vec::new();
+        image
+            .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .expect("encode");
+        let shrunk = downscale_media(bytes, "png", 512);
+        let decoded = image::load_from_memory(&shrunk).expect("decode");
+        assert_eq!(decoded.width(), 512);
+        assert_eq!(decoded.height(), 256);
+    }
+
+    #[test]
+    fn animated_formats_are_never_reencoded() {
+        let bytes = b"GIF89a-not-really".to_vec();
+        assert_eq!(downscale_media(bytes.clone(), "gif", 64), bytes);
     }
 }

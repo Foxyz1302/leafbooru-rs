@@ -1,7 +1,11 @@
 use std::any::Any;
+#[cfg(target_os = "android")]
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write as _;
 use std::path::PathBuf;
+#[cfg(target_os = "android")]
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -88,12 +92,26 @@ struct DetailSwipe {
     /// The current gesture started inside the media area, not on the top chrome
     /// or the details sheet.
     active: bool,
+    /// Visual strip offset. A gesture that grabs a running settle starts from
+    /// the settle's painted offset instead of zero.
     dx: f32,
+    /// Net horizontal movement of the current gesture only. Commit decisions
+    /// use this so the offset grabbed from a settle is not mistaken for a
+    /// swipe; direction reversals therefore work.
+    drag_dx: f32,
     dy: f32,
     /// Offset the strip was actually drawn at on its last drag frame. The
     /// release spring starts here, so lifting the finger never jumps the strip
     /// forward to a newer touch sample that was never drawn.
     rendered_dx: f32,
+    /// Last offset painted by the release spring, written from the spring
+    /// animator each frame. A new gesture during the settle grabs this value
+    /// so it continues exactly where the page is on screen.
+    painted_offset: Rc<Cell<f32>>,
+    /// This gesture started by grabbing a running settle. Only then may the
+    /// "past half a page finishes the transition" release rule apply; a
+    /// fresh gesture keeps the plain 60 px threshold.
+    grabbed: bool,
     /// Set when the finger lifts: the page strip springs to `to`, then the post
     /// switch happens when it has settled.
     settle: Option<SwipeSettle>,
@@ -2214,7 +2232,9 @@ impl Root {
     /// switched only after the spring settles so there is no jump cut.
     /// Finger left (negative dx) goes to the next post, finger right to the
     /// previous one -- the direction a Flutter `PageView` and common gallery
-    /// apps use.
+    /// apps use. A new horizontal gesture during the release spring grabs the
+    /// painted offset and takes over, so rapid swipes and reversals are never
+    /// dropped.
     #[cfg(target_os = "android")]
     fn handle_detail_swipe(
         &mut self,
@@ -2226,13 +2246,6 @@ impl Root {
     ) {
         use gpui::{ScrollDelta, TouchPhase};
 
-        // The release spring owns the strip until it settles. Its window is a
-        // single page transition (~230 ms); further pan samples there are
-        // ignored instead of fighting the animation.
-        if self.detail_swipe.settle.is_some() {
-            return;
-        }
-
         let ScrollDelta::Pixels(delta) = event.delta else {
             return;
         };
@@ -2240,25 +2253,50 @@ impl Root {
         // Strict bottom bound: the sheet handle starts exactly at the sheet's
         // top edge and must keep its own gesture.
         let in_media = start_y >= swipe_top && start_y < swipe_bottom;
+        let dx = delta.x.as_f32();
+        let dy = delta.y.as_f32();
 
         match event.touch_phase {
             TouchPhase::Started => {
-                // A new touch always resets the gesture, including one that
-                // began on the chrome or the sheet (it stays inactive and must
-                // not move the strip). The first pan sample already carries the
-                // distance past touch slop, so the strip starts under the
-                // finger without a jump.
+                if self.detail_swipe.settle.is_some() {
+                    // Overtake the running spring only for a horizontal pan in
+                    // the media area. A vertical pan (or one starting on the
+                    // chrome/sheet) leaves the settle alone.
+                    if !in_media || dx.abs() <= dy.abs() {
+                        return;
+                    }
+                    let start = self.detail_swipe.painted_offset.get();
+                    let settle_id = self.detail_swipe.settle_gen;
+                    // The timer and the spring both stop owning the strip; the
+                    // new drag continues from exactly the painted offset.
+                    self.detail_settle_timer = None;
+                    self.detail_swipe = DetailSwipe {
+                        active: true,
+                        dx: start + dx,
+                        drag_dx: dx,
+                        dy,
+                        rendered_dx: start,
+                        painted_offset: Rc::new(Cell::new(start)),
+                        grabbed: true,
+                        settle: None,
+                        settle_gen: settle_id,
+                    };
+                    cx.notify();
+                    return;
+                }
+                // A new touch with no settle always resets the gesture,
+                // including one that began on the chrome or the sheet (it
+                // stays inactive and must not move the strip).
                 let settle_id = self.detail_swipe.settle_gen;
-                let (dx, dy) = if in_media {
-                    (delta.x.as_f32(), delta.y.as_f32())
-                } else {
-                    (0.0, 0.0)
-                };
+                let (dx, dy) = if in_media { (dx, dy) } else { (0.0, 0.0) };
                 self.detail_swipe = DetailSwipe {
                     active: in_media,
                     dx,
+                    drag_dx: dx,
                     dy,
                     rendered_dx: 0.0,
+                    painted_offset: Rc::new(Cell::new(0.0)),
+                    grabbed: false,
                     settle: None,
                     settle_gen: settle_id,
                 };
@@ -2267,18 +2305,25 @@ impl Root {
                 }
             }
             TouchPhase::Moved => {
-                if !self.detail_swipe.active {
+                // Events belonging to a gesture that did not take over (e.g.
+                // a vertical pan while the spring runs) must not disturb it.
+                if self.detail_swipe.settle.is_some() || !self.detail_swipe.active {
                     return;
                 }
-                let dx = delta.x.as_f32();
-                self.detail_swipe.dy += delta.y.as_f32();
+                self.detail_swipe.dy += dy;
                 // Vertical pans are y-only; do not repaint the root for them.
                 if dx != 0.0 {
                     self.detail_swipe.dx += dx;
+                    self.detail_swipe.drag_dx += dx;
                     cx.notify();
                 }
             }
             TouchPhase::Ended | TouchPhase::Cancelled => {
+                if self.detail_swipe.settle.is_some() {
+                    // A gesture that did not overtake the spring; the settle
+                    // timer owns the end state.
+                    return;
+                }
                 if !self.detail_swipe.active {
                     self.detail_swipe = DetailSwipe {
                         settle_gen: self.detail_swipe.settle_gen,
@@ -2294,8 +2339,9 @@ impl Root {
     /// Turn a released (or cancelled) drag into a spring settle.
     #[cfg(target_os = "android")]
     fn finish_detail_swipe(&mut self, cancelled: bool, width: f32, cx: &mut Context<Self>) {
-        let dx = self.detail_swipe.dx;
+        let drag_dx = self.detail_swipe.drag_dx;
         let dy = self.detail_swipe.dy;
+        let from = self.detail_swipe.rendered_dx.clamp(-width, width);
         self.detail_swipe.active = false;
 
         let Some(from_index) = self.detail else {
@@ -2304,33 +2350,44 @@ impl Root {
             return;
         };
 
-        // A page change needs a horizontal gesture past the threshold, another
-        // post to move to, and a result set with more than one post. A
-        // cancelled gesture always springs back.
-        let target_index = if cancelled || dx.abs() < SWIPE_THRESHOLD || dx.abs() <= dy.abs() {
+        // Direction of the page change:
+        // 1. a real horizontal drag past the threshold decides on its own
+        //    (this also makes a reversal during a settle work);
+        // 2. otherwise, if the strip is past half a page (the page it grabbed
+        //    from a running spring), finish that transition;
+        // 3. otherwise snap back. A cancelled gesture always snaps back.
+        let direction: Option<i8> = if cancelled {
             None
+        } else if drag_dx.abs() >= SWIPE_THRESHOLD && drag_dx.abs() > dy.abs() {
+            Some(if drag_dx < 0.0 { -1 } else { 1 })
+        } else if self.detail_swipe.grabbed && from.abs() >= width * 0.5 {
+            Some(if from < 0.0 { -1 } else { 1 })
         } else {
-            let next = if dx < 0.0 {
+            None
+        };
+        let target_index = direction.and_then(|direction| {
+            if self.state.post_count() <= 1 {
+                return None;
+            }
+            if direction < 0 {
                 (from_index + 1 < self.state.post_count()).then_some(from_index + 1)
             } else {
                 from_index.checked_sub(1)
-            };
-            next.filter(|_| self.state.post_count() > 1)
-        };
+            }
+        });
 
-        // Start the spring from the offset that is actually on screen (the last
-        // drag frame), not from a newer coalesced touch sample. Otherwise the
-        // first settle frame jumps forward at the moment the finger lifts.
-        let from = self.detail_swipe.rendered_dx.clamp(-width, width);
+        // Previous posts slide in from the left (target offset +width), the
+        // next one from the right (-width).
         let to = match target_index {
-            Some(_) if dx < 0.0 => -width,
-            Some(_) => width,
+            Some(target) if target < from_index => width,
+            Some(_) => -width,
             None => 0.0,
         };
         // Already at the destination (a tap-like pan, or a drag past a full
         // page): apply the end state now; there is nothing to animate.
         if (from - to).abs() < SWIPE_SPRING_EPSILON {
             self.detail_swipe.dx = 0.0;
+            self.detail_swipe.drag_dx = 0.0;
             self.detail_swipe.dy = 0.0;
             self.detail_swipe.rendered_dx = 0.0;
             if let Some(target) = target_index {
@@ -2344,6 +2401,9 @@ impl Root {
 
         let settle_id = self.detail_swipe.settle_gen.wrapping_add(1);
         self.detail_swipe.settle_gen = settle_id;
+        // The spring's animator writes every painted offset into this cell;
+        // a new gesture during the settle grabs it.
+        self.detail_swipe.painted_offset = Rc::new(Cell::new(from));
         self.detail_swipe.settle = Some(SwipeSettle {
             settle_id,
             from,
@@ -2398,6 +2458,7 @@ impl Root {
         }
         self.detail_swipe.settle = None;
         self.detail_swipe.dx = 0.0;
+        self.detail_swipe.drag_dx = 0.0;
         self.detail_swipe.dy = 0.0;
         self.detail_swipe.rendered_dx = 0.0;
         self.detail_swipe.active = false;
@@ -3936,7 +3997,7 @@ impl Root {
         let progress_bar = (!detail_mode && (self.searching || self.more_loading))
             .then(|| grid_progress_bar(cx.reduce_motion()));
 
-        let mut root = div()
+        let root = div()
             .id("root")
             .relative()
             .flex()
@@ -5946,8 +6007,10 @@ impl Root {
                 .child(page().child(thumb_page(swipe_next_thumb)));
 
             let media_strip: gpui::AnyElement = if let Some(settle) = self.detail_swipe.settle {
-                // Retargeting is never needed mid-settle; each settle mounts a
-                // fresh spring id and starts exactly at the released offset.
+                // A fresh spring id per settle, starting exactly at the
+                // released (or grabbed) offset. The animator records every
+                // painted offset so a new gesture can take over from it.
+                let painted = self.detail_swipe.painted_offset.clone();
                 strip
                     .with_spring(
                         format!("detail-swipe-{}", settle.settle_id),
@@ -5955,7 +6018,10 @@ impl Root {
                             .to(settle.to)
                             .from(settle.from)
                             .with_epsilon(SWIPE_SPRING_EPSILON),
-                        move |element, offset| element.left(px(offset - width)),
+                        move |element, offset| {
+                            painted.set(offset);
+                            element.left(px(offset - width))
+                        },
                     )
                     .into_any_element()
             } else {
@@ -6014,13 +6080,21 @@ impl Root {
                 .into_any_element()
         };
 
-        div()
+        let detail = div()
             .id("detail")
+            // Full-window blocker. The grid is not rendered in detail mode,
+            // but stale hitboxes/listeners from the previous frame must not
+            // receive vertical pans either; descendants (top chrome, media
+            // click layer, details sheet scroller) stay in front of this box.
+            .occlude()
             .relative()
             .w(px(width))
             .h(px(height))
-            .overflow_hidden()
-            .bg(rgb(0x000000))
+            .overflow_hidden();
+        // Android: the detail background comes from the swapchain clear.
+        #[cfg(not(target_os = "android"))]
+        let detail = detail.bg(rgb(0x000000));
+        detail
             .child(media_area)
             .children(top_chrome)
             .child(sheet)
@@ -6611,7 +6685,9 @@ impl Render for Root {
         let available = window.viewport_size();
         let (top, bottom, left, right) = window_safe_area(window);
         // Paint the insets with the page's own background so the status bar
-        // does not sit on a black band above the app.
+        // does not sit on a black band above the app. Android folds this into
+        // the renderer's clear colour instead (see the top of this fn).
+        #[cfg(not(target_os = "android"))]
         let background = if self.page == Page::Detail {
             rgb(0x000000)
         } else {

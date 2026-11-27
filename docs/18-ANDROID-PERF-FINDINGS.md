@@ -58,3 +58,19 @@ The clear colour now matches the real page background (`0x141414` grid, black
 detail). Remaining GPU 7.1 ms is mostly image tiles (2.54 Mpx of texture
 sampling, no mips); that is the next headroom item if 120 fps drops with 4K
 previews or on weaker GPUs.
+
+## Detail view / PageView
+
+Detail had its own full-screen black quad (`div#detail .bg`). Folding it into
+the clear (detail clear is already black) plus the agent's interruptible-swipe
+and detail-input-occlusion work:
+
+| Phone, detail while paging | GPU | present | shaded |
+|---|---|---|---|
+| before | 13.3–43 ms | 11.6 ms | 5.4–7.9 Mpx |
+| after | **4.7–7.4 ms** | **0.9–3.0 ms** | 1.7–3.0 Mpx |
+
+Grid previews are also re-encoded at cache time to max 512 px (v5 cache key);
+full media stays native resolution because detail will gain zoom. The grid GPU
+time did not change from preview downscaling (7.1 → 7.2 ms), so the remaining
+grid cost is per-pixel shading, not texture bandwidth.
