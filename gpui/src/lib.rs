@@ -43,6 +43,28 @@ const THUMB_WORKERS: usize = 4;
 const TOAST_LIFETIME: Duration = Duration::from_millis(3000);
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 
+gpui::actions!(leafbooru, [Back]);
+
+/// Safe-area insets in logical pixels. GPUI reports the Android status-bar /
+/// keyboard insets on the window; desktop keeps the historical zero padding.
+fn window_safe_area(window: &Window) -> (f32, f32, f32, f32) {
+    #[cfg(target_os = "android")]
+    {
+        let insets = window.insets().effective();
+        (
+            insets.top.as_f32(),
+            insets.bottom.as_f32(),
+            insets.left.as_f32(),
+            insets.right.as_f32(),
+        )
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = window;
+        (0.0, 0.0, 0.0, 0.0)
+    }
+}
+
 /// Android portrait detail navigation: horizontal pan distance (logical px)
 /// that commits one page change. A PageView-style swipe on a ~508 px wide
 /// screen is deliberate by 60 px, and the portable touch recognizer already
@@ -1329,6 +1351,11 @@ pub struct Root {
     query: gpui::Entity<EditableTextState>,
     user: gpui::Entity<EditableTextState>,
     key: TextField,
+    /// Focus target for the root view. Escape/Android Back is delivered only
+    /// along the focus path; with no text field or tile focused, nothing was
+    /// reachable. The shell focuses this whenever a Back-closable overlay or
+    /// the detail page becomes active.
+    back_focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
     page: Page,
     detail: Option<usize>,
@@ -1576,6 +1603,7 @@ impl Root {
             });
         }
         drop(thumb_res_tx);
+        let back_focus = cx.focus_handle();
         let mut root = Self {
             state,
             source_choice,
@@ -1584,6 +1612,7 @@ impl Root {
             query,
             user,
             key,
+            back_focus,
             paste,
             paste_hint: None,
             last_parsed_paste: String::new(),
@@ -1674,6 +1703,24 @@ impl Root {
             search_timer: None,
             searching: false,
         };
+        // Escape is bound to the Back action. The root element's `on_action`
+        // covers the focused case, but with no focus GPUI dispatches actions
+        // only from the root node (the root element is its child), so this
+        // global listener is the no-focus fallback. Action dispatch stops
+        // propagation before global listeners run, so a press handled by the
+        // element cannot also be handled here.
+        let weak_view = cx.weak_entity();
+        App::on_action(cx, move |_: &Back, cx: &mut App| {
+            let Some(window) = cx.active_window() else {
+                return;
+            };
+            let weak_view = weak_view.clone();
+            cx.defer(move |cx| {
+                let _ = cx.update_window(window, move |_, window, cx| {
+                    let _ = weak_view.update(cx, |root, cx| root.handle_back(window, cx));
+                });
+            });
+        });
         root.maybe_restore_auth(cx);
         if root.settings.perf_hud {
             root.start_perf_timer(cx);
@@ -2950,7 +2997,7 @@ impl Root {
     }
 
     /// Top-center transient feedback, painted above the body and the modal.
-    fn toast_banner(&self) -> Option<gpui::AnyElement> {
+    fn toast_banner(&self, top_offset: f32) -> Option<gpui::AnyElement> {
         let toast = self.toast.as_ref()?;
         let (background, border, text) = match toast.kind {
             ToastKind::Success => (rgb(0x173b25), rgb(0x22c55e), rgb(0xd1fae5)),
@@ -2986,7 +3033,7 @@ impl Root {
             div()
                 .id("toast")
                 .absolute()
-                .top(px(64.0))
+                .top(px(64.0 + top_offset))
                 .left_0()
                 .right_0()
                 .flex()
@@ -3003,8 +3050,14 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let card_width = (viewport_width - 32.0).min(560.0).max(160.0);
-        let card_max_height = (viewport_height * 0.8).max(200.0);
+        // The modal is mounted outside the safe-area padding so its scrim can
+        // cover the status-bar band. The card re-applies the same insets here,
+        // so it stays centred inside the safe area and above the keyboard.
+        let (top, bottom, left, right) = window_safe_area(window);
+        let usable_width = (viewport_width - left - right).max(160.0);
+        let usable_height = (viewport_height - top - bottom).max(160.0);
+        let card_width = (usable_width - 32.0).min(560.0).max(160.0);
+        let card_max_height = (usable_height * 0.8).max(200.0);
 
         let header = div()
             .flex_none()
@@ -3495,6 +3548,12 @@ impl Root {
             .flex()
             .items_center()
             .justify_center()
+            // Position the card inside the safe area while the scrim's own
+            // background still covers the full window.
+            .pt(px(top))
+            .pb(px(bottom))
+            .pl(px(left))
+            .pr(px(right))
             .bg(rgba(0x0000008c))
             .on_click(cx.listener(|this, _, window, cx| {
                 this.close_settings(window, cx);
@@ -3735,9 +3794,12 @@ impl Root {
                             })
                             .active(|style| style.opacity(0.85))
                             .child(text)
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.settings_open = true;
                                 this.settings_gen = this.settings_gen.wrapping_add(1);
+                                // Back must work while the modal is open even
+                                // though it has no focused text field yet.
+                                window.focus(&this.back_focus, cx);
                                 cx.notify();
                             }))
                     })
@@ -3761,6 +3823,8 @@ impl Root {
                                     this.settings_gen = this.settings_gen.wrapping_add(1);
                                     this.settings_scroll
                                         .set_offset(gpui::point(px(0.0), px(0.0)));
+                                    // Keep Back reachable with the modal open.
+                                    window.focus(&this.back_focus, cx);
                                     cx.notify();
                                 }
                             })),
@@ -3844,30 +3908,18 @@ impl Root {
             )
         };
 
-        let settings = if self.settings_open {
-            self.settings_modal(
-                available.width.as_f32(),
-                available.height.as_f32(),
-                window,
-                cx,
-            )
-        } else {
-            div().id("settings-hidden").into_any_element()
-        };
-
         let body = if detail_mode {
             self.detail_view(window_width, window_height, cx)
         } else {
             self.grid_view(width, viewport_height, window, cx)
         };
         // Invisible 4-6 px hit strips along the client-decorated edges. They sit
-        // above the body but below the settings modal and toast so clicking a
-        // modal control near the window border still reaches the modal.
+        // above the body but below window-level overlays (settings/toast) so
+        // clicking a modal control near the window border still reaches it.
         #[cfg(target_os = "linux")]
         let resize_edges = resize_edge_zones(window);
         #[cfg(not(target_os = "linux"))]
         let resize_edges: Option<gpui::AnyElement> = None;
-        let toast = self.toast_banner();
         let progress_bar = (!detail_mode && (self.searching || self.more_loading))
             .then(|| grid_progress_bar(cx.reduce_motion()));
 
@@ -3883,10 +3935,18 @@ impl Root {
                 rgb(0x141414)
             })
             .text_color(rgb(0xdddddd))
+            // Keep a real focus target on the root so Escape/Back and the
+            // Back action are on the focus dispatch path when no field is
+            // focused.
+            .track_focus(&self.back_focus)
             .on_key_down(cx.listener(Self::handle_key_down))
+            // Escape/Back also runs as a real action so it fires when the
+            // root key listener is not on the focus dispatch path. The global
+            // fallback in `Root::new` covers the no-focus case.
+            .on_action(cx.listener(Self::handle_back_action))
             // Enter must win over the text input's own handler (the Android
-            // IME consumes it before the bubble phase). Escape/Back still goes
-            // through the bubble handler unchanged.
+            // IME consumes it before the bubble phase). Escape/Back is handled
+            // by the shared `handle_back` path above.
             .capture_key_down(cx.listener(Self::handle_capture_key_down));
 
         if detail_mode {
@@ -3904,7 +3964,7 @@ impl Root {
         if let Some(edges) = resize_edges {
             root = root.child(edges);
         }
-        root.child(settings).children(toast).into_any_element()
+        root.into_any_element()
     }
 
     /// Capture-phase Enter submit for the grid search box.
@@ -3937,6 +3997,42 @@ impl Root {
         }
     }
 
+    /// Escape/Android Back, shared by the key listener and the `Back` action.
+    ///
+    /// Settings first, then the detail sheet, then leaving the detail page.
+    /// This is the single implementation so the action path and the plain key
+    /// path can never drift; each key press reaches exactly one of them
+    /// (actions stop key propagation when they are handled).
+    fn handle_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_open {
+            self.close_settings(window, cx);
+        } else if self.page == Page::Detail {
+            // First Back dismisses the open details sheet; a second one leaves
+            // the detail page. Keep the root focused after either so the next
+            // Back still has a dispatch target.
+            if self.sheet_open
+                || self
+                    .sheet_visible_until
+                    .is_some_and(|until| Instant::now() < until)
+            {
+                self.set_sheet_open(false, cx);
+            } else {
+                self.close_detail(cx);
+            }
+            window.focus(&self.back_focus, cx);
+        }
+    }
+
+    /// Window-action handler for the `Back` action bound to Escape.
+    fn handle_back_action(
+        &mut self,
+        _: &Back,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.handle_back(window, cx);
+    }
+
     /// Keyboard navigation shared by the grid and the fullscreen detail page.
     fn handle_key_down(
         &mut self,
@@ -3945,28 +4041,14 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let key = event.keystroke.key.as_str();
-        if key == "escape" && self.settings_open {
-            self.close_settings(window, cx);
+        if key == "escape" {
+            self.handle_back(window, cx);
             return;
         }
         if self.page == Page::Detail {
             // The detail page is fullscreen and renders no text fields (the
             // grid search box is gone), so navigation keys are unambiguous.
             match key {
-                "escape" => {
-                    // First Esc dismisses the open details sheet; a second
-                    // one leaves the detail page.
-                    if self.sheet_open
-                        || self
-                            .sheet_visible_until
-                            .is_some_and(|until| Instant::now() < until)
-                    {
-                        self.set_sheet_open(false, cx);
-                    } else {
-                        self.close_detail(cx);
-                    }
-                    return;
-                }
                 "d" => {
                     let open = self.sheet_open;
                     self.set_sheet_open(!open, cx);
@@ -3976,6 +4058,7 @@ impl Root {
                     if let Some(index) = self.detail {
                         if index > 0 {
                             self.select_detail(index - 1, cx);
+                            window.focus(&self.back_focus, cx);
                         }
                     }
                     return;
@@ -3984,6 +4067,7 @@ impl Root {
                     if let Some(index) = self.detail {
                         if index + 1 < self.state.post_count() {
                             self.select_detail(index + 1, cx);
+                            window.focus(&self.back_focus, cx);
                         }
                     }
                     return;
@@ -4303,9 +4387,13 @@ impl Root {
                                 .absolute()
                                 .inset_0()
                                 .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, window, cx| {
                                     this.select_detail(index, cx);
                                     this.page = Page::Detail;
+                                    // The tile click moved input off the grid;
+                                    // keep the root focus target so Back and
+                                    // the detail navigation keys work.
+                                    window.focus(&this.back_focus, cx);
                                     cx.notify();
                                 })),
                         )
@@ -4358,12 +4446,14 @@ impl Root {
             footer = footer
                 .cursor_pointer()
                 .hover(|style| style.text_color(rgb(0xdddddd)))
-                .on_click(cx.listener(|this, _, _, cx| {
+                .on_click(cx.listener(|this, _, window, cx| {
                     if this.guest_capped {
                         this.settings_open = true;
                         this.settings_gen = this.settings_gen.wrapping_add(1);
                         this.settings_scroll
                             .set_offset(gpui::point(px(0.0), px(0.0)));
+                        // Keep Back reachable with the modal open.
+                        window.focus(&this.back_focus, cx);
                     } else {
                         this.more_error = None;
                         this.request_more(cx);
@@ -5527,8 +5617,9 @@ impl Root {
                 .transitions(|transitions| transitions.bg(millis(120)))
                 .active(|style| style.opacity(0.85))
                 .child("← Back")
-                .on_click(cx.listener(|this, _, _, cx| {
+                .on_click(cx.listener(|this, _, window, cx| {
                     this.close_detail(cx);
+                    window.focus(&this.back_focus, cx);
                 }))
                 .into_any_element();
             let prev = div()
@@ -5542,9 +5633,10 @@ impl Root {
                 .transitions(|transitions| transitions.bg(millis(120)))
                 .active(|style| style.opacity(0.85))
                 .child("← Prev")
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
                     if index > 0 {
                         this.select_detail(index - 1, cx);
+                        window.focus(&this.back_focus, cx);
                     }
                 }))
                 .into_any_element();
@@ -5559,8 +5651,9 @@ impl Root {
                 .transitions(|transitions| transitions.bg(millis(120)))
                 .active(|style| style.opacity(0.85))
                 .child("Next →")
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
                     this.select_detail(index + 1, cx);
+                    window.focus(&this.back_focus, cx);
                 }))
                 .into_any_element();
             let counter = div()
@@ -6061,6 +6154,8 @@ impl Root {
         // Remove focus from the now-hidden account fields so typing cannot
         // reach the masked key field while the modal is closed.
         window.blur(cx);
+        // ...but keep a focus target so Escape/Back still reaches the root.
+        window.focus(&self.back_focus, cx);
         cx.notify();
     }
 
@@ -6455,38 +6550,54 @@ impl EntityInputHandler for Root {
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        #[cfg(target_os = "android")]
-        {
-            // Real platform insets (safe area + keyboard); GPUI updates the
-            // window when Android reports a change.
-            let insets = window.insets().effective();
-            let (top, bottom, left, right) = (
-                insets.top.as_f32(),
-                insets.bottom.as_f32(),
-                insets.left.as_f32(),
-                insets.right.as_f32(),
-            );
-            // Paint the insets with the page's own background so the status
-            // bar does not sit on a black band above the app.
-            let background = if self.page == Page::Detail {
-                rgb(0x000000)
-            } else {
-                rgb(0x181818)
-            };
-            div()
-                .size_full()
-                .bg(background)
-                .pt(px(top))
-                .pb(px(bottom))
-                .pl(px(left))
-                .pr(px(right))
-                .child(self.render_root(window, cx))
-                .into_any_element()
-        }
-        #[cfg(not(target_os = "android"))]
-        {
-            self.render_root(window, cx)
-        }
+        let available = window.viewport_size();
+        let (top, bottom, left, right) = window_safe_area(window);
+        // Paint the insets with the page's own background so the status bar
+        // does not sit on a black band above the app.
+        let background = if self.page == Page::Detail {
+            rgb(0x000000)
+        } else {
+            rgb(0x181818)
+        };
+
+        // Content stays inside the safe area. Full-window overlays (the
+        // settings scrim) are siblings of this padded layer so they can cover
+        // the status-bar band; the settings card re-applies the same insets
+        // inside its scrim.
+        let content = div()
+            .size_full()
+            .pt(px(top))
+            .pb(px(bottom))
+            .pl(px(left))
+            .pr(px(right))
+            .child(self.render_root(window, cx));
+
+        let settings = if self.settings_open {
+            self.settings_modal(
+                available.width.as_f32(),
+                available.height.as_f32(),
+                window,
+                cx,
+            )
+        } else {
+            div().id("settings-hidden").into_any_element()
+        };
+        // The toast is window-level too; adding the top inset keeps it at the
+        // same visual height it had inside the padded content.
+        let toast = self.toast_banner(top);
+
+        div()
+            .relative()
+            .size_full()
+            .bg(background)
+            // The settings card and toast are now siblings of `render_root`,
+            // so keep the root's text colour for the text they don't colour
+            // themselves.
+            .text_color(rgb(0xdddddd))
+            .child(content)
+            .child(settings)
+            .children(toast)
+            .into_any_element()
     }
 }
 
@@ -6692,6 +6803,8 @@ pub fn open_shell(cx: &mut App) -> gpui::Entity<Root> {
     // Hosts that do not run `run_desktop` still need the editor key bindings
     // for the search and credential fields.
     cx.bind_keys(default_bindings().as_keybindings(Some(DEFAULT_INPUT_CONTEXT)));
+    // Escape/Android Back is an action so it also works with no focus.
+    cx.bind_keys([gpui::KeyBinding::new("escape", Back, None)]);
     cx.new(Root::new)
 }
 
@@ -6706,6 +6819,7 @@ pub fn run_desktop() {
     application
         .run(|cx: &mut App| {
             cx.bind_keys(default_bindings().as_keybindings(Some(DEFAULT_INPUT_CONTEXT)));
+            cx.bind_keys([gpui::KeyBinding::new("escape", Back, None)]);
             #[allow(unused_mut)]
             let mut options = WindowOptions::default();
             // Linux compositors support client-side decorations; draw the

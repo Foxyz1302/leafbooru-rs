@@ -5532,6 +5532,7 @@ dependencies = [
  "gpui_ce_wgpu",
  "image",
  "leafbooru-core",
+ "log",
  "mpv-engine",
  "pollster 0.4.0",
  "wgpu 29.0.4",
