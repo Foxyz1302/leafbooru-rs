@@ -25,6 +25,7 @@ Start here. These files compress the full context, decisions and research so a n
 21. `19-PAGEVIEW-AND-INPUT-RESEARCH.md` — PageView physics (Flutter source), gpui input mapping, fling-leak root cause, 4K sampling.
 22. `20-ZOOM-RESEARCH.md` — zoom behaviour spec from leaf_widgets and gpui-ce implementation plan.
 23. `21-MPV-ANDROID-EXPERIMENT.md` — libmpv arm64 builds/licenses, render_sw probe, mpv-engine Android status, AHB plan.
+24. `22-MEMORY-AND-CACHE.md` — the tmpfs media cache that became 5.5 GiB of zram, the swap-accounting explanation, and the cache-dir/eviction fix.
 
 ## One-paragraph summary
 

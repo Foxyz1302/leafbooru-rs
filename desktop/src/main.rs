@@ -90,7 +90,8 @@ struct App {
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let root = std::env::temp_dir().join("leafbooru-rs-cache");
+        // Same policy as the GPUI shell: file-backed XDG cache, never tmpfs.
+        let root = leafbooru_core::media_cache_dir();
         let source = Arc::new(FixtureSource::new(180).discover_video_path());
         let mut state = AppState::new(source, DiskCache::new(root).expect("cache dir"));
         let initial = state.search("synthetic").err().map(|e| e.to_string());

@@ -102,6 +102,31 @@ pub fn config_path() -> PathBuf {
     base.join("leafbooru").join("config.json")
 }
 
+/// Directory for downloadable media and thumbnails.
+///
+/// `LEAFBOORU_CACHE_DIR` overrides it (the Android host points this at the
+/// app's private cache directory). Desktop defaults to
+/// `$XDG_CACHE_HOME/leafbooru/media` and **must not** fall back to
+/// `temp_dir()`: on most Linux desktops `/tmp` is a tmpfs whose pages the
+/// kernel swaps into zram, so a multi-gigabyte video cache silently becomes
+/// resident RAM. See `docs/22-MEMORY-AND-CACHE.md`.
+pub fn media_cache_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("LEAFBOORU_CACHE_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        return dir;
+    }
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache"))
+        })
+        .unwrap_or_else(|| PathBuf::from(".cache"));
+    base.join("leafbooru").join("media")
+}
+
 pub fn load_settings() -> StoredSettings {
     load_settings_from(&config_path())
 }
