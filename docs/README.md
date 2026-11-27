@@ -15,6 +15,7 @@ Start here. These files compress the full context, decisions and research so a n
 11. `09-ANDROID-VIABILITY.md` — Android research: gpui-ce 0.3 constraints, stack comparison, mpv-engine fork options, recommended Compose+core path and kill criteria.
 12. `10-GPUI-ECOSYSTEM.md` — what real GPUI projects do for spinners, virtualized grids, text cost, media and profiling.
 13. `11-EGUI-YTM.md` — ytm-rs/egui polish findings and why egui Android still fails IME/video gates.
+14. `12-HANDOFF-2026-11-27.md` — current desktop state, today’s discoveries, and the Android gpui-mobile spike plan (start here after compaction).
 
 ## One-paragraph summary
 
