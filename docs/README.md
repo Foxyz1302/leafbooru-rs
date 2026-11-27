@@ -14,6 +14,7 @@ Start here. These files compress the full context, decisions and research so a n
 10. `08-ANIMATION-AUDIT.md` — gpui-ce motion API, what is animated, what must not be, and the reduce-motion policy.
 11. `09-ANDROID-VIABILITY.md` — Android research: gpui-ce 0.3 constraints, stack comparison, mpv-engine fork options, recommended Compose+core path and kill criteria.
 12. `10-GPUI-ECOSYSTEM.md` — what real GPUI projects do for spinners, virtualized grids, text cost, media and profiling.
+13. `11-EGUI-YTM.md` — ytm-rs/egui polish findings and why egui Android still fails IME/video gates.
 
 ## One-paragraph summary
 
