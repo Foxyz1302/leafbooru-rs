@@ -17,6 +17,14 @@ Start here. These files compress the full context, decisions and research so a n
 13. `11-EGUI-YTM.md` — ytm-rs/egui polish findings and why egui Android still fails IME/video gates.
 14. `12-HANDOFF-2026-11-27.md` — current desktop state, today’s discoveries, and the Android gpui-mobile spike plan (start here after compaction).
 15. `13-ANDROID-SPIKE-START.md` — verified Android starting point: installed toolchain, gpui_ce_mobile 0.3.0 facts, the exact gpui_ce_wgpu texture-surface patch, host scaffolding and gates.
+16. `14-ANDROID-FPS-RESEARCH.md` — first-round frame-pacing investigation (host refresh rate, vsync depth, wgpu 29 fence).
+17. `15-ANDROID-FPS-ROUND2.md` — present-path analysis: pacesetter 120 Hz, free-running frame cost, MIUI overrides, tools/experiments.
+18. `16-ADRENO-PRESENT-RESEARCH.md` — swapchain/present research that led to the shading/overdraw work.
+19. `17-IMPELLER-SKIA-VULKAN.md` — Impeller/Skia frame structure vs gpui_ce_wgpu; opacity layers, upload strategy, ranked fixes.
+20. `18-ANDROID-PERF-FINDINGS.md` — measured wins on the phone: clear-colour folds, 120 fps grid/detail, counters.
+21. `19-PAGEVIEW-AND-INPUT-RESEARCH.md` — PageView physics (Flutter source), gpui input mapping, fling-leak root cause, 4K sampling.
+22. `20-ZOOM-RESEARCH.md` — zoom behaviour spec from leaf_widgets and gpui-ce implementation plan.
+23. `21-MPV-ANDROID-EXPERIMENT.md` — libmpv arm64 builds/licenses, render_sw probe, mpv-engine Android status, AHB plan.
 
 ## One-paragraph summary
 
