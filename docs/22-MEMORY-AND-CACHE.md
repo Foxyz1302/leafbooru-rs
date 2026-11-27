@@ -32,7 +32,7 @@ Measured accounting at the time:
 | zram original size | 11.69 GiB |
 | zram memory used (RAM) | **7.38 GiB** |
 | zram `mem_limit` | 0 (unlimited) |
-| zram `mem_used_max` | 9.10 GiB |
+| zram `mem_used_max` | 8.48 GiB |
 | sum of process `VmSwap` | 6.10 GiB |
 | `/tmp/leafbooru-gpui-cache` | 5.60 GiB |
 
@@ -58,7 +58,7 @@ Two CachyOS defaults made this worse:
   dropping page cache.
 - `zram-generator` was configured with `zram-size = 16007` and no
   `zram-resident-limit`, so zram had **no cap on resident RAM**. It had
-  already grown to 9.1 GiB of RAM once.
+  already grown to 8.5 GiB of RAM once.
 
 The kernel never proactively swaps pages back in, so the cache stayed in
 zram until the files were deleted. When zram's RAM cost pushed the machine
