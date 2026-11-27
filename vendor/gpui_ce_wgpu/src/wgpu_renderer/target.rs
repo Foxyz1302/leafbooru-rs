@@ -23,10 +23,17 @@ impl RenderTarget {
         let (format, transparent_alpha_mode, opaque_alpha_mode, present_mode) =
             if let Some(surface) = surface {
                 let capabilities = surface.get_capabilities(adapter);
-                let format = [
+                // Android's native buffer format is RGBA_8888 (often UBWC);
+                // Impeller's KHR swapchain uses RGBA too. Prefer it there in
+                // case BGRA takes a slow conversion/compression path on the
+                // vendor driver.
+                // Android's samples and NDK guidance prefer BGRA for the
+                // swapchain; test it against RGBA with the phase log.
+                let preferred_formats = [
                     wgpu::TextureFormat::Bgra8Unorm,
                     wgpu::TextureFormat::Rgba8Unorm,
-                ]
+                ];
+                let format = preferred_formats
                 .into_iter()
                 .find(|format| capabilities.formats.contains(format))
                 .or_else(|| {
@@ -75,9 +82,11 @@ impl RenderTarget {
                 );
                 if cfg!(target_os = "android") {
                     log::info!(
-                        "surface: present mode {:?} (offered: {:?})",
+                        "surface: format {:?} present mode {:?} (offered: {:?}, formats: {:?})",
+                        format,
                         present_mode,
-                        capabilities.present_modes
+                        capabilities.present_modes,
+                        capabilities.formats
                     );
                 }
                 (format, transparent, opaque, present_mode)
