@@ -172,6 +172,8 @@ impl WgpuRenderer {
         if !self.target.is_configured() {
             return false;
         }
+        #[cfg(target_os = "android")]
+        let phase_start = std::time::Instant::now();
         let frame = match self
             .resources()
             .surface
@@ -200,10 +202,14 @@ impl WgpuRenderer {
                 return false;
             }
         };
+        #[cfg(target_os = "android")]
+        let phase_acquired = std::time::Instant::now();
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
         let rendered = self.render_to_view(scene, &view);
+        #[cfg(target_os = "android")]
+        let phase_rendered = std::time::Instant::now();
         if rendered {
             frame.present();
         } else {
@@ -214,6 +220,8 @@ impl WgpuRenderer {
             drop(frame);
             self.reconfigure_surface();
         }
+        #[cfg(target_os = "android")]
+        log_draw_phases(scene, phase_start, phase_acquired, phase_rendered);
         rendered
     }
 
@@ -612,4 +620,54 @@ mod tests {
         }
         Ok(())
     }
+}
+
+/// Diagnostic: accumulate per-frame acquire/render/present wall time on
+/// Android and log one line every two seconds (docs/15 E4).
+#[cfg(target_os = "android")]
+fn log_draw_phases(
+    scene: &Scene,
+    start: std::time::Instant,
+    acquired: std::time::Instant,
+    rendered: std::time::Instant,
+) {
+    use std::cell::{Cell, RefCell};
+    use std::time::Duration;
+    thread_local! {
+        static ACC: RefCell<(u32, Duration, Duration, Duration)> =
+            const { RefCell::new((0, Duration::ZERO, Duration::ZERO, Duration::ZERO)) };
+        static SINCE: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+    }
+    let now = std::time::Instant::now();
+    let _ = scene;
+    ACC.with(|acc| {
+        let mut acc = acc.borrow_mut();
+        acc.0 += 1;
+        acc.1 += acquired - start;
+        acc.2 += rendered - acquired;
+        acc.3 += now - rendered;
+        let first = SINCE.with(|since| {
+            if since.get().is_none() {
+                since.set(Some(now));
+                true
+            } else {
+                false
+            }
+        });
+        if !first {
+            let elapsed = SINCE.with(|since| since.get().map(|t| now - t).unwrap_or_default());
+            if elapsed >= Duration::from_secs(2) {
+                let n = acc.0.max(1) as f64;
+                log::info!(
+                    "draw phases: frames={} acquire={:.1}ms render={:.1}ms present={:.1}ms",
+                    acc.0,
+                    acc.1.as_secs_f64() * 1000.0 / n,
+                    acc.2.as_secs_f64() * 1000.0 / n,
+                    acc.3.as_secs_f64() * 1000.0 / n
+                );
+                *acc = (0, Duration::ZERO, Duration::ZERO, Duration::ZERO);
+                SINCE.with(|since| since.set(Some(now)));
+            }
+        }
+    });
 }
