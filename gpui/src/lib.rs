@@ -688,6 +688,7 @@ fn detail_loading_view(
     pending_label: &'static str,
     preview_path: Option<PathBuf>,
     progress: Option<(u64, Option<u64>)>,
+    preview_opacity: f32,
     spinner_id: &'static str,
 ) -> gpui::AnyElement {
     let mut view = div()
@@ -706,7 +707,7 @@ fn detail_loading_view(
                 .inset_0()
                 .size_full()
                 .object_fit(ObjectFit::Contain)
-                .opacity(0.4),
+                .opacity(preview_opacity),
         );
     }
     match progress {
@@ -1349,6 +1350,11 @@ pub struct Root {
     /// Android-only horizontal swipe state over the detail media.
     #[cfg(target_os = "android")]
     detail_swipe: DetailSwipe,
+    /// Post a swipe just landed on. Its media skips the 200 ms fade and its
+    /// loading preview stays at full brightness, so the page switch matches
+    /// the neighbour page that was already on screen (no black flash).
+    #[cfg(target_os = "android")]
+    detail_swipe_landed: Option<PostId>,
     /// Runs until the swipe's release spring has settled, then commits or resets.
     #[cfg(target_os = "android")]
     detail_settle_timer: Option<Task<()>>,
@@ -1617,6 +1623,8 @@ impl Root {
             detail_scroll: ScrollHandle::new(),
             #[cfg(target_os = "android")]
             detail_swipe: DetailSwipe::default(),
+            #[cfg(target_os = "android")]
+            detail_swipe_landed: None,
             #[cfg(target_os = "android")]
             detail_settle_timer: None,
             scroll: ScrollHandle::new(),
@@ -2264,8 +2272,9 @@ impl Root {
             self.detail_swipe.dx = 0.0;
             self.detail_swipe.dy = 0.0;
             if let Some(target) = target_index {
-                self.select_detail(target, cx);
-            } else {
+                self.land_detail_swipe(target, cx);
+            } else if dx != 0.0 {
+                // Only a non-zero offset needs a repaint to return to rest.
                 cx.notify();
             }
             return;
@@ -2296,9 +2305,10 @@ impl Root {
             to,
             SWIPE_SPRING_EPSILON,
         );
-        // Slack: the spring clock starts on the next paint, while this timer
-        // starts now, and frames can be ~20 ms apart on the phone.
-        let delay = settle.min(Duration::from_millis(600)) + Duration::from_millis(64);
+        // Small slack: the spring clock starts on the next paint, while this
+        // timer starts now. Too much slack leaves the page sitting at its end
+        // state (an idle-looking pause) before the switch.
+        let delay = settle.min(Duration::from_millis(600)) + Duration::from_millis(32);
         self.detail_settle_timer = Some(cx.spawn(
             async move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 cx.background_executor().timer(delay).await;
@@ -2319,8 +2329,9 @@ impl Root {
         }
         // Another path changed the post while the strip was springing.
         if self.page != Page::Detail || self.detail != Some(settle.from_index) {
+            // That path already scheduled its own repaint; only drop the stale
+            // settle state. An extra notify here would rebuild the root again.
             self.reset_detail_swipe();
-            cx.notify();
             return;
         }
         self.detail_swipe.settle = None;
@@ -2329,10 +2340,24 @@ impl Root {
         self.detail_swipe.active = false;
         self.detail_settle_timer = None;
         if let Some(target) = settle.target {
-            self.select_detail(target, cx);
-        } else {
-            cx.notify();
+            // `select_detail` notifies once; the strip's already-rendered end
+            // state is the target page at x = 0, so the switch below is not a
+            // positional jump.
+            self.land_detail_swipe(target, cx);
         }
+        // Snap-back: the spring's last frame already rendered the strip at
+        // rest. Dropping the settled state is not a visual change, so it must
+        // not request another rebuild.
+    }
+
+    /// Switch to the post a swipe landed on, and mark it so its media does not
+    /// fade in from black after the switch.
+    #[cfg(target_os = "android")]
+    fn land_detail_swipe(&mut self, target: usize, cx: &mut Context<Self>) {
+        let landed_id = self.state.posts().get(target).map(|post| post.id);
+        self.select_detail(target, cx);
+        // `select_detail` resets the swipe state, so set this afterwards.
+        self.detail_swipe_landed = landed_id;
     }
 
     /// Drop any in-flight swipe and its release timer.
@@ -2345,6 +2370,7 @@ impl Root {
             settle_gen,
             ..DetailSwipe::default()
         };
+        self.detail_swipe_landed = None;
         self.detail_settle_timer = None;
     }
 
@@ -4542,6 +4568,13 @@ impl Root {
             self.page = Page::Grid;
             return div().id("detail-empty").into_any_element();
         };
+        // A swipe shows the neighbour page (its cached thumbnail) before the
+        // switch. Keep that appearance across the switch: the loading preview
+        // stays at full brightness and the full media skips its black fade-in.
+        #[cfg(target_os = "android")]
+        let swipe_landed = self.detail_swipe_landed == Some(post.id);
+        #[cfg(not(target_os = "android"))]
+        let swipe_landed = false;
         self.ensure_detail_media(&post, cx);
         // Start the player once its input is known: a streamed URL first,
         // otherwise the fully downloaded file. A recorded error wins so a
@@ -4670,6 +4703,7 @@ impl Root {
                         pending_label,
                         loading_preview.clone(),
                         loading_progress,
+                        0.4,
                         "spinner-detail-video",
                     )
                 }
@@ -4681,7 +4715,7 @@ impl Root {
         {
             let path = path.clone();
             let post_id = post.source_id.clone();
-            div()
+            let still = div()
                 .id("still")
                 .size_full()
                 .flex()
@@ -4713,18 +4747,26 @@ impl Root {
                                 .child(format!("Image unavailable · post {post_id}"))
                                 .into_any_element()
                         }),
-                )
-                .with_animation(
-                    detail_media_animation_id(post.id, &path),
-                    Animation::new(millis(200)).with_easing(ease_out_quint()),
-                    |element, delta| element.opacity(delta),
-                )
-                .into_any_element()
+                );
+            if swipe_landed {
+                // The page was already on screen as the swipe's neighbour;
+                // fading it from black would read as a flash at the switch.
+                still.into_any_element()
+            } else {
+                still
+                    .with_animation(
+                        detail_media_animation_id(post.id, &path),
+                        Animation::new(millis(200)).with_easing(ease_out_quint()),
+                        |element, delta| element.opacity(delta),
+                    )
+                    .into_any_element()
+            }
         } else {
             detail_loading_view(
                 pending_label,
                 loading_preview,
                 loading_progress,
+                if swipe_landed { 1.0 } else { 0.4 },
                 "spinner-detail-still",
             )
         };
