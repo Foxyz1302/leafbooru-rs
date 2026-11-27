@@ -84,6 +84,14 @@ impl StoredSettings {
 }
 
 pub fn config_path() -> PathBuf {
+    // Android has no XDG dirs and HOME may be unset; the host passes its
+    // app-private files directory through this variable before first use.
+    if let Some(dir) = std::env::var_os("LEAFBOORU_CONFIG_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        return dir.join("config.json");
+    }
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())

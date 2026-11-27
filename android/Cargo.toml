@@ -1,15 +1,23 @@
 [package]
-name = "leafbooru-android-stub"
+name = "leafbooru-android"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-[dependencies]
-leafbooru-core = { path = "../core" }
+[lib]
+crate-type = ["cdylib", "rlib"]
 
 [target.'cfg(target_os = "android")'.dependencies]
-leafbooru-renderer = { path = "../renderer" }
-wgpu.workspace = true
-wgpu-external-frame = "0.4.0"
+# Android platform backend for GPUI CE. It pins gpui-ce 0.3.0, the same
+# version the desktop shell uses, so UI code can eventually be shared.
+gpui_ce_mobile = "0.3.0"
+# The platform crate statically links android-activity, whose entry glue
+# references `android_main`; every app linking it must define the symbol even
+# when it uses the host-driven path (as the upstream example does).
+android-activity = { version = "0.6", features = ["native-activity"] }
+gpui = { package = "gpui-ce", version = "0.3", default-features = false }
+jni = "0.22"
+ndk = { version = "0.9", features = ["nativewindow"] }
+log = "0.4"

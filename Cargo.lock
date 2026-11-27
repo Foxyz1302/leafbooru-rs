@@ -5485,13 +5485,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
-name = "leafbooru-android-stub"
+name = "leafbooru-android"
 version = "0.1.0"
 dependencies = [
- "leafbooru-core",
- "leafbooru-renderer",
- "wgpu 30.0.1",
- "wgpu-external-frame 0.4.0",
+ "android-activity",
+ "gpui-ce",
+ "gpui_ce_mobile",
+ "jni 0.22.4",
+ "log",
+ "ndk",
 ]
 
 [[package]]
@@ -5534,7 +5536,7 @@ dependencies = [
  "mpv-engine",
  "pollster 0.4.0",
  "wgpu 29.0.4",
- "wgpu-external-frame 0.1.1",
+ "wgpu-external-frame",
 ]
 
 [[package]]
@@ -10835,27 +10837,6 @@ dependencies = [
  "objc2-io-surface",
  "objc2-metal 0.3.2",
  "wgpu 29.0.4",
- "windows 0.62.2",
-]
-
-[[package]]
-name = "wgpu-external-frame"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b0f57d53023798db6ab76e5d40053d57bc469abedb75131928bb8d6569b1d4a"
-dependencies = [
- "ash",
- "glow",
- "libc",
- "libloading 0.9.1",
- "ndk",
- "objc2 0.6.5",
- "objc2-core-foundation",
- "objc2-io-surface",
- "objc2-metal 0.3.2",
- "sync_wrapper",
- "thiserror 2.0.21",
- "wgpu 30.0.1",
  "windows 0.62.2",
 ]
 

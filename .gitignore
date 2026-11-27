@@ -1,3 +1,10 @@
 /target/
 **/*.rs.bk
 .DS_Store
+
+# Android build outputs
+android/gradle/.gradle/
+android/gradle/**/build/
+android/gradle/local.properties
+android/gradle/app/src/main/jniLibs/
+android/.cargo/
