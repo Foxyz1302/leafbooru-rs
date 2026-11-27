@@ -91,7 +91,8 @@ impl RenderTarget {
                 )
             };
         let maximum_dimension = device.limits().max_texture_dimension_2d;
-        let (width, height) = clamped_size(requested.size, maximum_dimension);
+        let (mut width, mut height) = clamped_size(requested.size, maximum_dimension);
+
         let alpha_mode = if requested.transparent {
             transparent_alpha_mode
         } else {

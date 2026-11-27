@@ -10,6 +10,7 @@ import android.text.TextWatcher;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.Surface;
+import android.view.SurfaceControl;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
@@ -32,6 +33,8 @@ import android.widget.EditText;
  */
 public class LeafbooruActivity extends Activity implements SurfaceHolder.Callback {
     private static final long HOST_ID = 1;
+    /** Swapchain render scale; gpui_ce_wgpu uses the same factor on Android. */
+    private static final float RENDER_SCALE = 1.0f;
 
     static {
         System.loadLibrary("leafbooru_android");
@@ -54,6 +57,7 @@ public class LeafbooruActivity extends Activity implements SurfaceHolder.Callbac
         view.getHolder().addCallback(this);
         installInsetsListener();
         setContentView(view);
+        installBackHandler();
         nativeRefreshRate(displayRefreshRate());
         nativeStart(HOST_ID, this, getFilesDir().getAbsolutePath());
     }
@@ -75,7 +79,14 @@ public class LeafbooruActivity extends Activity implements SurfaceHolder.Callbac
                     + "/" + bars.left + "/" + bars.right + " imeBottom=" + ime.bottom);
             // Physical pixels: the platform stores insets in device pixels and
             // converts with the surface scale factor.
-            nativeInsets(bars.top, bars.bottom, bars.left, bars.right, ime.bottom);
+            // Insets arrive in display pixels; the swapchain is RENDER_SCALE
+            // of the display, so convert them to surface pixels.
+            nativeInsets(
+                    Math.round(bars.top * RENDER_SCALE),
+                    Math.round(bars.bottom * RENDER_SCALE),
+                    Math.round(bars.left * RENDER_SCALE),
+                    Math.round(bars.right * RENDER_SCALE),
+                    Math.round(ime.bottom * RENDER_SCALE));
             return insets;
         });
     }
@@ -87,21 +98,30 @@ public class LeafbooruActivity extends Activity implements SurfaceHolder.Callbac
     @Override
     public void surfaceCreated(SurfaceHolder holder) {
         requestHighFrameRate(holder.getSurface());
-        nativeSurfaceCreated(HOST_ID, holder.getSurface(), density());
+        nativeSurfaceCreated(HOST_ID, holder.getSurface(), density() * RENDER_SCALE);
     }
 
     @Override
     public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
         requestHighFrameRate(holder.getSurface());
-        nativeSurfaceCreated(HOST_ID, holder.getSurface(), density());
+        nativeSurfaceCreated(HOST_ID, holder.getSurface(), density() * RENDER_SCALE);
     }
 
     /** The NDK path's API-level probe fails on newer Android; ask from Java. */
     private void requestHighFrameRate(Surface surface) {
-        // Surface.setFrameRate alone does not move a SurfaceView's layer; the
-        // SurfaceView-level call (API 31+) is the one the compositor honours.
+        // First the layer-level transaction (API 31+): Surface.setFrameRate is
+        // only a vote on a display mode and some OEM compositors ignore it for
+        // SurfaceView layers. The transaction sets the surface's frame-rate
+        // vote directly on its SurfaceControl.
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                SurfaceControl control = view.getSurfaceControl();
+                if (control != null) {
+                    SurfaceControl.Transaction transaction = new SurfaceControl.Transaction();
+                    transaction.setFrameRate(
+                            control, 120f, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
+                    transaction.apply();
+                }
                 surface.setFrameRate(120f, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 surface.setFrameRate(120f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
@@ -150,6 +170,32 @@ public class LeafbooruActivity extends Activity implements SurfaceHolder.Callbac
             nativeDestroyed(HOST_ID);
         }
         super.onDestroy();
+    }
+
+    /**
+     * Route the system back gesture/button into GPUI as Escape instead of
+     * finishing the Activity. The shell decides: close sheet, leave detail or
+     * settings, otherwise nothing.
+     */
+    @Override
+    public void onBackPressed() {
+        android.util.Log.i("Leafbooru", "onBackPressed");
+        forwardBackToGpui();
+    }
+
+    private void installBackHandler() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            // Predictive back (targetSdk 33+) bypasses onBackPressed entirely.
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                    this::forwardBackToGpui);
+        }
+    }
+
+    private void forwardBackToGpui() {
+        android.util.Log.i("Leafbooru", "back forwarded to GPUI");
+        nativeKey(KeyEvent.KEYCODE_BACK, KeyEvent.ACTION_DOWN, 0);
+        nativeKey(KeyEvent.KEYCODE_BACK, KeyEvent.ACTION_UP, 0);
     }
 
     @Override
@@ -402,19 +448,20 @@ public class LeafbooruActivity extends Activity implements SurfaceHolder.Callbac
                         return true;
                     }
                     if (event.getKeyCode() == KeyEvent.KEYCODE_ENTER) {
-                        if (event.getAction() == KeyEvent.ACTION_DOWN) commitText("\n", 1);
+                        // Enter submits the query; forward it to GPUI instead of
+                        // committing a newline into the field.
+                        nativeKey(event.getKeyCode(), event.getAction(), 0);
                         return true;
                     }
                     return super.sendKeyEvent(event);
                 }
                 @Override public boolean performEditorAction(int action) {
                     if (connectionSession != session) return false;
-                    if (action == EditorInfo.IME_ACTION_DONE) {
-                        finishComposingText();
-                        nativeIme(session, 4, "", 0, 0);
-                        return true;
-                    }
-                    return commitText("\n", 1);
+                    // Search/Done/Next/Go all mean "submit" for the query field.
+                    finishComposingText();
+                    nativeKey(KeyEvent.KEYCODE_ENTER, KeyEvent.ACTION_DOWN, 0);
+                    nativeKey(KeyEvent.KEYCODE_ENTER, KeyEvent.ACTION_UP, 0);
+                    return true;
                 }
             };
         }

@@ -169,6 +169,7 @@ pub extern "system" fn Java_dev_foxyz_leafbooru_LeafbooruActivity_nativeKey<'cal
     action: jint,
     meta_state: jint,
 ) {
+    log::info!("nativeKey code={key_code} action={action}");
     host::key(key_code, action, meta_state);
 }
 

@@ -3883,7 +3883,11 @@ impl Root {
                 rgb(0x141414)
             })
             .text_color(rgb(0xdddddd))
-            .on_key_down(cx.listener(Self::handle_key_down));
+            .on_key_down(cx.listener(Self::handle_key_down))
+            // Enter must win over the text input's own handler (the Android
+            // IME consumes it before the bubble phase). Escape/Back still goes
+            // through the bubble handler unchanged.
+            .capture_key_down(cx.listener(Self::handle_capture_key_down));
 
         if detail_mode {
             root = root.child(body);
@@ -3901,6 +3905,36 @@ impl Root {
             root = root.child(edges);
         }
         root.child(settings).children(toast).into_any_element()
+    }
+
+    /// Capture-phase Enter submit for the grid search box.
+    ///
+    /// The Android soft keyboard routes Enter into the focused text input,
+    /// whose own key handler consumes it before the root's bubble-phase
+    /// listener sees it. Capturing at the root runs first: it submits the
+    /// search and stops propagation so the input cannot insert anything.
+    /// Escape (Android Back) is left to `handle_key_down`.
+    fn handle_capture_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.key != "enter"
+            || self.page != Page::Grid
+            || self.settings_open
+        {
+            return;
+        }
+        if self
+            .query
+            .read(cx)
+            .focus_handle(cx)
+            .contains_focused(window, cx)
+        {
+            self.do_search(cx);
+            cx.stop_propagation();
+        }
     }
 
     /// Keyboard navigation shared by the grid and the fullscreen detail page.
@@ -5799,20 +5833,44 @@ impl Root {
             } else {
                 height
             };
+            // Window-level capture listener, registered from a paint callback
+            // (element listeners are only offered scroll events while their
+            // own hitbox is in the hit-test scroll path; while the full image
+            // is downloading the loading view sits in front and paging was
+            // dropped). Capturing at the window makes the gesture independent
+            // of the media state; the start-position guards still exclude the
+            // chrome and sheet, and registering here scopes it to this page.
+            let view = cx.entity();
+            let swipe_capture = gpui::canvas(
+                |_, _, _| {},
+                move |_, _, window, _cx| {
+                    window.on_mouse_event(
+                        move |event: &gpui::ScrollWheelEvent,
+                              phase: gpui::DispatchPhase,
+                              _window: &mut Window,
+                              cx: &mut gpui::App| {
+                            if phase != gpui::DispatchPhase::Capture {
+                                return;
+                            }
+                            let _ = view.update(cx, |this, cx| {
+                                this.handle_detail_swipe(
+                                    event,
+                                    swipe_top,
+                                    swipe_bottom,
+                                    width,
+                                    cx,
+                                );
+                            });
+                        },
+                    );
+                },
+            );
             div()
                 .id("media")
                 .absolute()
                 .inset_0()
                 .overflow_hidden()
-                // The listener stays on this stationary full-area element. The
-                // strip moves under the finger, and an element's
-                // `on_scroll_wheel` listener only fires while its own hitbox is
-                // under the pan start.
-                .on_scroll_wheel(cx.listener(
-                    move |this, event: &gpui::ScrollWheelEvent, _window, cx| {
-                        this.handle_detail_swipe(event, swipe_top, swipe_bottom, width, cx);
-                    },
-                ))
+                .child(swipe_capture.absolute().inset_0())
                 .child(media_strip)
                 .into_any_element()
         };

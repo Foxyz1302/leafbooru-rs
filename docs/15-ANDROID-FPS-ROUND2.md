@@ -576,3 +576,35 @@ Repo code:
 | `com.xiaomi.joyose.OVERRIDE_GAME_FRESHRATE` broadcast works on HyperOS 3 / this phone | **unverified** — MIUI 12-era doc; may need a permission |
 | `FrameInsert open fail` comes from a Xiaomi frame-insertion service | **unverified** — no public source; only that the string is absent from AOSP |
 | GPUI CE can hold 120 fps on this device | **unknown** — no public report at any model/refresh rate |
+
+## Measured on device (same day): present is the whole cost
+
+Per-frame phases instrumented in `gpui_ce_wgpu` (`draw phases` log) during
+continuous scrolling at 1220×2712:
+
+```
+frames=64  acquire=0.1ms  render=1.9ms  present=26.5ms
+frames=66  acquire=0.1ms  render=1.0ms  present=26.4ms
+```
+
+`render` is encode+submit, so the frame time is the GPU work + swapchain
+present wait, not UI layout.
+
+A/B by swapchain size (temporary hack, reverted because it changes the logical
+viewport unless the scale factor is compensated):
+
+| Swapchain | present | frames/2 s |
+|---|---|---|
+| 1220×2712 | 26 ms | ~66 (33 fps) |
+| 610×1356 | 1–2 ms | ~230 (115 fps) |
+
+Quartering the pixels cut present by ~17×, so the full-resolution path is
+strongly GPU/present-bound rather than a fixed compositor cadence. Also tried
+with no effect: layer frame-rate transaction (`SurfaceControl.Transaction
+.setFrameRate(120, FIXED_SOURCE)`, layer still reports 120), swapchain latency
+1 vs 2, Mailbox present mode, 1× MSAA.
+
+Conclusion: a real render-scale path (draw to a smaller offscreen target and
+upscale into the full-size swapchain, with the window scale compensated so
+layout is unchanged) is the remaining practical lever. The naive swapchain
+shrink is not viable: it changes the logical viewport and the UI scales up.
