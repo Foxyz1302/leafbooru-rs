@@ -175,6 +175,10 @@ impl WgpuRenderer {
             return false;
         }
         #[cfg(target_os = "android")]
+        if let Some(color) = super::render_flags::clear_color() {
+            self.target.clear_color = color;
+        }
+        #[cfg(target_os = "android")]
         let phase_start = std::time::Instant::now();
         let frame = match self
             .resources()

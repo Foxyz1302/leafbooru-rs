@@ -36,7 +36,7 @@ mod headless;
 mod path_types;
 mod pipelines;
 mod platform;
-mod render_flags;
+pub mod render_flags;
 mod resources;
 mod settings;
 mod surfaces;

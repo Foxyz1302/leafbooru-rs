@@ -39,3 +39,32 @@ pub fn set_batch_atlas_uploads(batched: bool) {
 pub(crate) fn batch_atlas_uploads() -> bool {
     BATCH_ATLAS_UPLOADS.load(Ordering::Relaxed)
 }
+
+static CLEAR_COLOR_ENABLED: AtomicBool = AtomicBool::new(false);
+static CLEAR_COLOR_BITS: [std::sync::atomic::AtomicU32; 4] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; 4];
+
+/// Overrides the swapchain clear colour (linear RGBA, 0..1). Used on Android
+/// to fold a full-window background quad into the pass clear, which avoids a
+/// full-surface pass through the primitive shader on tiled GPUs.
+pub fn set_clear_color(rgba: [f32; 4]) {
+    for (slot, value) in CLEAR_COLOR_BITS.iter().zip(rgba) {
+        slot.store(value.to_bits(), Ordering::Relaxed);
+    }
+    if !CLEAR_COLOR_ENABLED.swap(true, Ordering::Relaxed) {
+        log::info!("renderer clear colour override enabled");
+    }
+}
+
+pub(crate) fn clear_color() -> Option<wgpu::Color> {
+    if !CLEAR_COLOR_ENABLED.load(Ordering::Relaxed) {
+        return None;
+    }
+    let c = |i: usize| f32::from_bits(CLEAR_COLOR_BITS[i].load(Ordering::Relaxed)) as f64;
+    Some(wgpu::Color {
+        r: c(0),
+        g: c(1),
+        b: c(2),
+        a: c(3),
+    })
+}

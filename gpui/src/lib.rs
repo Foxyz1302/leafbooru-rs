@@ -6588,6 +6588,18 @@ impl EntityInputHandler for Root {
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(target_os = "android")]
+        {
+            // Fold the page background into the swapchain clear instead of
+            // painting a full-window quad through the primitive shader (that
+            // quad alone measured ~7 ms of GPU time on Adreno).
+            let background = if self.page == Page::Detail {
+                [0.0, 0.0, 0.0, 1.0]
+            } else {
+                [0x18 as f32 / 255.0, 0x18 as f32 / 255.0, 0x18 as f32 / 255.0, 1.0]
+            };
+            gpui_ce_wgpu::set_clear_color(background);
+        }
         let available = window.viewport_size();
         let (top, bottom, left, right) = window_safe_area(window);
         // Paint the insets with the page's own background so the status bar
@@ -6624,15 +6636,19 @@ impl Render for Root {
         // same visual height it had inside the padded content.
         let toast = self.toast_banner(top);
 
-        div()
+        let root = div()
             .relative()
             .size_full()
-            .bg(background)
             // The settings card and toast are now siblings of `render_root`,
             // so keep the root's text colour for the text they don't colour
             // themselves.
-            .text_color(rgb(0xdddddd))
-            .child(content)
+            .text_color(rgb(0xdddddd));
+        // Android folds the page background into the renderer's clear colour
+        // (see the clear-colour call at the top of this fn); painting it as a
+        // full-window quad cost ~7 ms of GPU time on Adreno.
+        #[cfg(not(target_os = "android"))]
+        let root = root.bg(background);
+        root.child(content)
             .child(settings)
             .children(toast)
             .into_any_element()
