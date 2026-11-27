@@ -1274,6 +1274,13 @@ struct Root {
     detail_poll_active: bool,
     detail_scroll: ScrollHandle,
     scroll: ScrollHandle,
+    /// Pointer position of the last left press on the custom titlebar. The
+    /// compositor move starts only once the pointer passes a small drag
+    /// threshold; a double-click therefore never begins an interactive move
+    /// (doing both made the compositor quick-tile the window while it was
+    /// being dragged, which looked like "fullscreen in the upper half").
+    #[cfg(target_os = "linux")]
+    titlebar_press: Option<Point<Pixels>>,
     last_width: f32,
     layout: leafbooru_core::WaterfallLayout,
     layout_aspects: Vec<f32>,
@@ -1529,6 +1536,8 @@ impl Root {
             detail_poll_active: false,
             detail_scroll: ScrollHandle::new(),
             scroll: ScrollHandle::new(),
+            #[cfg(target_os = "linux")]
+            titlebar_press: None,
             last_width: 0.0,
             layout: waterfall_layout(&[], 0.0, MAX_TILE_EXTENT, SPACING),
             layout_aspects: Vec::new(),
@@ -3405,14 +3414,40 @@ impl Root {
                             .flex_1()
                             .min_w(px(32.0))
                             .h(px(32.0))
-                            .on_mouse_down(gpui::MouseButton::Left, |event, window, _cx| {
-                                if event.click_count >= 2 {
-                                    window.zoom_window();
-                                    window.refresh();
-                                } else {
+                            .on_mouse_down(gpui::MouseButton::Left, cx.listener(
+                                |this, event: &gpui::MouseDownEvent, window, cx| {
+                                    if event.click_count >= 2 {
+                                        // Double-click toggles maximize/restore. It must not
+                                        // race an interactive move started by the first press.
+                                        this.titlebar_press = None;
+                                        window.zoom_window();
+                                        window.refresh();
+                                    } else {
+                                        this.titlebar_press = Some(event.position);
+                                    }
+                                    cx.notify();
+                                },
+                            ))
+                            .on_mouse_move(cx.listener(
+                                |this, event: &gpui::MouseMoveEvent, window, _cx| {
+                                let Some(origin) = this.titlebar_press else {
+                                    return;
+                                };
+                                let dx = (event.position.x - origin.x).as_f32();
+                                let dy = (event.position.y - origin.y).as_f32();
+                                // ~4 px of slop separates a click from a drag. Below it the
+                                // press stays a click (so a double-click can maximize);
+                                // above it the compositor takes over the move as usual.
+                                if dx * dx + dy * dy >= 16.0 {
+                                    this.titlebar_press = None;
                                     window.start_window_move();
                                 }
-                            }),
+                            }))
+                            .on_mouse_up(gpui::MouseButton::Left, cx.listener(
+                                |this, _: &gpui::MouseUpEvent, _, _| {
+                                    this.titlebar_press = None;
+                                },
+                            )),
                     )
                     .child(window_controls(window));
             }

@@ -16,6 +16,7 @@ Start here. These files compress the full context, decisions and research so a n
 12. `10-GPUI-ECOSYSTEM.md` — what real GPUI projects do for spinners, virtualized grids, text cost, media and profiling.
 13. `11-EGUI-YTM.md` — ytm-rs/egui polish findings and why egui Android still fails IME/video gates.
 14. `12-HANDOFF-2026-11-27.md` — current desktop state, today’s discoveries, and the Android gpui-mobile spike plan (start here after compaction).
+15. `13-ANDROID-SPIKE-START.md` — verified Android starting point: installed toolchain, gpui_ce_mobile 0.3.0 facts, the exact gpui_ce_wgpu texture-surface patch, host scaffolding and gates.
 
 ## One-paragraph summary
 

@@ -12,7 +12,7 @@ Experimental Rust port of **leafbooru** in pursuit of better performance. **Goal
 - `cargo run -p leafbooru-gpui` (fast iteration only; debug gpui/wgpu is much slower)
 - `cargo run --release -p leafbooru-gpui` (perf/feel checks; release binary ~53 MB, fresh build ~3.5 min)
 - `cargo run -p leafbooru-gpui-kit-probe --bin input_check` (gpui-kit 0.11 headless probe)
-- Android: no `rustup`/`aarch64-linux-android` std and no reliable device here; no APK can be built. Do not claim otherwise.
+- Android (as of 2026-11-27): rustup is installed in user space (`~/.cargo/bin`, stable 1.100.0), `aarch64-linux-android` target and `cargo-ndk 4.1.2` are present; NDK at `/opt/android-sdk/ndk/28.2.13676358`; use `JAVA_HOME=/usr/lib/jvm/java-21-openjdk`; the phone is attached over wireless ADB (arm64-v8a, Android 16). Non-interactive shells do not inherit `~/.cargo/bin` — prefix with `export PATH="$HOME/.cargo/bin:$PATH"`. Details and the exact spike plan: `docs/13-ANDROID-SPIKE-START.md`.
 - `cargo test -p leafbooru-gpui-kit-probe` currently crashes rustc (test-harness stack overflow); do not use it as a green gate until fixed.
 
 ## Structure
