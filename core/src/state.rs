@@ -142,10 +142,13 @@ impl AppState {
 
     fn key(&self, id: PostId, variant: MediaVariant, extension: &str) -> String {
         format!(
+            // v6: full media is decoded to a screen-size tier (like Flutter's
+            // ResizeImage for the pager); the native file will be fetched again
+            // for zoom.
             // v5: previews are downscaled before caching (see downscale_media).
             // v4: animated posts now fetch the original file, and a cached
             // v3 static sample would shadow it for the same key.
-            "v5/{}/{}/{}.{}",
+            "v6/{}/{}/{}.{}",
             self.source.id(),
             variant.key_segment(),
             id,
@@ -216,13 +219,16 @@ impl AppState {
         // Decode-size policy: sampling a 2-4k preview down to a ~250 px tile
         // without mipmaps is pure texture bandwidth, especially on mobile
         // GPUs. Re-encode oversized static images once, at cache time.
-        // Full media keeps its native resolution: the detail view will grow a
-        // zoom mode, and it is shown at most one image per page. Only grid
-        // previews (sampled into ~250 px tiles) are re-encoded smaller.
-        let bytes = match variant {
-            MediaVariant::Thumbnail => downscale_media(data.bytes, extension, 512),
-            MediaVariant::Full => data.bytes,
+        // The pager samples at most one image per page at screen size. Like
+        // Flutter's ResizeImage in the reference app (the native file is only
+        // decoded by the zoom view), cap the display tier instead of uploading
+        // and sampling 4K textures every frame. A zoom mode will fetch the
+        // native file through a separate request.
+        let max_dim = match variant {
+            MediaVariant::Thumbnail => 512,
+            MediaVariant::Full => 1600,
         };
+        let bytes = downscale_media(data.bytes, extension, max_dim);
         let key = self.key(id, variant, extension);
         let path = self.cache.put(&key, &bytes)?;
         Ok((
