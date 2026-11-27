@@ -65,11 +65,12 @@ fn window_safe_area(window: &Window) -> (f32, f32, f32, f32) {
     }
 }
 
-/// The Android detail chrome is two stacked rows. Its first row holds every
-/// button (Back/Prev/Next/Details), so a touch that starts in the top 64 px
-/// may have started on a button and is not claimed by the pager.
+/// The Android detail chrome is two stacked rows (row 2 may wrap on a narrow
+/// portrait window), so a touch in the top ~110 logical px may have started on
+/// a button and must not be claimed by the pager. This is measured in the
+/// detail box's local coordinates, i.e. *below* the status-bar inset.
 #[cfg(target_os = "android")]
-const ANDROID_CHROME_GUARD: f32 = 64.0;
+const ANDROID_CHROME_GUARD: f32 = 110.0;
 
 /// A claimed touch that moved less than this (logical px) is a tap.
 #[cfg(target_os = "android")]
@@ -2300,18 +2301,18 @@ impl Root {
             if moved <= PAGER_TAP_SLOP {
                 return;
             }
-            // The finger really moved: stop the release animation and rebase
-            // on the page that is actually displayed. A new gesture acts on
-            // the visible page; the uncommitted fraction of the previous
-            // ballistic is discarded, so each flick advances one page and a
-            // quick reverse cancels instead of compounding.
+            // The finger really moved: stop the release animation and
+            // continue from the painted page coordinate. Do *not* snap to the
+            // nearest integer here: grabbing a fling at page 3.4 and rounding
+            // to 3 or 4 is a visible jump ("jumpy at high speed"). The
+            // fractional position is what is on screen, so the drag and the
+            // release target are computed from it, exactly like Flutter.
             drag.was_ballistic = false;
             self.pager.epoch = self.pager.epoch.wrapping_add(1);
             self.pager.ballistic = None;
             self.pager.velocity_pages = 0.0;
             self.pager_timer = None;
             self.pager.state = PagerState::Dragging;
-            self.pager.page = self.pager.page.round().clamp(0.0, (self.state.post_count().saturating_sub(1)) as f32);
         }
         if drag.axis == PagerAxis::Undecided {
             let ax = drag.horizontal.abs();
@@ -4035,7 +4036,7 @@ impl Root {
         };
 
         let body = if detail_mode {
-            self.detail_view(window_width, window_height, cx)
+            self.detail_view(window, window_width, window_height, cx)
         } else {
             self.grid_view(width, viewport_height, window, cx)
         };
@@ -4839,6 +4840,7 @@ impl Root {
 
     fn detail_view(
         &mut self,
+        window: &mut Window,
         width: f32,
         height: f32,
         cx: &mut Context<Self>,
@@ -4999,6 +5001,22 @@ impl Root {
         {
             let path = path.clone();
             let post_id = post.source_id.clone();
+            // The preview and the full image cover the same rect. Keeping the
+            // preview after the full image has decoded doubles the textured
+            // fill for the whole session (measured shaded=4.30 Mpx for a
+            // single page, ~22 ms GPU at idle clocks on Adreno 710). Drop it
+            // once the decoded image is available; keep it while loading.
+            let loading_preview = if window
+                .use_asset::<gpui::ImgResourceLoader>(
+                    &gpui::Resource::Path(path.clone().into()),
+                    &mut *cx,
+                )
+                .is_some()
+            {
+                None
+            } else {
+                loading_preview
+            };
             let still = div()
                 .id("still")
                 .size_full()
@@ -6093,12 +6111,16 @@ impl Root {
                 .flex()
                 .children(slots);
 
-            let swipe_top = if self.chrome { ANDROID_CHROME_GUARD } else { 0.0 };
-            let swipe_bottom = if self.sheet_open || self.sheet_visible_until.is_some() {
-                sheet_open_top
-            } else {
-                height
-            };
+            // Touch coordinates are window coordinates, but this subtree is
+            // laid out inside the safe-area padding: the detail box's local
+            // origin is (left inset, top inset). The chrome and sheet bounds
+            // below are local, so convert the touch's y before comparing.
+            let (inset_top, _, _, _) = window_safe_area(&*window);
+            let chrome_visible = self.chrome;
+            let sheet_visible =
+                self.sheet_open || self.sheet_visible_until.is_some();
+            let swipe_top = if chrome_visible { ANDROID_CHROME_GUARD } else { 0.0 };
+            let swipe_bottom = if sheet_visible { sheet_open_top } else { height };
             // Claim the touch at down time (capture phase). A claimed touch is
             // never a tap/pan and never starts platform momentum; raw positions
             // drive `page` and the explicit Ended runs the release math.
@@ -6124,9 +6146,14 @@ impl Root {
                                 return;
                             }
                             let start_y = event.start_position.y.as_f32();
-                            let in_media = start_y >= swipe_top && start_y < swipe_bottom;
+                            let local_y = start_y - inset_top;
+                            let in_media = local_y >= swipe_top && local_y < swipe_bottom;
                             match event.phase {
                                 gpui::TouchPhase::Started => {
+                                    log::info!(
+                                        "pager touch y={start_y:.1} local={local_y:.1} inset={inset_top:.1} media=[{swipe_top:.0},{swipe_bottom:.0}) chrome={chrome_visible} sheet={sheet_visible} blocked={pager_blocked} claim={}",
+                                        in_media && !pager_blocked
+                                    );
                                     if !in_media || pager_blocked {
                                         return;
                                     }

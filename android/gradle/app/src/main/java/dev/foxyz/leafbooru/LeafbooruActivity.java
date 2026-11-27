@@ -243,7 +243,13 @@ public class LeafbooruActivity extends Activity implements SurfaceHolder.Callbac
             InputMethodManager imm = inputMethodManager();
             if (imm != null) {
                 imm.restartInput(input);
-                imm.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT);
+                boolean shown = imm.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT);
+                android.util.Log.i("Leafbooru", "showKeyboard type=" + keyboardType
+                        + " session=" + session + " shown=" + shown
+                        + " focus=" + input.hasFocus()
+                        + " windowFocus=" + hasWindowFocus());
+            } else {
+                android.util.Log.w("Leafbooru", "showKeyboard: no InputMethodManager");
             }
         });
     }
