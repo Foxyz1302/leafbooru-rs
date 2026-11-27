@@ -7587,6 +7587,15 @@ impl Window {
         self.touch_prediction_enabled
     }
 
+    /// Stops the touch recognizer's post-release fling, if one is running.
+    ///
+    /// Returns whether momentum was active. Call it when the view that owned
+    /// the gesture is going away (for example, closing a fullscreen page), so
+    /// the remaining momentum cannot scroll a different view.
+    pub fn cancel_touch_momentum(&mut self) -> bool {
+        self.touch_gestures.cancel_momentum()
+    }
+
     /// Sets whether recognized touch pans may use the platform's predicted
     /// touch positions. Disabling drops [`TouchEvent::predicted_position`]
     /// before gesture recognition, so pans track only raw touch positions.

@@ -1,11 +1,7 @@
 use std::any::Any;
-#[cfg(target_os = "android")]
-use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write as _;
 use std::path::PathBuf;
-#[cfg(target_os = "android")]
-use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -69,83 +65,109 @@ fn window_safe_area(window: &Window) -> (f32, f32, f32, f32) {
     }
 }
 
-/// Android portrait detail navigation: horizontal pan distance (logical px)
-/// that commits one page change. A PageView-style swipe on a ~508 px wide
-/// screen is deliberate by 60 px, and the portable touch recognizer already
-/// axis-locks the pan so vertical sheet drags never reach this threshold.
-#[cfg(target_os = "android")]
-const SWIPE_THRESHOLD: f32 = 60.0;
-
 /// The Android detail chrome is two stacked rows. Its first row holds every
-/// button (Back/Prev/Next/Details), so a swipe that starts in the top 64 px
-/// may have started on a button and is ignored.
+/// button (Back/Prev/Next/Details), so a touch that starts in the top 64 px
+/// may have started on a button and is not claimed by the pager.
 #[cfg(target_os = "android")]
 const ANDROID_CHROME_GUARD: f32 = 64.0;
 
-/// Accumulated pan for the open detail post on Android. GPUI's portable touch
-/// recognizer reports a pan as a `ScrollWheelEvent` delta stream (see
-/// `handle_detail_swipe`), so the state persists across frames while the
-/// listener itself is rebuilt on every paint.
+/// A claimed touch that moved less than this (logical px) is a tap.
+#[cfg(target_os = "android")]
+const PAGER_TAP_SLOP: f32 = 8.0;
+
+/// The first movement past this decides horizontal vs vertical.
+#[cfg(target_os = "android")]
+const PAGER_AXIS_SLOP: f32 = 4.0;
+
+/// A gesture whose vertical travel exceeds this multiple of its horizontal
+/// travel is vertical: it keeps the claim but must not move the page.
+#[cfg(target_os = "android")]
+const PAGER_VERTICAL_RATIO: f32 = 1.9;
+
+/// Ballistic integration step. The page coordinate is written on every step
+/// and the view is notified; the host still paces presentation by vsync.
+#[cfg(target_os = "android")]
+const PAGER_STEP: Duration = Duration::from_millis(8);
+
+/// Slots in the rendered strip: `floor(page) - 1 ..= floor(page) + 2`. That
+/// covers the visible pair plus one page of margin on each side, which is also
+/// the furthest a single release can target (±0.5 then rounded).
+#[cfg(target_os = "android")]
+const PAGER_SLOTS: usize = 4;
+
+/// Android detail pager, modelled on Flutter's `PageView`/`PageScrollPhysics`.
+///
+/// `page` is the only source of truth: a continuous coordinate over the result
+/// set (0.0..=n-1). Drags apply incremental pixel deltas to it, the strip is
+/// anchored on `floor(page)`, and the release only computes a target integer
+/// from the current coordinate and the release velocity.
 #[cfg(target_os = "android")]
 #[derive(Default)]
-struct DetailSwipe {
-    /// The current gesture started inside the media area, not on the top chrome
-    /// or the details sheet.
-    active: bool,
-    /// Visual strip offset. A gesture that grabs a running settle starts from
-    /// the settle's painted offset instead of zero.
-    dx: f32,
-    /// Net horizontal movement of the current gesture only. Commit decisions
-    /// use this so the offset grabbed from a settle is not mistaken for a
-    /// swipe; direction reversals therefore work.
-    drag_dx: f32,
-    dy: f32,
-    /// Offset the strip was actually drawn at on its last drag frame. The
-    /// release spring starts here, so lifting the finger never jumps the strip
-    /// forward to a newer touch sample that was never drawn.
-    rendered_dx: f32,
-    /// Last offset painted by the release spring, written from the spring
-    /// animator each frame. A new gesture during the settle grabs this value
-    /// so it continues exactly where the page is on screen.
-    painted_offset: Rc<Cell<f32>>,
-    /// This gesture started by grabbing a running settle. Only then may the
-    /// "past half a page finishes the transition" release rule apply; a
-    /// fresh gesture keeps the plain 60 px threshold.
-    grabbed: bool,
-    /// Set when the finger lifts: the page strip springs to `to`, then the post
-    /// switch happens when it has settled.
-    settle: Option<SwipeSettle>,
-    /// Identifies the current settle (spring element id + timer guard).
-    settle_gen: u64,
+struct Pager {
+    page: f32,
+    state: PagerState,
+    /// Logical px per page at the width the coordinate was last rebased to.
+    width: f32,
+    /// Release-velocity samples for the current gesture.
+    velocity: gpui_mobile::momentum::VelocityTracker,
+    drag: Option<PagerDrag>,
+    ballistic: Option<Ballistic>,
+    /// Spring velocity in page units per second while ballistic.
+    velocity_pages: f32,
+    /// Invalidates a ballistic timer when a new gesture/selection starts.
+    epoch: u64,
+    /// `self.detail` when the gesture began. If another path changes the post
+    /// before the ballistic settles, the ballistic must not commit.
+    anchor_post: Option<usize>,
 }
 
-/// One release animation of the Android page strip.
 #[cfg(target_os = "android")]
-#[derive(Clone, Copy)]
-struct SwipeSettle {
-    settle_id: u64,
-    /// Offset the finger left the page at, in logical px.
-    from: f32,
-    /// `±width` to commit a page change, `0.0` to snap back.
-    to: f32,
-    /// Page to open once the strip reaches `to`; `None` for a snap back.
-    target: Option<usize>,
-    /// The detail index the gesture started on, so a post change from another
-    /// path cancels this settle instead of switching from a stale index.
-    from_index: usize,
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum PagerState {
+    #[default]
+    Idle,
+    Dragging,
+    Ballistic,
 }
 
-/// Critically damped, stiff enough to settle a full phone-width page in about
-/// 230 ms (motion policy: springs only for reversible state, damping ~1).
 #[cfg(target_os = "android")]
-fn swipe_spring() -> gpui::SpringConfig {
-    spring(900.0, 60.0, 1.0)
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum PagerAxis {
+    #[default]
+    Undecided,
+    Horizontal,
+    Vertical,
 }
 
-/// Spring-settle tolerance for the page strip. Sub-pixel motion is invisible,
-/// and this keeps a full-width page transition near 230 ms.
 #[cfg(target_os = "android")]
-const SWIPE_SPRING_EPSILON: f32 = 0.5;
+struct PagerDrag {
+    last_x: f32,
+    last_y: f32,
+    start_x: f32,
+    start_y: f32,
+    horizontal: f32,
+    vertical: f32,
+    axis: PagerAxis,
+    /// A release animation was running when this touch went down. The
+    /// animation keeps running until the finger actually moves past the tap
+    /// slop; a stray zero-length contact must not cancel the fling.
+    was_ballistic: bool,
+}
+
+#[cfg(target_os = "android")]
+struct Ballistic {
+    /// Integer page target.
+    target: f32,
+    /// Last integration time, so `step` gets real elapsed seconds.
+    clock: Instant,
+}
+
+/// Flutter's default scroll spring: mass 0.5, stiffness 100, damping ratio 1.1
+/// (damping = 2 * 1.1 * sqrt(100 * 0.5)).
+#[cfg(target_os = "android")]
+fn pager_spring() -> gpui::SpringConfig {
+    spring(100.0, 15.556, 0.5)
+}
 
 /// A 270° arc over a faint full ring. GPUI rasterizes it as an alpha mask and
 /// tints it with the element's `text_color`, so the two stroke opacities keep
@@ -1368,10 +1390,9 @@ struct ThumbResult {
 }
 
 fn media_cache_root() -> PathBuf {
-    // Android has no writable /tmp; the host sets this to its app cache dir.
-    std::env::var_os("LEAFBOORU_CACHE_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join("leafbooru-gpui-cache"))
+    // `LEAFBOORU_CACHE_DIR` on Android; `$XDG_CACHE_HOME/leafbooru/media` on
+    // desktop, never tmpfs (see `docs/22-MEMORY-AND-CACHE.md`).
+    leafbooru_core::media_cache_dir()
 }
 
 pub struct Root {
@@ -1409,12 +1430,12 @@ pub struct Root {
     detail_timer: Option<Task<()>>,
     detail_poll_active: bool,
     detail_scroll: ScrollHandle,
-    /// Android-only horizontal swipe state over the detail media.
+    /// Android-only continuous page pager for the detail view.
     #[cfg(target_os = "android")]
-    detail_swipe: DetailSwipe,
-    /// Runs until the swipe's release spring has settled, then commits or resets.
+    pager: Pager,
+    /// Drives the pager's release spring; dropped to interrupt it.
     #[cfg(target_os = "android")]
-    detail_settle_timer: Option<Task<()>>,
+    pager_timer: Option<Task<()>>,
     scroll: ScrollHandle,
     /// Pointer position of the last left press on the custom titlebar. The
     /// compositor move starts only once the pointer passes a small drag
@@ -1681,9 +1702,9 @@ impl Root {
             detail_poll_active: false,
             detail_scroll: ScrollHandle::new(),
             #[cfg(target_os = "android")]
-            detail_swipe: DetailSwipe::default(),
+            pager: Pager::default(),
             #[cfg(target_os = "android")]
-            detail_settle_timer: None,
+            pager_timer: None,
             scroll: ScrollHandle::new(),
             #[cfg(target_os = "linux")]
             titlebar_press: None,
@@ -2174,9 +2195,9 @@ impl Root {
         if index >= self.state.post_count() {
             return;
         }
-        #[cfg(target_os = "android")]
-        self.reset_detail_swipe();
         self.detail = Some(index);
+        #[cfg(target_os = "android")]
+        self.reset_pager_to(index);
         self.forced_software = false;
         self.chrome = true;
         self.options_open = false;
@@ -2186,13 +2207,21 @@ impl Root {
 
     /// Leave the detail page and bring the post that was open back into view.
     /// The post ID is captured before closing: indices shift as pages stream in.
-    fn close_detail(&mut self, cx: &mut Context<Self>) {
+    fn close_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(not(target_os = "android"))]
+        let _ = &window;
+        #[cfg(target_os = "android")]
+        {
+            // Kill any recognizer fling (detail pager or the details sheet)
+            // before the grid is the scroll target again; otherwise the
+            // remaining momentum scrolls the grid after Back.
+            window.cancel_touch_momentum();
+            self.reset_pager_to(0);
+        }
         let post_id = self
             .detail
             .and_then(|index| self.state.posts().get(index))
             .map(|post| post.id);
-        #[cfg(target_os = "android")]
-        self.reset_detail_swipe();
         self.page = Page::Grid;
         self.forced_software = false;
         self.reset_detail_media();
@@ -2219,278 +2248,301 @@ impl Root {
         cx.notify();
     }
 
-    /// Android-only PageView-style horizontal swipe over the detail media.
-    ///
-    /// GPUI does not deliver raw touches to element listeners; its portable
-    /// recognizer turns a touch pan into `ScrollWheelEvent` deltas (a tap stays
-    /// a synthesized mouse click), and a pan is axis-locked to the first
-    /// movement. A horizontal drag therefore arrives as x deltas here, while a
-    /// vertical drag is y-only and is ignored.
-    ///
-    /// The strip follows the finger directly (`dx`, no animation lag). On
-    /// release it springs to `±width` (commit) or back to 0, and the post is
-    /// switched only after the spring settles so there is no jump cut.
-    /// Finger left (negative dx) goes to the next post, finger right to the
-    /// previous one -- the direction a Flutter `PageView` and common gallery
-    /// apps use. A new horizontal gesture during the release spring grabs the
-    /// painted offset and takes over, so rapid swipes and reversals are never
-    /// dropped.
+    /// Begin (or take over) a pager gesture. `page` is already the painted
+    /// coordinate, so stopping a release spring needs no offset grabbing: the
+    /// new drag simply continues from where the page is.
     #[cfg(target_os = "android")]
-    fn handle_detail_swipe(
-        &mut self,
-        event: &gpui::ScrollWheelEvent,
-        swipe_top: f32,
-        swipe_bottom: f32,
-        width: f32,
-        cx: &mut Context<Self>,
-    ) {
-        use gpui::{ScrollDelta, TouchPhase};
-
-        let ScrollDelta::Pixels(delta) = event.delta else {
-            return;
-        };
-        let start_y = event.position.y.as_f32();
-        // Strict bottom bound: the sheet handle starts exactly at the sheet's
-        // top edge and must keep its own gesture.
-        let in_media = start_y >= swipe_top && start_y < swipe_bottom;
-        let dx = delta.x.as_f32();
-        let dy = delta.y.as_f32();
-
-        match event.touch_phase {
-            TouchPhase::Started => {
-                if self.detail_swipe.settle.is_some() {
-                    // Overtake the running spring only for a horizontal pan in
-                    // the media area. A vertical pan (or one starting on the
-                    // chrome/sheet) leaves the settle alone.
-                    if !in_media || dx.abs() <= dy.abs() {
-                        return;
-                    }
-                    let start = self.detail_swipe.painted_offset.get();
-                    let settle_id = self.detail_swipe.settle_gen;
-                    // The timer and the spring both stop owning the strip; the
-                    // new drag continues from exactly the painted offset.
-                    self.detail_settle_timer = None;
-                    self.detail_swipe = DetailSwipe {
-                        active: true,
-                        dx: start + dx,
-                        drag_dx: dx,
-                        dy,
-                        rendered_dx: start,
-                        painted_offset: Rc::new(Cell::new(start)),
-                        grabbed: true,
-                        settle: None,
-                        settle_gen: settle_id,
-                    };
-                    cx.notify();
-                    return;
-                }
-                // A new touch with no settle always resets the gesture,
-                // including one that began on the chrome or the sheet (it
-                // stays inactive and must not move the strip).
-                let settle_id = self.detail_swipe.settle_gen;
-                let (dx, dy) = if in_media { (dx, dy) } else { (0.0, 0.0) };
-                self.detail_swipe = DetailSwipe {
-                    active: in_media,
-                    dx,
-                    drag_dx: dx,
-                    dy,
-                    rendered_dx: 0.0,
-                    painted_offset: Rc::new(Cell::new(0.0)),
-                    grabbed: false,
-                    settle: None,
-                    settle_gen: settle_id,
-                };
-                if in_media {
-                    cx.notify();
-                }
-            }
-            TouchPhase::Moved => {
-                // Events belonging to a gesture that did not take over (e.g.
-                // a vertical pan while the spring runs) must not disturb it.
-                if self.detail_swipe.settle.is_some() || !self.detail_swipe.active {
-                    return;
-                }
-                self.detail_swipe.dy += dy;
-                // Vertical pans are y-only; do not repaint the root for them.
-                if dx != 0.0 {
-                    self.detail_swipe.dx += dx;
-                    self.detail_swipe.drag_dx += dx;
-                    cx.notify();
-                }
-            }
-            TouchPhase::Ended | TouchPhase::Cancelled => {
-                if self.detail_swipe.settle.is_some() {
-                    // A gesture that did not overtake the spring; the settle
-                    // timer owns the end state.
-                    return;
-                }
-                if !self.detail_swipe.active {
-                    self.detail_swipe = DetailSwipe {
-                        settle_gen: self.detail_swipe.settle_gen,
-                        ..DetailSwipe::default()
-                    };
-                    return;
-                }
-                self.finish_detail_swipe(event.touch_phase == TouchPhase::Cancelled, width, cx);
-            }
+    fn pager_begin(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let was_ballistic = self.pager.ballistic.is_some();
+        if !was_ballistic {
+            self.pager.epoch = self.pager.epoch.wrapping_add(1);
+            self.pager.state = PagerState::Dragging;
+            self.pager.velocity_pages = 0.0;
+            self.pager_timer = None;
+        }
+        self.pager.velocity.reset();
+        let x = at.x.as_f32();
+        let y = at.y.as_f32();
+        self.pager.velocity.record(x, y);
+        self.pager.drag = Some(PagerDrag {
+            last_x: x,
+            last_y: y,
+            start_x: x,
+            start_y: y,
+            horizontal: 0.0,
+            vertical: 0.0,
+            axis: PagerAxis::Undecided,
+            was_ballistic,
+        });
+        self.pager.anchor_post = self.detail;
+        if !was_ballistic {
+            cx.notify();
         }
     }
 
-    /// Turn a released (or cancelled) drag into a spring settle.
+    /// Apply an incremental finger delta to the page coordinate.
     #[cfg(target_os = "android")]
-    fn finish_detail_swipe(&mut self, cancelled: bool, width: f32, cx: &mut Context<Self>) {
-        let drag_dx = self.detail_swipe.drag_dx;
-        let dy = self.detail_swipe.dy;
-        let from = self.detail_swipe.rendered_dx.clamp(-width, width);
-        self.detail_swipe.active = false;
-
-        let Some(from_index) = self.detail else {
-            self.reset_detail_swipe();
-            cx.notify();
+    fn pager_move(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(drag) = self.pager.drag.as_mut() else {
             return;
         };
-
-        // Direction of the page change:
-        // 1. a real horizontal drag past the threshold decides on its own
-        //    (this also makes a reversal during a settle work);
-        // 2. otherwise, if the strip is past half a page (the page it grabbed
-        //    from a running spring), finish that transition;
-        // 3. otherwise snap back. A cancelled gesture always snaps back.
-        let direction: Option<i8> = if cancelled {
-            None
-        } else if drag_dx.abs() >= SWIPE_THRESHOLD && drag_dx.abs() > dy.abs() {
-            Some(if drag_dx < 0.0 { -1 } else { 1 })
-        } else if self.detail_swipe.grabbed && from.abs() >= width * 0.5 {
-            Some(if from < 0.0 { -1 } else { 1 })
-        } else {
-            None
-        };
-        let target_index = direction.and_then(|direction| {
-            if self.state.post_count() <= 1 {
-                return None;
+        let x = at.x.as_f32();
+        let y = at.y.as_f32();
+        let dx = x - drag.last_x;
+        let dy = y - drag.last_y;
+        drag.last_x = x;
+        drag.last_y = y;
+        drag.horizontal += dx;
+        drag.vertical += dy;
+        self.pager.velocity.record(x, y);
+        if drag.was_ballistic {
+            let moved = drag.horizontal.abs().max(drag.vertical.abs());
+            if moved <= PAGER_TAP_SLOP {
+                return;
             }
-            if direction < 0 {
-                (from_index + 1 < self.state.post_count()).then_some(from_index + 1)
-            } else {
-                from_index.checked_sub(1)
+            // The finger really moved: stop the release animation and rebase
+            // on the page that is actually displayed. A new gesture acts on
+            // the visible page; the uncommitted fraction of the previous
+            // ballistic is discarded, so each flick advances one page and a
+            // quick reverse cancels instead of compounding.
+            drag.was_ballistic = false;
+            self.pager.epoch = self.pager.epoch.wrapping_add(1);
+            self.pager.ballistic = None;
+            self.pager.velocity_pages = 0.0;
+            self.pager_timer = None;
+            self.pager.state = PagerState::Dragging;
+            self.pager.page = self.pager.page.round().clamp(0.0, (self.state.post_count().saturating_sub(1)) as f32);
+        }
+        if drag.axis == PagerAxis::Undecided {
+            let ax = drag.horizontal.abs();
+            let ay = drag.vertical.abs();
+            if ax > PAGER_AXIS_SLOP || ay > PAGER_AXIS_SLOP {
+                drag.axis = if ay > PAGER_VERTICAL_RATIO * ax {
+                    PagerAxis::Vertical
+                } else {
+                    PagerAxis::Horizontal
+                };
             }
-        });
+        }
+        if drag.axis == PagerAxis::Vertical || dx == 0.0 || self.pager.width <= 0.0 {
+            return;
+        }
+        let count = self.state.post_count();
+        if count <= 1 {
+            return;
+        }
+        let max = (count - 1) as f32;
+        // Flutter: pixels -= primaryDelta; incremental and clamped every event
+        // so a clamped end never accumulates a debt against the reversal.
+        let next = (self.pager.page - dx / self.pager.width).clamp(0.0, max);
+        if next != self.pager.page {
+            self.pager.page = next;
+            cx.notify();
+        }
+    }
 
-        // Previous posts slide in from the left (target offset +width), the
-        // next one from the right (-width).
-        let to = match target_index {
-            Some(target) if target < from_index => width,
-            Some(_) => -width,
-            None => 0.0,
+    /// Release: Flutter `PageScrollPhysics._getTargetPixels` plus a spring
+    /// started with the release velocity.
+    #[cfg(target_os = "android")]
+    fn pager_end(
+        &mut self,
+        at: Point<Pixels>,
+        cancelled: bool,
+        scale: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.pager.drag.take() else {
+            return;
         };
-        // Already at the destination (a tap-like pan, or a drag past a full
-        // page): apply the end state now; there is nothing to animate.
-        if (from - to).abs() < SWIPE_SPRING_EPSILON {
-            self.detail_swipe.dx = 0.0;
-            self.detail_swipe.drag_dx = 0.0;
-            self.detail_swipe.dy = 0.0;
-            self.detail_swipe.rendered_dx = 0.0;
-            if let Some(target) = target_index {
-                self.land_detail_swipe(target, cx);
-            } else if from != 0.0 {
-                // Only a non-zero offset needs a repaint to return to rest.
+        let count = self.state.post_count();
+        if count == 0 {
+            self.pager.state = PagerState::Idle;
+            return;
+        }
+        let max = (count - 1) as f32;
+        let moved = ((at.x.as_f32() - drag.start_x).powi(2)
+            + (at.y.as_f32() - drag.start_y).powi(2))
+        .sqrt();
+        // A claimed touch never becomes a platform tap; reproduce the old
+        // media tap (toggle chrome) when the finger barely moved. A zero-length
+        // contact that arrived while a release animation was running is noise
+        // (some platforms echo an extra up): it must neither cancel the fling
+        // nor toggle the chrome.
+        if moved <= PAGER_TAP_SLOP {
+            if drag.was_ballistic {
+                return;
+            }
+            if !cancelled {
+                self.chrome = !self.chrome;
+                self.pager.page = self.pager.page.round().clamp(0.0, max);
+                self.pager.state = PagerState::Idle;
                 cx.notify();
             }
             return;
         }
 
-        let settle_id = self.detail_swipe.settle_gen.wrapping_add(1);
-        self.detail_swipe.settle_gen = settle_id;
-        // The spring's animator writes every painted offset into this cell;
-        // a new gesture during the settle grabs it.
-        self.detail_swipe.painted_offset = Rc::new(Cell::new(from));
-        self.detail_swipe.settle = Some(SwipeSettle {
-            settle_id,
-            from,
-            to,
-            target: target_index,
-            from_index,
-        });
-
-        if cx.reduce_motion() {
-            // The static end state: switch/reset with no animation.
-            self.complete_detail_settle(settle_id, cx);
+        let v_finger = self.pager.velocity.velocity().0;
+        let v_scroll = -v_finger;
+        let tol = 1.0 / (0.05 * scale.max(0.1));
+        let at_start = self.pager.page <= 0.0 && v_scroll <= 0.0;
+        let at_end = self.pager.page >= max && v_scroll >= 0.0;
+        let target = if cancelled || drag.axis == PagerAxis::Vertical {
+            // A cancel never uses velocity; a vertical gesture only snaps back
+            // to the nearest page.
+            self.pager.page.round().clamp(0.0, max)
+        } else if at_start || at_end {
+            // ClampingScrollPhysics: outward motion at an end does nothing.
+            self.pager.page
+        } else {
+            let mut p = self.pager.page;
+            if v_scroll < -tol {
+                p -= 0.5;
+            } else if v_scroll > tol {
+                p += 0.5;
+            }
+            p.round().clamp(0.0, max)
+        };
+        self.pager.state = PagerState::Idle;
+        self.pager.velocity_pages = 0.0;
+        if (target - self.pager.page).abs() < 1e-3 {
+            self.pager.page = target;
+            self.commit_pager_page(target, cx);
             return;
         }
+        if cx.reduce_motion() {
+            self.pager.page = target;
+            self.commit_pager_page(target, cx);
+            return;
+        }
+        let v_pages = if self.pager.width > 0.0 {
+            v_scroll / self.pager.width
+        } else {
+            0.0
+        };
+        self.start_pager_ballistic(target, v_pages, cx);
+    }
 
-        let config = swipe_spring();
-        let settle = config.settle_time(
-            gpui::SpringState {
-                position: from,
-                velocity: 0.0,
-            },
-            to,
-            SWIPE_SPRING_EPSILON,
-        );
-        // Small slack: the spring clock starts on the next paint, while this
-        // timer starts now. Too much slack leaves the page sitting at its end
-        // state (an idle-looking pause) before the switch.
-        let delay = settle.min(Duration::from_millis(600)) + Duration::from_millis(32);
-        self.detail_settle_timer = Some(cx.spawn(
+    /// Start the release spring in page units, stepped by a timer.
+    #[cfg(target_os = "android")]
+    fn start_pager_ballistic(&mut self, target: f32, velocity_pages: f32, cx: &mut Context<Self>) {
+        self.pager.epoch = self.pager.epoch.wrapping_add(1);
+        let epoch = self.pager.epoch;
+        self.pager.state = PagerState::Ballistic;
+        self.pager.ballistic = Some(Ballistic {
+            target,
+            clock: Instant::now(),
+        });
+        self.pager.velocity_pages = velocity_pages;
+        self.pager_timer = Some(cx.spawn(
             async move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
-                cx.background_executor().timer(delay).await;
-                let _ = this.update(cx, |this, cx| this.complete_detail_settle(settle_id, cx));
+                loop {
+                    cx.background_executor().timer(PAGER_STEP).await;
+                    let keep = this
+                        .update(cx, |this, cx| this.step_pager_ballistic(epoch, cx))
+                        .unwrap_or(false);
+                    if !keep {
+                        break;
+                    }
+                }
             },
         ));
         cx.notify();
     }
 
-    /// End of a release spring: open the target post or return to rest.
+    /// One spring step. Writes `page` (the render reads it) and notifies.
     #[cfg(target_os = "android")]
-    fn complete_detail_settle(&mut self, settle_id: u64, cx: &mut Context<Self>) {
-        let Some(settle) = self.detail_swipe.settle else {
-            return;
+    fn step_pager_ballistic(&mut self, epoch: u64, cx: &mut Context<Self>) -> bool {
+        if self.pager.epoch != epoch || self.pager.state != PagerState::Ballistic {
+            return false;
+        }
+        let Some(ballistic) = self.pager.ballistic.as_ref() else {
+            return false;
         };
-        if settle.settle_id != settle_id {
-            return;
+        let target = ballistic.target;
+        let now = Instant::now();
+        let dt = (now - ballistic.clock).as_secs_f32().min(0.033);
+        if let Some(ballistic) = self.pager.ballistic.as_mut() {
+            ballistic.clock = now;
         }
-        // Another path changed the post while the strip was springing.
-        if self.page != Page::Detail || self.detail != Some(settle.from_index) {
-            // That path already scheduled its own repaint; only drop the stale
-            // settle state. An extra notify here would rebuild the root again.
-            self.reset_detail_swipe();
-            return;
+        if dt <= 0.0 {
+            return true;
         }
-        self.detail_swipe.settle = None;
-        self.detail_swipe.dx = 0.0;
-        self.detail_swipe.drag_dx = 0.0;
-        self.detail_swipe.dy = 0.0;
-        self.detail_swipe.rendered_dx = 0.0;
-        self.detail_swipe.active = false;
-        self.detail_settle_timer = None;
-        if let Some(target) = settle.target {
-            // `select_detail` notifies once; the strip's already-rendered end
-            // state is the target page at x = 0, so the switch below is not a
-            // positional jump.
-            self.land_detail_swipe(target, cx);
+        let max = self.state.post_count().saturating_sub(1) as f32;
+        let next = pager_spring().step(
+            gpui::SpringState {
+                position: self.pager.page,
+                velocity: self.pager.velocity_pages,
+            },
+            target,
+            dt,
+        );
+        self.pager.page = next.position.clamp(0.0, max);
+        self.pager.velocity_pages = next.velocity;
+        let settled = (self.pager.page - target).abs() < 1e-3
+            && self.pager.velocity_pages.abs() < 0.01;
+        if settled {
+            self.pager.page = target.clamp(0.0, max);
+            self.pager.state = PagerState::Idle;
+            self.pager.ballistic = None;
+            self.pager.velocity_pages = 0.0;
+            self.commit_pager_page(target.clamp(0.0, max), cx);
+            false
+        } else {
+            cx.notify();
+            true
         }
-        // Snap-back: the spring's last frame already rendered the strip at
-        // rest. Dropping the settled state is not a visual change, so it must
-        // not request another rebuild.
     }
 
-    /// Switch to the post a swipe landed on.
+    /// Finish a page transition: make the settled coordinate the selected post.
     #[cfg(target_os = "android")]
-    fn land_detail_swipe(&mut self, target: usize, cx: &mut Context<Self>) {
-        self.select_detail(target, cx);
+    fn commit_pager_page(&mut self, target: f32, cx: &mut Context<Self>) {
+        if self.page != Page::Detail {
+            return;
+        }
+        let count = self.state.post_count();
+        if count == 0 {
+            return;
+        }
+        let index = (target.round() as isize).clamp(0, count as isize - 1) as usize;
+        // Keyboard/Back/another path changed the post mid-flight; never commit
+        // the stale page, just match the new selection.
+        if self.detail != self.pager.anchor_post {
+            self.pager.page = self.detail.map_or(0.0, |index| index as f32);
+            self.pager.state = PagerState::Idle;
+            self.pager.ballistic = None;
+            self.pager.velocity_pages = 0.0;
+            cx.notify();
+            return;
+        }
+        self.pager.page = index as f32;
+        self.pager.state = PagerState::Idle;
+        self.pager.ballistic = None;
+        self.pager.velocity_pages = 0.0;
+        if self.detail != Some(index) {
+            self.select_detail(index, cx);
+        } else {
+            cx.notify();
+        }
     }
 
-    /// Drop any in-flight swipe and its release timer.
+    /// Reset the pager to the selected post (selection change, close, or a new
+    /// result set). Drops any drag, ballistic and their timer.
     #[cfg(target_os = "android")]
-    fn reset_detail_swipe(&mut self) {
-        // Keep the counter monotonic so a stale settle timer can never match a
-        // later settle after this reset.
-        let settle_gen = self.detail_swipe.settle_gen;
-        self.detail_swipe = DetailSwipe {
-            settle_gen,
-            ..DetailSwipe::default()
+    fn reset_pager_to(&mut self, index: usize) {
+        let width = self.pager.width;
+        let epoch = self.pager.epoch.wrapping_add(1);
+        self.pager = Pager {
+            page: index as f32,
+            state: PagerState::Idle,
+            width,
+            velocity: Default::default(),
+            drag: None,
+            ballistic: None,
+            velocity_pages: 0.0,
+            epoch,
+            anchor_post: self.detail,
         };
-        self.detail_settle_timer = None;
+        self.pager_timer = None;
     }
 
     #[cfg(not(target_os = "android"))]
@@ -4094,7 +4146,7 @@ impl Root {
             {
                 self.set_sheet_open(false, cx);
             } else {
-                self.close_detail(cx);
+                self.close_detail(window, cx);
             }
             window.focus(&self.back_focus, cx);
         }
@@ -5725,7 +5777,7 @@ impl Root {
                 .active(|style| style.opacity(0.85))
                 .child("← Back")
                 .on_click(cx.listener(|this, _, window, cx| {
-                    this.close_detail(cx);
+                    this.close_detail(window, cx);
                     window.focus(&this.back_focus, cx);
                 }))
                 .into_any_element();
@@ -5945,18 +5997,6 @@ impl Root {
                 },
             );
 
-        #[cfg(target_os = "android")]
-        let swipe_prev_thumb = index
-            .checked_sub(1)
-            .and_then(|i| self.state.posts().get(i))
-            .and_then(|post| self.thumb_paths.get(&post.id).cloned());
-        #[cfg(target_os = "android")]
-        let swipe_next_thumb = self
-            .state
-            .posts()
-            .get(index + 1)
-            .and_then(|post| self.thumb_paths.get(&post.id).cloned());
-
         let media_box = div()
             .id("media-box")
             .relative()
@@ -5980,57 +6020,78 @@ impl Root {
             .child(media_box)
             .into_any_element();
 
-        // Android: a three-page strip (previous / current / next) that follows
-        // the finger and springs to a page on release. The neighbours are the
-        // already-decoded grid thumbnails, so showing them costs no network
-        // and no full-media load. A missing thumbnail is a black page.
+        // Android: Flutter-style pager. `page` is one continuous coordinate;
+        // the strip is anchored on floor(page) and shows four slots so a drag
+        // or ballistic can pass through more than one page. Neighbours are the
+        // already-decoded grid thumbnails; the selected post's slot holds the
+        // real media (loading view or image).
         #[cfg(target_os = "android")]
         let media_area = {
-            let page = || div().relative().flex_none().w(px(width)).h_full();
-            let thumb_page = |path: Option<PathBuf>| -> gpui::AnyElement {
-                match path {
-                    Some(path) => img(path)
-                        .size_full()
-                        .object_fit(ObjectFit::Contain)
+            // Flutter's applyViewportDimension: keep the page, drop gestures
+            // whose pointer coordinates belong to the old width, go idle.
+            if (self.pager.width - width).abs() > 0.5 {
+                self.pager.width = width;
+                self.pager.state = PagerState::Idle;
+                self.pager.drag = None;
+                self.pager.ballistic = None;
+                self.pager.velocity_pages = 0.0;
+                self.pager.epoch = self.pager.epoch.wrapping_add(1);
+                self.pager_timer = None;
+            }
+            let count = self.state.post_count().max(1);
+            let max = (count - 1) as f32;
+            let page = self.pager.page.clamp(0.0, max);
+            self.pager.page = page;
+            let anchor = (page.floor() as usize).min(count - 1);
+            let first = anchor as isize - 1;
+            let last = anchor as isize + 2;
+            let detail_index = self.detail;
+            let mut media_box = Some(media_box);
+            let mut slots: Vec<gpui::AnyElement> = Vec::with_capacity(PAGER_SLOTS);
+            for slot in first..=last {
+                let content: gpui::AnyElement = if slot < 0 || slot as usize >= count {
+                    div().size_full().bg(rgb(0x000000)).into_any_element()
+                } else {
+                    let slot = slot as usize;
+                    if detail_index == Some(slot) {
+                        match media_box.take() {
+                            Some(media_box) => media_box.into_any_element(),
+                            None => div().size_full().bg(rgb(0x000000)).into_any_element(),
+                        }
+                    } else {
+                        let thumb = self
+                            .state
+                            .posts()
+                            .get(slot)
+                            .and_then(|post| self.thumb_paths.get(&post.id).cloned());
+                        match thumb {
+                            Some(path) => img(path)
+                                .size_full()
+                                .object_fit(ObjectFit::Contain)
+                                .into_any_element(),
+                            None => div().size_full().bg(rgb(0x000000)).into_any_element(),
+                        }
+                    }
+                };
+                slots.push(
+                    div()
+                        .relative()
+                        .flex_none()
+                        .w(px(width))
+                        .h_full()
+                        .child(content)
                         .into_any_element(),
-                    None => div().size_full().bg(rgb(0x000000)).into_any_element(),
-                }
-            };
+                );
+            }
+            let left = (first as f32 - page) * width;
             let strip = div()
                 .absolute()
                 .top_0()
                 .h_full()
-                .w(px(width * 3.0))
+                .w(px(width * PAGER_SLOTS as f32))
+                .left(px(left))
                 .flex()
-                .child(page().child(thumb_page(swipe_prev_thumb)))
-                .child(page().child(media_box))
-                .child(page().child(thumb_page(swipe_next_thumb)));
-
-            let media_strip: gpui::AnyElement = if let Some(settle) = self.detail_swipe.settle {
-                // A fresh spring id per settle, starting exactly at the
-                // released (or grabbed) offset. The animator records every
-                // painted offset so a new gesture can take over from it.
-                let painted = self.detail_swipe.painted_offset.clone();
-                strip
-                    .with_spring(
-                        format!("detail-swipe-{}", settle.settle_id),
-                        gpui::SpringAnimation::new(swipe_spring())
-                            .to(settle.to)
-                            .from(settle.from)
-                            .with_epsilon(SWIPE_SPRING_EPSILON),
-                        move |element, offset| {
-                            painted.set(offset);
-                            element.left(px(offset - width))
-                        },
-                    )
-                    .into_any_element()
-            } else {
-                let offset = self.detail_swipe.dx.clamp(-width, width);
-                // Remember what is actually on screen; the release spring
-                // starts from this value, not from a newer touch sample.
-                self.detail_swipe.rendered_dx = offset;
-                strip.left(px(offset - width)).into_any_element()
-            };
+                .children(slots);
 
             let swipe_top = if self.chrome { ANDROID_CHROME_GUARD } else { 0.0 };
             let swipe_bottom = if self.sheet_open || self.sheet_visible_until.is_some() {
@@ -6038,34 +6099,62 @@ impl Root {
             } else {
                 height
             };
-            // Window-level capture listener, registered from a paint callback
-            // (element listeners are only offered scroll events while their
-            // own hitbox is in the hit-test scroll path; while the full image
-            // is downloading the loading view sits in front and paging was
-            // dropped). Capturing at the window makes the gesture independent
-            // of the media state; the start-position guards still exclude the
-            // chrome and sheet, and registering here scopes it to this page.
+            // Claim the touch at down time (capture phase). A claimed touch is
+            // never a tap/pan and never starts platform momentum; raw positions
+            // drive `page` and the explicit Ended runs the release math.
+            // The media error view's Retry button lives inside the media
+            // rectangle; claiming every touch there would swallow it. When the
+            // current post is in an error state, leave input to the element
+            // tree (paging is disabled until the post loads).
+            let pager_blocked = self
+                .detail_error
+                .as_ref()
+                .is_some_and(|(error_id, _)| Some(*error_id) == self.detail_post_id());
             let view = cx.entity();
-            let swipe_capture = gpui::canvas(
+            let pager_capture = gpui::canvas(
                 |_, _, _| {},
                 move |_, _, window, _cx| {
+                    let scale = window.scale_factor();
                     window.on_mouse_event(
-                        move |event: &gpui::ScrollWheelEvent,
+                        move |event: &gpui::TouchDragEvent,
                               phase: gpui::DispatchPhase,
-                              _window: &mut Window,
+                              window: &mut Window,
                               cx: &mut gpui::App| {
                             if phase != gpui::DispatchPhase::Capture {
                                 return;
                             }
-                            let _ = view.update(cx, |this, cx| {
-                                this.handle_detail_swipe(
-                                    event,
-                                    swipe_top,
-                                    swipe_bottom,
-                                    width,
-                                    cx,
-                                );
-                            });
+                            let start_y = event.start_position.y.as_f32();
+                            let in_media = start_y >= swipe_top && start_y < swipe_bottom;
+                            match event.phase {
+                                gpui::TouchPhase::Started => {
+                                    if !in_media || pager_blocked {
+                                        return;
+                                    }
+                                    // Claim: no synthetic tap, no pan, no fling.
+                                    window.prevent_default();
+                                    // Defensive: a details-sheet fling from a
+                                    // previous touch must not survive this one.
+                                    window.cancel_touch_momentum();
+                                    let _ = view.update(cx, |this, cx| {
+                                        this.pager_begin(event.position, cx);
+                                    });
+                                }
+                                gpui::TouchPhase::Moved => {
+                                    let _ = view.update(cx, |this, cx| {
+                                        this.pager_move(event.position, cx);
+                                    });
+                                }
+                                gpui::TouchPhase::Ended => {
+                                    let _ = view.update(cx, |this, cx| {
+                                        this.pager_end(event.position, false, scale, cx);
+                                    });
+                                }
+                                gpui::TouchPhase::Cancelled => {
+                                    let _ = view.update(cx, |this, cx| {
+                                        this.pager_end(event.position, true, scale, cx);
+                                    });
+                                }
+                            }
                         },
                     );
                 },
@@ -6075,8 +6164,8 @@ impl Root {
                 .absolute()
                 .inset_0()
                 .overflow_hidden()
-                .child(swipe_capture.absolute().inset_0())
-                .child(media_strip)
+                .child(pager_capture.absolute().inset_0())
+                .child(strip)
                 .into_any_element()
         };
 

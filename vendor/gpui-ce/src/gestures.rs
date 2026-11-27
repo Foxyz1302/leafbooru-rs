@@ -1061,6 +1061,14 @@ impl TouchGestureRecognizer {
         self.momentum.is_some()
     }
 
+    /// Drops any post-release fling momentum.
+    ///
+    /// Returns whether momentum was active. Used when the gesture's owner
+    /// disappears (for example, leaving the page that started the fling).
+    pub(crate) fn cancel_momentum(&mut self) -> bool {
+        self.momentum.take().is_some()
+    }
+
     /// Advances post-fling momentum by one frame, returning the scroll step
     /// to dispatch, or `None` when no momentum is in progress. The final step
     /// carries [`TouchPhase::Ended`] to close the synthetic scroll stream.

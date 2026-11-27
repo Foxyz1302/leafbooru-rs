@@ -37,3 +37,7 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 gpui_platform = { package = "gpui_ce_platform", version = "0.3.0", features = ["x11", "wayland"] }
 wgpu-external-frame = "0.1.1"
 mpv-engine = { path = "../vendor/mpv-engine", version = "0.2.1", default-features = false, features = ["export"] }
+
+# Android-only: the gesture velocity tracker used by the detail pager.
+[target.'cfg(target_os = "android")'.dependencies]
+gpui_ce_mobile = "0.3.0"
