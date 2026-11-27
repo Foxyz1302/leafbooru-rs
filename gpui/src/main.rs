@@ -25,10 +25,10 @@ use gpui_ce_elements::editable_text::{
 };
 use gpui_ce_wgpu::WgpuContextHandle;
 use leafbooru_core::{
-    AppState, BooruKind, BooruSource, DiskCache, FixtureSource, HttpBooru, MediaVariant,
-    Page as ResultPage, Post, PostId, SearchQuery, SourceCredentials, StoredAccount,
-    StoredSettings, TagKind, config_path, load_settings, save_settings, waterfall_layout,
-    SOURCE_FIXTURE, SOURCE_GELBOORU, SOURCE_SANKAKU,
+    AppState, BooruKind, BooruSource, DiskCache, FixtureSource, HttpBooru, MediaLocation,
+    MediaVariant, Page as ResultPage, Post, PostId, SearchQuery, SourceCredentials,
+    StoredAccount, StoredSettings, TagKind, config_path, load_settings, save_settings,
+    waterfall_layout, SOURCE_FIXTURE, SOURCE_GELBOORU, SOURCE_SANKAKU,
 };
 use mpv_engine::{Engine, ExportOptions, PlaybackEvent};
 use wgpu_external_frame::dma_buf::{DmaBufFormat, DmaBufFrame, DmaBufImporter, DmaBufPlane};
@@ -166,6 +166,37 @@ fn software_render_size(width: u32, height: u32) -> (u32, u32) {
         ((width * scale).round() as u32).max(1),
         ((height * scale).round() as u32).max(1),
     )
+}
+
+/// Configure mpv for one input and queue its load. Streams send the same user
+/// agent and host headers as the HTTP media fetch; paths behave as before.
+/// Header values stay comma-free: mpv joins entries with commas. Errors never
+/// include the URL or header text.
+fn load_video_input(engine: &Engine, input: &VideoInput) -> Result<(), String> {
+    match input {
+        VideoInput::Path(path) => engine
+            .load_when_ready(&path.to_string_lossy())
+            .map_err(|err| format!("mpv load failed: {err}")),
+        VideoInput::Stream(location) => {
+            engine
+                .set_property("user-agent", "Leafbooru/0.1")
+                .map_err(|err| format!("mpv user-agent failed: {err}"))?;
+            let fields = location
+                .headers
+                .iter()
+                .map(|(name, value)| format!("{name}: {value}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            if !fields.is_empty() {
+                engine
+                    .set_property("http-header-fields", fields)
+                    .map_err(|err| format!("mpv headers failed: {err}"))?;
+            }
+            engine
+                .load_when_ready(&location.url)
+                .map_err(|err| format!("mpv load failed: {err}"))
+        }
+    }
 }
 
 /// Diagnostic kill switch for the per-tile info/tag overlays. Run with
@@ -1163,6 +1194,14 @@ enum VideoMode {
     Software,
 }
 
+/// What mpv should play. HTTP sources stream their URL directly; fixtures and
+/// any source without a remembered URL use a downloaded local file.
+#[derive(Clone)]
+enum VideoInput {
+    Path(PathBuf),
+    Stream(MediaLocation),
+}
+
 struct VideoSession {
     engine: Arc<Engine>,
     mode: VideoMode,
@@ -1173,8 +1212,9 @@ struct VideoSession {
     texture: Option<wgpu::Texture>,
     importer: Option<DmaBufImporter>,
     started: Instant,
-    /// Prepared media file, reused when falling back from export to software.
-    path: PathBuf,
+    /// Stream URL or prepared file, reused when falling back from export to
+    /// software.
+    input: VideoInput,
     /// Software frames presented, also drives the periodic status line.
     frame_no: u64,
     /// mpv reported render work that has not been pulled yet. The software
@@ -1226,6 +1266,9 @@ struct Root {
     /// Written by the detail fetch worker, read by `poll_detail`. Held here so
     /// the display copy can be refreshed without re-rendering every chunk.
     detail_progress_shared: Option<Arc<Mutex<(u64, Option<u64>)>>>,
+    /// Stream URL remembered for the open video post; set instead of starting
+    /// a download worker when the source exposes a playable location.
+    detail_stream: Option<(PostId, MediaLocation)>,
     detail_job: Option<Receiver<(PostId, leafbooru_core::Result<PathBuf>)>>,
     detail_timer: Option<Task<()>>,
     detail_poll_active: bool,
@@ -1480,6 +1523,7 @@ impl Root {
             detail_error: None,
             detail_progress: None,
             detail_progress_shared: None,
+            detail_stream: None,
             detail_job: None,
             detail_timer: None,
             detail_poll_active: false,
@@ -2016,9 +2060,13 @@ impl Root {
                 let startup_poll = ticks % 8 == 0;
                 let alive = this
                     .update(cx, move |this, cx| {
+                        // Read the detail post before borrowing the session:
+                        // a stream failure is reported through `detail_error`.
+                        let detail_post = this.detail_post_id();
                         let Some(video) = this.video.as_mut() else {
                             return false;
                         };
+                        let stream_input = matches!(&video.input, VideoInput::Stream(_));
                         let mut changed = video.engine.render_update();
                         if changed {
                             video.frame_pending = true;
@@ -2032,8 +2080,24 @@ impl Root {
                             for event in video.engine.pump_events() {
                                 match event {
                                     PlaybackEvent::Failed { message, .. } => {
-                                        this.status =
-                                            format!("playback failed: {message}");
+                                        if stream_input {
+                                            // mpv's message can echo the URL;
+                                            // keep it out of the UI and show
+                                            // Retry instead. Never loop
+                                            // automatically.
+                                            this.status =
+                                                "playback failed: video stream unavailable"
+                                                    .to_owned();
+                                            if let Some(id) = detail_post {
+                                                this.detail_error = Some((
+                                                    id,
+                                                    "video stream unavailable".to_owned(),
+                                                ));
+                                            }
+                                        } else {
+                                            this.status =
+                                                format!("playback failed: {message}");
+                                        }
                                         changed = true;
                                     }
                                     PlaybackEvent::Ended { .. } => {
@@ -2095,12 +2159,20 @@ impl Root {
         }
     }
 
-    fn start_video(&mut self, path: PathBuf, width: u32, height: u32, cx: &mut Context<Self>) {
+    /// Surface a failed stream as a Retry-able detail error. The message is
+    /// deliberately short and never includes the URL or header text.
+    fn fail_stream_input(&mut self) {
+        if let Some(id) = self.detail_post_id() {
+            self.detail_error = Some((id, "video stream unavailable".to_owned()));
+        }
+    }
+
+    fn start_video(&mut self, input: VideoInput, width: u32, height: u32, cx: &mut Context<Self>) {
         // Export at display-useful size; a 4K source costs extra GPU copy and
         // sampling for pixels the window cannot show.
         let (width, height) = software_render_size(width, height);
         if self.forced_software {
-            self.start_software_video(path, width, height, cx);
+            self.start_software_video(input, width, height, cx);
             return;
         }
         // A previous session's callbacks must not look like work for this one.
@@ -2121,7 +2193,7 @@ impl Root {
         ) {
             self.status = format!("mpv exported render unavailable: {err}");
             self.forced_software = true;
-            self.start_software_video(path, width, height, cx);
+            self.start_software_video(input, width, height, cx);
             return;
         }
         // Pause before the queued load so audio does not start over the
@@ -2129,8 +2201,14 @@ impl Root {
         if let Err(err) = engine.set_paused(true) {
             self.status = format!("mpv pause failed: {err}");
         }
-        if let Err(err) = engine.load_when_ready(&path.to_string_lossy()) {
-            self.status = format!("mpv load failed: {err}");
+        if let Err(err) = load_video_input(&engine, &input) {
+            self.status = err;
+            // A stream that cannot even be queued has no session to wait on;
+            // surface it as a Retry-able error instead of a stuck spinner.
+            if matches!(&input, VideoInput::Stream(_)) {
+                self.fail_stream_input();
+                return;
+            }
         }
         self.apply_video_settings(&engine);
         self.video = Some(VideoSession {
@@ -2141,7 +2219,7 @@ impl Root {
             texture: None,
             importer: None,
             started: Instant::now(),
-            path,
+            input,
             frame_no: 0,
             frame_pending: false,
             startup_nudged: false,
@@ -2154,7 +2232,7 @@ impl Root {
 
     fn start_software_video(
         &mut self,
-        path: PathBuf,
+        input: VideoInput,
         width: u32,
         height: u32,
         cx: &mut Context<Self>,
@@ -2182,8 +2260,12 @@ impl Root {
         if let Err(err) = engine.set_paused(true) {
             self.status = format!("mpv pause failed: {err}");
         }
-        if let Err(err) = engine.load_when_ready(&path.to_string_lossy()) {
-            self.status = format!("mpv load failed: {err}");
+        if let Err(err) = load_video_input(&engine, &input) {
+            self.status = err;
+            if matches!(&input, VideoInput::Stream(_)) {
+                self.fail_stream_input();
+                return;
+            }
         }
         self.status = format!(
             "software readback · {}x{} · starting…",
@@ -2198,7 +2280,7 @@ impl Root {
             texture: None,
             importer: None,
             started: Instant::now(),
-            path,
+            input,
             frame_no: 0,
             frame_pending: false,
             startup_nudged: false,
@@ -2223,11 +2305,11 @@ impl Root {
         }
         if video.mode == VideoMode::Export {
             if startup && video.started.elapsed().as_secs() >= 2 {
-                let path = video.path.clone();
+                let input = video.input.clone();
                 let (width, height) = video.size;
                 self.forced_software = true;
                 self.video = None;
-                self.start_software_video(path, width, height, cx);
+                self.start_software_video(input, width, height, cx);
                 return;
             }
             let Some(frame) = video.engine.acquire_frame().ok().flatten() else {
@@ -3446,7 +3528,10 @@ impl Root {
         }
         if key != "enter" {
             let select = event.keystroke.modifiers.shift;
-            let control = event.keystroke.modifiers.control;
+            // Alt is the readline/emacs word-motion modifier; treat it like
+            // Ctrl in the hand-rolled masked field so alt+arrow and
+            // alt+backspace match the crate's text inputs.
+            let control = event.keystroke.modifiers.control || event.keystroke.modifiers.alt;
             if let Some(field) = self.active_field_mut(window) {
                 let mut mutated = false;
                 if control {
@@ -3857,6 +3942,7 @@ impl Root {
         self.detail_error = None;
         self.detail_progress = None;
         self.detail_progress_shared = None;
+        self.detail_stream = None;
         self.detail_job = None;
         self.detail_timer = None;
         self.detail_poll_active = false;
@@ -3871,6 +3957,16 @@ impl Root {
         self.reset_detail_media();
         let id = post.id;
         let is_video = post.is_video();
+        // An HTTP source can hand the player the URL directly: no download
+        // worker, no byte progress. Fixtures and sources without a remembered
+        // URL fall through to the existing worker path.
+        if is_video {
+            if let Some(location) = self.state.media_location(id, MediaVariant::Full) {
+                self.detail_stream = Some((id, location));
+                cx.notify();
+                return;
+            }
+        }
         self.detail_request = Some(id);
         let source = self.state.source();
         let cache_root = std::env::temp_dir().join("leafbooru-gpui-cache");
@@ -3911,7 +4007,11 @@ impl Root {
             || self
                 .detail_error
                 .as_ref()
-                .is_some_and(|(error_id, _)| *error_id == id);
+                .is_some_and(|(error_id, _)| *error_id == id)
+            || self
+                .detail_stream
+                .as_ref()
+                .is_some_and(|(stream_id, _)| *stream_id == id);
         if !known {
             self.load_detail_media(post, cx);
         }
@@ -4046,12 +4146,21 @@ impl Root {
             return div().id("detail-empty").into_any_element();
         };
         self.ensure_detail_media(&post, cx);
-        // The full file is already cached when `detail_ready` matches, so the
-        // engine can be started here without blocking on a network fetch.
-        if post.is_video() && self.video.is_none() {
-            if let Some((ready_id, path)) = self.detail_ready.clone() {
+        // Start the player once its input is known: a streamed URL first,
+        // otherwise the fully downloaded file. A recorded error wins so a
+        // failed stream does not restart on every render.
+        let input_failed = self
+            .detail_error
+            .as_ref()
+            .is_some_and(|(error_id, _)| *error_id == post.id);
+        if post.is_video() && self.video.is_none() && !input_failed {
+            if let Some((stream_id, location)) = self.detail_stream.clone() {
+                if stream_id == post.id {
+                    self.start_video(VideoInput::Stream(location), post.width, post.height, cx);
+                }
+            } else if let Some((ready_id, path)) = self.detail_ready.clone() {
                 if ready_id == post.id {
-                    self.start_video(path, post.width, post.height, cx);
+                    self.start_video(VideoInput::Path(path), post.width, post.height, cx);
                 }
             }
         }

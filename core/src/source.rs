@@ -1,4 +1,6 @@
-use crate::models::{MediaData, MediaVariant, Page, PostId, Result, SearchQuery};
+use crate::models::{
+    MediaData, MediaLocation, MediaVariant, Page, PostId, Result, SearchQuery,
+};
 
 /// A source of search results and media bytes. The rest of the app is
 /// UI-agnostic: implementations may be local fixtures, an HTTP API, or a
@@ -10,6 +12,12 @@ pub trait BooruSource: Send + Sync {
     fn search(&self, query: &SearchQuery) -> Result<Page>;
 
     fn media(&self, id: PostId, variant: MediaVariant) -> Result<MediaData>;
+
+    /// A URL the player can stream directly, when the source has one. The
+    /// default is `None`: callers then materialise the media via [`media`].
+    fn media_location(&self, _id: PostId, _variant: MediaVariant) -> Option<MediaLocation> {
+        None
+    }
 
     /// Fetch media while reporting download progress as
     /// `(downloaded_bytes, total_bytes)`, where `total_bytes` is `None` when

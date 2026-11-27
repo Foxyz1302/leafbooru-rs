@@ -6,7 +6,7 @@ Experimental Rust port of **leafbooru** in pursuit of better performance. **Goal
 
 - Always: `CARGO_TARGET_DIR=/home/foxyz/opencode-probe-target`. Never build into `/mnt/torrents` (disk was full; ~13 GB free).
 - `cargo check --workspace`
-- `cargo test -p leafbooru-core` (34 tests, offline/synthetic)
+- `cargo test -p leafbooru-core` (36 tests, offline/synthetic)
 - `cargo check -p leafbooru-renderer --features mpv,color-chain`
 - `cargo run -p leafbooru-desktop` (egui baseline/reference)
 - `cargo run -p leafbooru-gpui` (fast iteration only; debug gpui/wgpu is much slower)

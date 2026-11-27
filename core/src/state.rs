@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::cache::DiskCache;
 use crate::models::{
-    CoreError, MediaData, MediaVariant, Page, Post, PostId, Result, SearchQuery,
+    CoreError, MediaData, MediaLocation, MediaVariant, Page, Post, PostId, Result, SearchQuery,
 };
 use crate::source::BooruSource;
 
@@ -277,6 +277,12 @@ impl AppState {
 
     pub fn full_path(&self, id: PostId) -> Result<PathBuf> {
         Ok(self.fetch(id, MediaVariant::Full)?.1)
+    }
+
+    /// Direct stream location for a variant, when the source remembers one.
+    /// The player can then stream the URL instead of downloading it whole.
+    pub fn media_location(&self, id: PostId, variant: MediaVariant) -> Option<MediaLocation> {
+        self.source.media_location(id, variant)
     }
 
     /// Materialise media on disk and return its path. Used for video:

@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 
 use crate::models::{
-    CoreError, MediaData, MediaKind, MediaVariant, Page, Post, PostId, Result, SearchQuery, Tag,
-    TagKind,
+    CoreError, MediaData, MediaKind, MediaLocation, MediaVariant, Page, Post, PostId, Result,
+    SearchQuery, Tag, TagKind,
 };
 use crate::source::BooruSource;
 
@@ -59,6 +59,35 @@ impl BooruKind {
             Self::Gelbooru => 0,
             Self::Sankaku => 1,
         }
+    }
+}
+
+/// Headers the media host expects, in the order they should be sent.
+///
+/// `token` is Sankaku's bearer token. It is folded into an `Authorization`
+/// header here and must never be logged or included in an error string.
+fn media_headers(kind: BooruKind, token: Option<&str>) -> Vec<(String, String)> {
+    match kind {
+        BooruKind::Sankaku => {
+            let mut headers = vec![
+                ("api-version".to_owned(), "2".to_owned()),
+                (
+                    "Referer".to_owned(),
+                    "https://www.sankakucomplex.com/".to_owned(),
+                ),
+            ];
+            if let Some(token) = token.filter(|token| !token.is_empty()) {
+                headers.push(("Authorization".to_owned(), format!("Bearer {token}")));
+            }
+            headers
+        }
+        // The Gelbooru CDN 302s to an HTML page without a same-site Referer;
+        // the app then "fetches" HTML and fails to decode it. Flutter sends
+        // exactly this header too.
+        BooruKind::Gelbooru => vec![(
+            "Referer".to_owned(),
+            "https://gelbooru.com/".to_owned(),
+        )],
     }
 }
 
@@ -833,6 +862,23 @@ impl BooruSource for HttpBooru {
         self.media_with_progress(id, variant, &mut |_, _| {})
     }
 
+    /// Directly playable URL for the remembered media entry, with the same
+    /// headers `media_with_progress` sends.
+    fn media_location(&self, id: PostId, variant: MediaVariant) -> Option<MediaLocation> {
+        let url = self
+            .media_urls
+            .lock()
+            .ok()?
+            .get(&(id, variant))?
+            .url
+            .clone();
+        let token = self.token.lock().ok().and_then(|token| token.clone());
+        Some(MediaLocation {
+            url,
+            headers: media_headers(self.kind, token.as_deref()),
+        })
+    }
+
     fn media_with_progress(
         &self,
         id: PostId,
@@ -850,21 +896,9 @@ impl BooruSource for HttpBooru {
         // retry would have to discard the partial bytes.
         let response = self.send_retrying("media", || {
             let mut request = self.client.get(&entry.url);
-            match self.kind {
-                BooruKind::Sankaku => {
-                    request = request
-                        .header("api-version", "2")
-                        .header("Referer", "https://www.sankakucomplex.com/");
-                    if let Ok(Some(token)) = self.token.lock().as_deref() {
-                        request = request.bearer_auth(token);
-                    }
-                }
-                BooruKind::Gelbooru => {
-                    // The CDN 302s to an HTML page without a same-site
-                    // Referer; the app then "fetches" HTML and fails to
-                    // decode it. Flutter sends exactly this header too.
-                    request = request.header("Referer", "https://gelbooru.com/");
-                }
+            let token = self.token.lock().ok().and_then(|token| token.clone());
+            for (name, value) in media_headers(self.kind, token.as_deref()) {
+                request = request.header(name.as_str(), value.as_str());
             }
             request
         })?;
@@ -1069,6 +1103,74 @@ mod tests {
             unix_seconds_to_rfc3339(1_767_225_599),
             "2025-12-31T23:59:59Z"
         );
+    }
+
+    #[test]
+    fn media_headers_match_the_fetch_requests() {
+        let sankaku = media_headers(BooruKind::Sankaku, None);
+        assert_eq!(
+            sankaku,
+            vec![
+                ("api-version".to_owned(), "2".to_owned()),
+                (
+                    "Referer".to_owned(),
+                    "https://www.sankakucomplex.com/".to_owned()
+                ),
+            ]
+        );
+        let with_token = media_headers(BooruKind::Sankaku, Some("secret-token"));
+        assert_eq!(with_token.len(), 3);
+        assert_eq!(
+            with_token.last(),
+            Some(&(
+                "Authorization".to_owned(),
+                "Bearer secret-token".to_owned()
+            ))
+        );
+        // An empty token must not produce an Authorization header.
+        assert_eq!(media_headers(BooruKind::Sankaku, Some("")), sankaku);
+        // Gelbooru needs only the same-site Referer.
+        assert_eq!(
+            media_headers(BooruKind::Gelbooru, Some("secret-token")),
+            vec![("Referer".to_owned(), "https://gelbooru.com/".to_owned())]
+        );
+    }
+
+    #[test]
+    fn media_location_reads_the_remembered_url() {
+        let credentials = Arc::new(Mutex::new(SourceCredentials::default()));
+        let sankaku = HttpBooru::new(BooruKind::Sankaku, credentials).unwrap();
+        let post = parse_sankaku_post(&serde_json::json!({
+            "id": "77",
+            "file_url": "https://example.invalid/clip.mp4"
+        }));
+        sankaku.remember(&post);
+
+        let location = sankaku
+            .media_location(post.id, MediaVariant::Full)
+            .expect("remembered full URL");
+        assert_eq!(location.url, "https://example.invalid/clip.mp4");
+        assert!(location
+            .headers
+            .iter()
+            .any(|(name, value)| name == "api-version" && value == "2"));
+        // No token yet: no Authorization header and no leaked secret.
+        assert!(!location
+            .headers
+            .iter()
+            .any(|(name, _)| name == "Authorization"));
+
+        *sankaku.token.lock().unwrap() = Some("secret-token".to_owned());
+        let location = sankaku
+            .media_location(post.id, MediaVariant::Full)
+            .unwrap();
+        assert!(location.headers.iter().any(|(name, value)| {
+            name == "Authorization" && value == "Bearer secret-token"
+        }));
+
+        assert!(sankaku
+            .media_location(post.id.wrapping_add(1), MediaVariant::Full)
+            .is_none());
     }
 
     #[test]

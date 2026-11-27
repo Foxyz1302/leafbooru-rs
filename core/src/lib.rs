@@ -18,8 +18,8 @@ pub use config::{
 pub use fixtures::FixtureSource;
 pub use layout::{WaterfallLayout, WaterfallTile, contain_size, waterfall_layout};
 pub use models::{
-    CoreError, MediaData, MediaKind, MediaVariant, Page, Post, PostId, Result, SearchQuery, Tag,
-    TagKind,
+    CoreError, MediaData, MediaKind, MediaLocation, MediaVariant, Page, Post, PostId, Result,
+    SearchQuery, Tag, TagKind,
 };
 pub use net_source::{BooruKind, HttpBooru, SourceCredentials};
 pub use source::BooruSource;

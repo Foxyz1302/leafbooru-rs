@@ -169,3 +169,15 @@ pub struct MediaData {
     pub bytes: Vec<u8>,
     pub extension: String,
 }
+
+/// A directly playable media URL plus the headers its host requires.
+///
+/// Video shells hand this to the player so it can stream instead of
+/// downloading the whole file first. Headers may contain credentials; never
+/// log them or include them in error strings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MediaLocation {
+    pub url: String,
+    /// Header name/value pairs the player must send (no secrets logged).
+    pub headers: Vec<(String, String)>,
+}
