@@ -689,7 +689,10 @@ struct PhaseTotals {
     present: std::time::Duration,
     passes: u64,
     draws: u64,
-    shaded_solid_px: u64,
+    shaded_quad_px: u64,
+    shaded_shadow_px: u64,
+    shaded_underline_px: u64,
+    shaded_path_px: u64,
     shaded_img_px: u64,
     target_px: u64,
     gpu_ns: f64,
@@ -738,7 +741,10 @@ fn log_draw_phases(
         totals.present += now - rendered;
         totals.passes += u64::from(counters.passes);
         totals.draws += u64::from(counters.draws);
-        totals.shaded_solid_px += counters.shaded_solid_px;
+        totals.shaded_quad_px += counters.shaded_quad_px;
+        totals.shaded_shadow_px += counters.shaded_shadow_px;
+        totals.shaded_underline_px += counters.shaded_underline_px;
+        totals.shaded_path_px += counters.shaded_path_px;
         totals.shaded_img_px += counters.shaded_img_px;
         totals.target_px += target_px;
         if let Some(ns) = gpu_ns {
@@ -762,10 +768,17 @@ fn log_draw_phases(
             return;
         }
         let n = totals.frames.max(1) as f64;
-        let shaded_px = (totals.shaded_solid_px + totals.shaded_img_px) as f64;
+        let solid_px = totals.shaded_quad_px
+            + totals.shaded_shadow_px
+            + totals.shaded_underline_px
+            + totals.shaded_path_px;
+        let shaded_px = (solid_px + totals.shaded_img_px) as f64;
         let shaded_mpx = shaded_px / 1_000_000.0 / n;
         let img_mpx = totals.shaded_img_px as f64 / 1_000_000.0 / n;
-        let solid_mpx = totals.shaded_solid_px as f64 / 1_000_000.0 / n;
+        let quad_mpx = totals.shaded_quad_px as f64 / 1_000_000.0 / n;
+        let shadow_mpx = totals.shaded_shadow_px as f64 / 1_000_000.0 / n;
+        let underline_mpx = totals.shaded_underline_px as f64 / 1_000_000.0 / n;
+        let path_mpx = totals.shaded_path_px as f64 / 1_000_000.0 / n;
         let overdraw = if totals.target_px > 0 {
             shaded_px / totals.target_px as f64
         } else {
@@ -781,7 +794,8 @@ fn log_draw_phases(
         };
         log::info!(
             "draw phases: frames={} acquire={:.1}ms render={:.1}ms present={:.1}ms gpu={} \
-             passes={:.1} draws={:.1} shaded={:.2}Mpx overdraw={:.2}x img={:.2}Mpx solid={:.2}Mpx \
+             passes={:.1} draws={:.1} shaded={:.2}Mpx overdraw={:.2}x img={:.2}Mpx \
+             quad={:.2}Mpx shadow={:.2}Mpx ul={:.2}Mpx path={:.2}Mpx \
              atlas inserts={:.1} (mono={:.1} subpixel={:.1} image={:.1}) \
              atlas bytes={:.0} write_texture={:.1}/{:.0}B staging_allocs={:.1} copy_cmds={:.1}",
             totals.frames,
@@ -794,7 +808,10 @@ fn log_draw_phases(
             shaded_mpx,
             overdraw,
             img_mpx,
-            solid_mpx,
+            quad_mpx,
+            shadow_mpx,
+            underline_mpx,
+            path_mpx,
             totals.atlas_tiles as f64 / n,
             totals.monochrome_tiles as f64 / n,
             totals.subpixel_tiles as f64 / n,

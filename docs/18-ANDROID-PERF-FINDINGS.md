@@ -40,3 +40,21 @@ attribution of that area is the next open question.
 2. Reduce image cost: decode-time downscale to display size or mipmaps for
    image atlas tiles (~5 ms headroom).
 3. Re-measure on the phone at each step; gate: ≥90 fps full-res scrolling.
+
+## Update: root background fold → 120 fps
+
+The page root in `render_root` still painted a full-screen `0x141414` quad
+(separate from the wrapper background). Folding it into the clear colour too:
+
+| Phone, real scrolling | GPU | present | fps |
+|---|---|---|---|
+| before root fold | 13.6 ms | 11.5 ms | ~70 |
+| after root fold | **7.1 ms** | **0.7–2.6 ms** | **120** |
+
+Shaded area 6.15 → 3.13 Mpx (img 2.54, quads 0.59), overdraw 0.94×.
+Emulator: shaded 3.02 → 0.64 Mpx, GPU 0.3 → 0.1 ms.
+
+The clear colour now matches the real page background (`0x141414` grid, black
+detail). Remaining GPU 7.1 ms is mostly image tiles (2.54 Mpx of texture
+sampling, no mips); that is the next headroom item if 120 fps drops with 4K
+previews or on weaker GPUs.

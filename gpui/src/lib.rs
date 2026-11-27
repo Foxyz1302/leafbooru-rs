@@ -3941,13 +3941,16 @@ impl Root {
             .relative()
             .flex()
             .flex_col()
-            .size_full()
-            .bg(if detail_mode {
-                rgb(0x000000)
-            } else {
-                rgb(0x141414)
-            })
-            .text_color(rgb(0xdddddd))
+            .size_full();
+        // Android folds the page background into the swapchain clear; painting
+        // it here too is a full-screen SDF quad (~2.6 Mpx of overdraw).
+        #[cfg(not(target_os = "android"))]
+        let root = root.bg(if detail_mode {
+            rgb(0x000000)
+        } else {
+            rgb(0x141414)
+        });
+        let mut root = root.text_color(rgb(0xdddddd))
             // Keep a real focus target on the root so Escape/Back and the
             // Back action are on the focus dispatch path when no field is
             // focused.
@@ -6601,7 +6604,7 @@ impl Render for Root {
             let background = if self.page == Page::Detail {
                 [0.0, 0.0, 0.0, 1.0]
             } else {
-                [0x18 as f32 / 255.0, 0x18 as f32 / 255.0, 0x18 as f32 / 255.0, 1.0]
+                [0x14 as f32 / 255.0, 0x14 as f32 / 255.0, 0x14 as f32 / 255.0, 1.0]
             };
             gpui_ce_wgpu::set_clear_color(background);
         }

@@ -24,7 +24,7 @@ impl WgpuRenderer {
         frame_stats::record_shaded(
             quads,
             (self.target.width() as f32, self.target.height() as f32),
-            false,
+            frame_stats::ShadeKind::Quad,
             |quad| (quad.bounds, quad.content_mask.bounds),
         );
         let pipelines = &self.resources().pipelines;
@@ -47,7 +47,7 @@ impl WgpuRenderer {
         frame_stats::record_shaded(
             shadows,
             (self.target.width() as f32, self.target.height() as f32),
-            false,
+            frame_stats::ShadeKind::Shadow,
             |shadow| (shadow.bounds, shadow.content_mask.bounds),
         );
         let pipelines = &self.resources().pipelines;
@@ -69,7 +69,7 @@ impl WgpuRenderer {
         frame_stats::record_shaded(
             underlines,
             (self.target.width() as f32, self.target.height() as f32),
-            false,
+            frame_stats::ShadeKind::Underline,
             // The line's visible extent is already narrowed by `clip_bounds`; the
             // content mask may narrow it further.
             |underline| (underline.clip_bounds, underline.content_mask.bounds),
@@ -99,7 +99,7 @@ impl WgpuRenderer {
         frame_stats::record_shaded(
             sprites,
             (self.target.width() as f32, self.target.height() as f32),
-            true,
+            frame_stats::ShadeKind::Image,
             |sprite| (sprite.bounds, sprite.content_mask.bounds),
         );
         self.draw_instances_with_texture(
@@ -129,7 +129,7 @@ impl WgpuRenderer {
         frame_stats::record_shaded(
             sprites,
             (self.target.width() as f32, self.target.height() as f32),
-            true,
+            frame_stats::ShadeKind::Image,
             |sprite| (sprite.bounds, sprite.content_mask.bounds),
         );
         let resources = self.resources();
@@ -159,7 +159,7 @@ impl WgpuRenderer {
         frame_stats::record_shaded(
             sprites,
             (self.target.width() as f32, self.target.height() as f32),
-            true,
+            frame_stats::ShadeKind::Image,
             |sprite| (sprite.bounds, sprite.content_mask.bounds),
         );
         let pipelines = &self.resources().pipelines;
@@ -256,7 +256,7 @@ impl WgpuRenderer {
             (self.target.width() as f32, self.target.height() as f32),
             // Paths are solid/gradient fills composited from the intermediate target,
             // not atlas image samples.
-            false,
+            frame_stats::ShadeKind::Path,
             |path| (path.bounds, path.content_mask.bounds),
         );
         let sprite_count = path_types::sprite_count(paths);

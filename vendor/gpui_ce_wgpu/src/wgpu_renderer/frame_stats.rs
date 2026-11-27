@@ -12,10 +12,29 @@ pub(crate) struct FrameCounters {
     pub passes: u32,
     /// `RenderPass::draw` calls.
     pub draws: u32,
-    /// Clipped area of solid primitives (quads, shadows, underlines, paths).
-    pub shaded_solid_px: u64,
+    /// Clipped area per primitive family.
+    pub shaded_quad_px: u64,
+    pub shaded_shadow_px: u64,
+    pub shaded_underline_px: u64,
+    pub shaded_path_px: u64,
     /// Clipped area of image/atlas-sampled primitives (sprites, surfaces).
     pub shaded_img_px: u64,
+}
+
+impl FrameCounters {
+    pub(crate) fn shaded_solid_px(&self) -> u64 {
+        self.shaded_quad_px + self.shaded_shadow_px + self.shaded_underline_px + self.shaded_path_px
+    }
+}
+
+/// Which family a shaded primitive belongs to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ShadeKind {
+    Quad,
+    Shadow,
+    Underline,
+    Path,
+    Image,
 }
 
 /// Atlas upload work accumulated between frame log points.
@@ -48,7 +67,10 @@ mod imp {
             const { Cell::new(FrameCounters {
                 passes: 0,
                 draws: 0,
-                shaded_solid_px: 0,
+                shaded_quad_px: 0,
+                shaded_shadow_px: 0,
+                shaded_underline_px: 0,
+                shaded_path_px: 0,
                 shaded_img_px: 0,
             }) };
     }
@@ -74,7 +96,7 @@ mod imp {
     pub(crate) fn record_shaded<T>(
         items: &[T],
         viewport: (f32, f32),
-        textured: bool,
+        kind: super::ShadeKind,
         extent: impl Fn(&T) -> (Bounds<ScaledPixels>, Bounds<ScaledPixels>),
     ) {
         if items.is_empty() {
@@ -87,10 +109,23 @@ mod imp {
         }
         FRAME.with(|frame| {
             let mut counters = frame.get();
-            if textured {
-                counters.shaded_img_px = counters.shaded_img_px.saturating_add(area);
-            } else {
-                counters.shaded_solid_px = counters.shaded_solid_px.saturating_add(area);
+            match kind {
+                super::ShadeKind::Quad => {
+                    counters.shaded_quad_px = counters.shaded_quad_px.saturating_add(area);
+                }
+                super::ShadeKind::Shadow => {
+                    counters.shaded_shadow_px = counters.shaded_shadow_px.saturating_add(area);
+                }
+                super::ShadeKind::Underline => {
+                    counters.shaded_underline_px =
+                        counters.shaded_underline_px.saturating_add(area);
+                }
+                super::ShadeKind::Path => {
+                    counters.shaded_path_px = counters.shaded_path_px.saturating_add(area);
+                }
+                super::ShadeKind::Image => {
+                    counters.shaded_img_px = counters.shaded_img_px.saturating_add(area);
+                }
             }
             frame.set(counters);
         });
