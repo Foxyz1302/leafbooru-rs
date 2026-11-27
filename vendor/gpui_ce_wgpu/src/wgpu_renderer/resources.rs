@@ -40,6 +40,7 @@ pub(super) struct WgpuResources {
             target_os = "macos",
             target_os = "linux",
             target_os = "freebsd",
+            target_os = "android",
             all(target_os = "windows", feature = "wgpu-surfaces")
         )),
         allow(dead_code)

@@ -13,3 +13,8 @@ Based on gpui_ce_wgpu 0.3.0 (crates.io).
 
 All are cfg-gated to Android; desktop behavior is unchanged. Re-check on
 upgrade and remove if upstream gains the same options.
+
+4. **Texture surfaces on Android.** `surfaces.rs` selected
+   `surfaces/unsupported.rs` for Android; the `linux/freebsd` texture path
+   (downcast a `wgpu::Texture` and sample RGBA) is exactly what software video
+   needs. Added `target_os = "android"` to the same cfg gates as Linux.

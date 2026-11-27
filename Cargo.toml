@@ -4,7 +4,7 @@ members = ["core", "renderer", "desktop", "android", "gpui", "gpui-kit-probe"]
 # Vendored, patched dependencies. They are path dependencies, not members.
 # - mpv-engine: tiled DMA-BUF export for NVIDIA (see vendor/mpv-engine/PATCHES.md)
 # - wgpu-hal: backports VK_EXT_image_drm_format_modifier from wgpu-hal 30
-exclude = ["vendor/mpv-engine", "vendor/wgpu-hal", "vendor/wgpu-external-frame", "vendor/gpui_ce_mobile", "vendor/gpui_ce_wgpu"]
+exclude = ["vendor/mpv-engine", "vendor/wgpu-hal", "vendor/wgpu-external-frame", "vendor/gpui_ce_mobile", "vendor/gpui_ce_wgpu", "vendor/gpui-ce"]
 
 [patch.crates-io]
 wgpu-hal = { path = "vendor/wgpu-hal" }
@@ -13,6 +13,8 @@ wgpu-external-frame = { path = "vendor/wgpu-external-frame" }
 gpui_ce_mobile = { path = "vendor/gpui_ce_mobile" }
 # Disable 4x MSAA for path edges on Android (fill-rate experiment).
 gpui_ce_wgpu = { path = "vendor/gpui_ce_wgpu" }
+# Texture SurfaceSource variant enabled for Android (software video).
+gpui-ce = { path = "vendor/gpui-ce" }
 
 [workspace.package]
 version = "0.1.0"
