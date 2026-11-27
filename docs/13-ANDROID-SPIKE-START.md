@@ -19,6 +19,23 @@ checked against the actual crates/devices today, not inferred.
 PATH note: non-interactive shells do not inherit `~/.cargo/bin`; prefix commands
 with `export PATH="$HOME/.cargo/bin:$PATH"` or call binaries by absolute path.
 
+## Verified on device (2026-11-27)
+
+- APK builds (`cargo ndk` → 25 MB `libleafbooru_android.so` + Gradle debug APK
+  ~26 MB), installs, launches, and renders on the phone.
+- GPU: Adreno 710, **Vulkan** via `gpui_ce_wgpu` (downlevel warnings only).
+- Host path works exactly as documented in `host.rs`: plain `Activity` +
+  `SurfaceView`, render thread survives, `open_window` gets the pending surface.
+- Text, rounded quads and `overflow_y_scroll` render; touch drag scrolls.
+- `android-activity` is linked transitively and its entry glue references
+  `android_main`; a cdylib must define that symbol even when using the
+  host-driven path (upstream example does the same).
+- Settings: push the desktop `config.json` into the app's files dir and point
+  `LEAFBOORU_CONFIG_DIR` at it (the Java side passes `getFilesDir()`):
+  `adb push` → `adb shell run-as dev.foxyz.leafbooru cp … files/config.json`.
+  Core's `avif-native` feature is off for Android (no dav1d), so Gelbooru
+  JPEG/PNG thumbnails only.
+
 ## The base is gpui_ce_mobile 0.3.0 (matches our shell exactly)
 
 `gpui_ce_mobile 0.3.0` (crates.io, Apache-2.0) depends on **`gpui-ce = 0.3.0`** and

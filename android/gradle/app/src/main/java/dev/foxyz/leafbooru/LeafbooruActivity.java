@@ -1,11 +1,14 @@
 package dev.foxyz.leafbooru;
 
 import android.app.Activity;
+import android.os.Build;
 import android.os.Bundle;
 import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
+import android.view.View;
+import android.view.WindowInsets;
 
 /**
  * Host Activity for the leafbooru GPUI shell.
@@ -29,8 +32,31 @@ public class LeafbooruActivity extends Activity implements SurfaceHolder.Callbac
         super.onCreate(state);
         view = new SurfaceView(this);
         view.getHolder().addCallback(this);
+        installInsetsListener();
         setContentView(view);
-        nativeStart(HOST_ID, this);
+        nativeStart(HOST_ID, this, getFilesDir().getAbsolutePath());
+    }
+
+    /**
+     * Publishes safe-area insets in dp (== GPUI logical px, since the platform
+     * scale factor is the display density). Without this the status bar covers
+     * the top row.
+     */
+    private void installInsetsListener() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return;
+        }
+        view.setOnApplyWindowInsetsListener((v, insets) -> {
+            android.graphics.Insets bars = insets.getInsets(
+                    WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+            float density = density();
+            nativeInsets(
+                    Math.round(bars.top / density),
+                    Math.round(bars.bottom / density),
+                    Math.round(bars.left / density),
+                    Math.round(bars.right / density));
+            return insets;
+        });
     }
 
     private float density() {
@@ -80,7 +106,8 @@ public class LeafbooruActivity extends Activity implements SurfaceHolder.Callbac
         return true;
     }
 
-    private static native void nativeStart(long hostId, Activity activity);
+    private static native void nativeStart(long hostId, Activity activity, String filesDir);
+    private static native void nativeInsets(int top, int bottom, int left, int right);
     private static native void nativeSurfaceCreated(long hostId, Surface surface, float scale);
     private static native void nativeSurfaceDestroyed(long hostId);
     private static native void nativeResumed(long hostId);

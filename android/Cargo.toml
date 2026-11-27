@@ -9,6 +9,11 @@ publish.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[dependencies]
+# Android has no dav1d yet, so no AVIF decoding there; Gelbooru thumbs are
+# JPEG/PNG. Desktop keeps the default feature.
+leafbooru-core = { path = "../core", default-features = false }
+
 [target.'cfg(target_os = "android")'.dependencies]
 # Android platform backend for GPUI CE. It pins gpui-ce 0.3.0, the same
 # version the desktop shell uses, so UI code can eventually be shared.
@@ -17,7 +22,13 @@ gpui_ce_mobile = "0.3.0"
 # references `android_main`; every app linking it must define the symbol even
 # when it uses the host-driven path (as the upstream example does).
 android-activity = { version = "0.6", features = ["native-activity"] }
-gpui = { package = "gpui-ce", version = "0.3", default-features = false }
+gpui = { package = "gpui-ce", version = "0.3", default-features = false, features = [
+    # Decode JPEG/PNG thumbnails in `img()`; gpui only enables gif/webp by default.
+    "image-default-formats",
+] }
 jni = "0.22"
 ndk = { version = "0.9", features = ["nativewindow"] }
+# reqwest's rustls backend uses the platform verifier on Android, which must
+# be handed the JVM + application context once (see host.rs).
+rustls-platform-verifier = "0.7"
 log = "0.4"

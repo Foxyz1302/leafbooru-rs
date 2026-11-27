@@ -53,4 +53,8 @@ android {
 }
 
 dependencies {
+    // Kotlin component that bridges Rust's platform-verifier JNI calls to
+    // Android's TrustManager. Version must match the
+    // `rustls-platform-verifier-android` crate in Cargo.lock (0.2.0).
+    implementation("org.rustls:rustls-platform-verifier:0.2.0")
 }

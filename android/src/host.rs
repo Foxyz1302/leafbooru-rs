@@ -11,9 +11,10 @@ use gpui::{App, AppContext};
 use gpui_mobile::android::{host, init_logger, jni as platform_jni};
 use jni::{
     EnvUnowned, Outcome,
-    objects::{JClass, JObject},
+    objects::{JClass, JObject, JString},
     sys::{jfloat, jint, jlong},
 };
+use std::sync::atomic::Ordering;
 
 /// Starts the render thread and registers the window builder. Called once per
 /// Activity creation, but `host::start` is idempotent.
@@ -23,11 +24,50 @@ pub extern "system" fn Java_dev_foxyz_leafbooru_LeafbooruActivity_nativeStart<'c
     _class: JClass<'caller>,
     host_id: jlong,
     activity: JObject<'caller>,
+    files_dir: JString<'caller>,
 ) {
     init_logger();
     platform_jni::install_panic_hook();
 
     let outcome = unowned_env.with_env(|env| -> jni::errors::Result<()> {
+        // reqwest/rustls on Android verifies TLS through the platform, which
+        // needs the JVM and an application Context before the first request.
+        // The worker thread does not have a JNI env of its own, so do it here.
+        match env
+            .call_method(
+                &activity,
+                jni::jni_str!("getApplicationContext"),
+                jni::jni_sig!("()Landroid/content/Context;"),
+                &[],
+            )
+            .and_then(|value| value.l())
+        {
+            Ok(context) => {
+                if let Err(err) =
+                    rustls_platform_verifier::android::init_with_env(env, context)
+                {
+                    log::error!("rustls platform verifier init failed: {err}");
+                }
+            }
+            Err(err) => log::error!("getApplicationContext failed: {err}"),
+        }
+
+        // Android has no XDG dirs. Point the core at app-private storage
+        // before anything reads settings or the media cache.
+        let dir = files_dir.to_string();
+        if dir.starts_with('/') {
+            let root = std::path::Path::new(&dir);
+            let cache = root
+                .parent()
+                .map(|parent| parent.join("cache"))
+                .unwrap_or_else(|| root.join("cache"));
+            // SAFETY: called once from Activity.onCreate before the render
+            // thread starts and before any other thread reads these variables.
+            unsafe {
+                std::env::set_var("LEAFBOORU_CONFIG_DIR", root);
+                std::env::set_var("LEAFBOORU_CACHE_DIR", cache);
+            }
+        }
         if let Err(err) = host::set_activity(env, host_id as u64, &activity) {
             log::error!("set_activity failed: {err}");
         }
@@ -131,6 +171,19 @@ pub extern "system" fn Java_dev_foxyz_leafbooru_LeafbooruActivity_nativeKey<'cal
     meta_state: jint,
 ) {
     host::key(key_code, action, meta_state);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_foxyz_leafbooru_LeafbooruActivity_nativeInsets<'caller>(
+    _env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    top: jint,
+    bottom: jint,
+    _left: jint,
+    _right: jint,
+) {
+    crate::app::INSET_TOP.store(top.max(0), Ordering::Relaxed);
+    crate::app::INSET_BOTTOM.store(bottom.max(0), Ordering::Relaxed);
 }
 
 #[unsafe(no_mangle)]
