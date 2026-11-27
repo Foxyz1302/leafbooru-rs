@@ -697,6 +697,9 @@ struct PhaseTotals {
     target_px: u64,
     gpu_ns: f64,
     gpu_samples: u64,
+    max_gap: std::time::Duration,
+    max_present: std::time::Duration,
+    max_gpu_ns: f64,
     atlas_tiles: u64,
     monochrome_tiles: u64,
     subpixel_tiles: u64,
@@ -723,8 +726,14 @@ fn log_draw_phases(
     thread_local! {
         static TOTALS: RefCell<PhaseTotals> = RefCell::new(PhaseTotals::default());
         static SINCE: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+        static LAST_FRAME: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
     }
     let now = std::time::Instant::now();
+    let gap = LAST_FRAME.with(|last| {
+        let previous = last.get();
+        last.set(Some(now));
+        previous.map(|t| now - t).unwrap_or_default()
+    });
     let first = SINCE.with(|since| {
         if since.get().is_none() {
             since.set(Some(now));
@@ -738,7 +747,14 @@ fn log_draw_phases(
         totals.frames += 1;
         totals.acquire += acquired - start;
         totals.render += rendered - acquired;
-        totals.present += now - rendered;
+        let present = now - rendered;
+        totals.present += present;
+        if present > totals.max_present {
+            totals.max_present = present;
+        }
+        if gap > totals.max_gap {
+            totals.max_gap = gap;
+        }
         totals.passes += u64::from(counters.passes);
         totals.draws += u64::from(counters.draws);
         totals.shaded_quad_px += counters.shaded_quad_px;
@@ -750,6 +766,9 @@ fn log_draw_phases(
         if let Some(ns) = gpu_ns {
             totals.gpu_ns += ns;
             totals.gpu_samples += 1;
+            if ns > totals.max_gpu_ns {
+                totals.max_gpu_ns = ns;
+            }
         }
         totals.atlas_tiles += u64::from(atlas.tiles);
         totals.monochrome_tiles += u64::from(atlas.monochrome_tiles);
@@ -794,6 +813,7 @@ fn log_draw_phases(
         };
         log::info!(
             "draw phases: frames={} acquire={:.1}ms render={:.1}ms present={:.1}ms gpu={} \
+             max_gap={:.1}ms max_present={:.1}ms max_gpu={:.1}ms \
              passes={:.1} draws={:.1} shaded={:.2}Mpx overdraw={:.2}x img={:.2}Mpx \
              quad={:.2}Mpx shadow={:.2}Mpx ul={:.2}Mpx path={:.2}Mpx \
              atlas inserts={:.1} (mono={:.1} subpixel={:.1} image={:.1}) \
@@ -803,6 +823,9 @@ fn log_draw_phases(
             totals.render.as_secs_f64() * 1000.0 / n,
             totals.present.as_secs_f64() * 1000.0 / n,
             gpu,
+            totals.max_gap.as_secs_f64() * 1000.0,
+            totals.max_present.as_secs_f64() * 1000.0,
+            totals.max_gpu_ns / 1_000_000.0,
             totals.passes as f64 / n,
             totals.draws as f64 / n,
             shaded_mpx,
