@@ -5,7 +5,10 @@ Experimental Rust port of **leafbooru** in pursuit of better performance. **Goal
 ## Commands
 
 - Always: `CARGO_TARGET_DIR=/home/foxyz/opencode-probe-target`. Never build into `/mnt/torrents` (disk was full; ~13 GB free).
-- Cap build memory: run heavy builds under `systemd-run --user --scope -p MemoryHigh=10G -p MemoryMax=14G -- …` (cargo `-j 6`, Gradle `-Dorg.gradle.workers.max=2`). Uncapped parallel `rustc`/Gradle + the Android emulator (≈3 GB) have pushed the whole desktop into zram; the pages stay swapped until touched and the desktop lags afterwards. Stop the emulator and `./gradlew --stop` when done. The user can reclaim with `sudo sh -c 'swapoff /dev/zram0 && swapon /dev/zram0'` (zram is uncompressed RAM; only run with enough free RAM).
+- Cap build memory **and forbid build swap**; this is the real fix for the slowly-filling zram (a `--scope` does NOT enforce limits on this system, a transient *service* does):
+  `systemd-run --user --pipe --wait -p MemoryHigh=8G -p MemoryMax=12G -p MemorySwapMax=0 -- env CARGO_TARGET_DIR=/home/foxyz/opencode-probe-target cargo build --release -p leafbooru-gpui -j 6`
+  Gradle: `systemd-run --user --pipe --wait -p MemoryHigh=3G -p MemoryMax=5G -p MemorySwapMax=0 -- env JAVA_HOME=/usr/lib/jvm/java-21-openjdk ANDROID_HOME=/opt/android-sdk ./gradlew assembleDebug --no-daemon -Dorg.gradle.workers.max=2`
+  Verified: capped `cargo check` leaves zram unchanged (peak tracked by systemd, swap 0). Children (Gradle daemons) die with the unit, so no lingering daemons. If a build is OOM-killed inside the cap, lower `-j`/workers rather than raising the limit. Run the emulator under its own cap too and stop it when idle. One `sudo sh -c 'swapoff /dev/zram0 && swapon /dev/zram0'` reclaims pages already swapped before this rule; after the rule, builds should not add any.
 - `cargo check --workspace`
 - `cargo test -p leafbooru-core` (36 tests, offline/synthetic)
 - `cargo check -p leafbooru-renderer --features mpv,color-chain`
