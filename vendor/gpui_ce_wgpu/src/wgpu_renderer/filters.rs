@@ -8,7 +8,7 @@ use gpui_render::{
     shaders::blur::BlurUniforms,
 };
 
-use super::{WgpuRenderer, begin_color_render_pass, pipelines};
+use super::{WgpuRenderer, begin_color_render_pass, frame_stats, pipelines};
 
 pub(super) const FILTER_UNIFORMS_PER_COMPOSITE: u64 = 4;
 
@@ -52,6 +52,7 @@ impl WgpuRenderer {
             pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
         }
 
+        frame_stats::record_draw();
         pass.draw(0..pipeline.fixed_vertex_count(), 0..1);
     }
 

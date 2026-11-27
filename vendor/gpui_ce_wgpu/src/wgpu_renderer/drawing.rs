@@ -9,7 +9,7 @@ use gpui_render::shaders::interface::{self as shader_interface, BufferData};
 use super::{
     WgpuRenderer,
     buffers::{InstanceSlice, InstanceUpload},
-    frame, path_types, pipelines,
+    frame, frame_stats, path_types, pipelines,
 };
 
 impl WgpuRenderer {
@@ -171,6 +171,7 @@ impl WgpuRenderer {
     ) {
         pass.set_pipeline(pipeline);
         slice.set_data_bind_group(pass, bind_group);
+        frame_stats::record_draw();
         pass.draw(0..pipeline.fixed_vertex_count(), slice.range());
     }
 
@@ -251,6 +252,7 @@ impl WgpuRenderer {
             (path_intermediate_view, None)
         };
 
+        frame_stats::record_pass();
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("path_rasterization_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -278,6 +280,7 @@ impl WgpuRenderer {
             &[],
         );
         vertex_slice.set_data_bind_group(&mut pass, resources.instances.bind_group());
+        frame_stats::record_draw();
         pass.draw(vertex_slice.range(), 0..1);
         Ok(())
     }

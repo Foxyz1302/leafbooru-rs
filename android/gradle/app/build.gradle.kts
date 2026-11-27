@@ -14,7 +14,8 @@ android {
         versionName = "0.1.0"
 
         ndk {
-            abiFilters += listOf("arm64-v8a")
+            // arm64 for devices; x86_64 for the emulator.
+            abiFilters += listOf("arm64-v8a", "x86_64")
         }
     }
 

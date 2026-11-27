@@ -10,6 +10,8 @@ use parking_lot::Mutex;
 use std::{borrow::Cow, ops, sync::Arc};
 
 use crate::WgpuContext;
+use crate::wgpu_renderer::batch_atlas_uploads;
+use crate::wgpu_renderer::frame_stats::AtlasUploadStats;
 
 fn device_size_to_etagere(size: Size<DevicePixels>) -> etagere::Size {
     size2(size.width.0, size.height.0)
@@ -44,6 +46,8 @@ struct WgpuAtlasState {
     glyph_cache: GlyphAtlasCache,
     pending_uploads: Vec<PendingUpload>,
     next_texture_identity: u64,
+    /// Upload counters accumulated for the next Android phase log.
+    frame_stats: AtlasUploadStats,
 }
 
 pub struct WgpuTextureInfo {
@@ -69,6 +73,7 @@ impl WgpuAtlas {
             glyph_cache: Default::default(),
             pending_uploads: Vec::new(),
             next_texture_identity: 0,
+            frame_stats: AtlasUploadStats::default(),
         }))
     }
 
@@ -83,6 +88,14 @@ impl WgpuAtlas {
     pub fn before_frame(&self) {
         let mut lock = self.0.lock();
         lock.flush_uploads();
+    }
+
+    /// Returns the atlas upload counters accumulated since the last call and
+    /// resets them (Android phase logging).
+    #[allow(dead_code)]
+    pub(crate) fn take_frame_stats(&self) -> AtlasUploadStats {
+        let mut lock = self.0.lock();
+        std::mem::take(&mut lock.frame_stats)
     }
 
     pub fn get_texture_info(&self, id: AtlasTextureId) -> Option<WgpuTextureInfo> {
@@ -312,24 +325,56 @@ impl WgpuAtlasState {
             .map(|texture| swizzle_upload_data(bytes, texture.format))
             .unwrap_or_else(|| bytes.to_vec());
 
+        self.frame_stats.tiles += 1;
+        self.frame_stats.bytes += bytes.len() as u64;
+        match id.kind {
+            AtlasTextureKind::Monochrome => self.frame_stats.monochrome_tiles += 1,
+            AtlasTextureKind::Subpixel => self.frame_stats.subpixel_tiles += 1,
+            AtlasTextureKind::Polychrome => self.frame_stats.polychrome_tiles += 1,
+        }
+
         self.pending_uploads
             .push(PendingUpload { id, bounds, data });
     }
 
     fn flush_uploads(&mut self) {
-        for upload in self.pending_uploads.drain(..) {
-            let Some(texture) = self.storage.get(upload.id) else {
+        if self.pending_uploads.is_empty() {
+            return;
+        }
+        let uploads = std::mem::take(&mut self.pending_uploads);
+        // Batched uploads hold every tile in one staging buffer; fall back to
+        // per-tile uploads if a single frame queued an unusually large set.
+        const MAX_BATCHED_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
+        let payload_bytes: u64 = uploads.iter().map(|upload| upload.data.len() as u64).sum();
+        if batch_atlas_uploads() && payload_bytes <= MAX_BATCHED_UPLOAD_BYTES {
+            self.flush_uploads_batched(uploads);
+        } else {
+            self.flush_uploads_individually(uploads);
+        }
+    }
+
+    /// One `Queue::write_texture` per tile. wgpu allocates a staging buffer for
+    /// each call, so keep this path only for A/B measurement.
+    fn flush_uploads_individually(&mut self, uploads: Vec<PendingUpload>) {
+        for upload in uploads {
+            let Some((texture, bytes_per_pixel)) = self.storage.get(upload.id).map(|texture| {
+                (texture.texture.clone(), u32::from(texture.bytes_per_pixel()))
+            }) else {
                 continue;
             };
-            let bytes_per_pixel = texture.bytes_per_pixel();
+            let width = upload.bounds.size.width.0.max(0) as u32;
+            let height = upload.bounds.size.height.0.max(0) as u32;
+            if width == 0 || height == 0 {
+                continue;
+            }
 
             self.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
-                    texture: &texture.texture,
+                    texture: &texture,
                     mip_level: 0,
                     origin: wgpu::Origin3d {
-                        x: upload.bounds.origin.x.0 as u32,
-                        y: upload.bounds.origin.y.0 as u32,
+                        x: upload.bounds.origin.x.0.max(0) as u32,
+                        y: upload.bounds.origin.y.0.max(0) as u32,
                         z: 0,
                     },
                     aspect: wgpu::TextureAspect::All,
@@ -337,16 +382,123 @@ impl WgpuAtlasState {
                 &upload.data,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(upload.bounds.size.width.0 as u32 * bytes_per_pixel as u32),
+                    bytes_per_row: Some(width * bytes_per_pixel),
                     rows_per_image: None,
                 },
                 wgpu::Extent3d {
-                    width: upload.bounds.size.width.0 as u32,
-                    height: upload.bounds.size.height.0 as u32,
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            self.frame_stats.write_texture_calls += 1;
+            self.frame_stats.write_texture_bytes += upload.data.len() as u64;
+        }
+    }
+
+    /// Coalesce every queued tile into one staging buffer and one command
+    /// submission. wgpu allocates a staging buffer per `write_texture` call; on
+    /// Adreno that allocation dominates when many tiles arrive together.
+    fn flush_uploads_batched(&mut self, uploads: Vec<PendingUpload>) {
+        struct PlannedUpload {
+            texture: wgpu::Texture,
+            origin: wgpu::Origin3d,
+            width: u32,
+            height: u32,
+            row_bytes: u32,
+            pitch: u32,
+            offset: u64,
+            data: Vec<u8>,
+        }
+
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let mut plans = Vec::with_capacity(uploads.len());
+        let mut total_bytes = 0_u64;
+        for upload in uploads {
+            let Some((texture, bytes_per_pixel)) = self.storage.get(upload.id).map(|texture| {
+                (texture.texture.clone(), u32::from(texture.bytes_per_pixel()))
+            }) else {
+                continue;
+            };
+            let width = upload.bounds.size.width.0.max(0) as u32;
+            let height = upload.bounds.size.height.0.max(0) as u32;
+            if width == 0 || height == 0 {
+                continue;
+            }
+            let row_bytes = width * bytes_per_pixel;
+            // Buffer-to-texture copies require 256-byte row alignment.
+            let pitch = row_bytes.next_multiple_of(align);
+            plans.push(PlannedUpload {
+                texture,
+                origin: wgpu::Origin3d {
+                    x: upload.bounds.origin.x.0.max(0) as u32,
+                    y: upload.bounds.origin.y.0.max(0) as u32,
+                    z: 0,
+                },
+                width,
+                height,
+                row_bytes,
+                pitch,
+                offset: total_bytes,
+                data: upload.data,
+            });
+            total_bytes += u64::from(pitch) * u64::from(height);
+        }
+        if plans.is_empty() {
+            return;
+        }
+
+        let device = Arc::clone(&self.device);
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("atlas_upload_staging"),
+            size: total_bytes,
+            usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::MAP_WRITE,
+            mapped_at_creation: true,
+        });
+        {
+            let mut mapped = staging.slice(..).get_mapped_range_mut();
+            for plan in &plans {
+                let row_bytes = plan.row_bytes as usize;
+                for row in 0..plan.height as usize {
+                    let source = &plan.data[row * row_bytes..(row + 1) * row_bytes];
+                    let destination = plan.offset as usize + row * plan.pitch as usize;
+                    mapped
+                        .slice(destination..destination + row_bytes)
+                        .copy_from_slice(source);
+                }
+            }
+        }
+        staging.unmap();
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("atlas_upload"),
+        });
+        for plan in &plans {
+            encoder.copy_buffer_to_texture(
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &staging,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: plan.offset,
+                        bytes_per_row: Some(plan.pitch),
+                        rows_per_image: Some(plan.height),
+                    },
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &plan.texture,
+                    mip_level: 0,
+                    origin: plan.origin,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: plan.width,
+                    height: plan.height,
                     depth_or_array_layers: 1,
                 },
             );
         }
+        self.queue.submit([encoder.finish()]);
+        self.frame_stats.staging_allocations += 1;
+        self.frame_stats.copy_commands += plans.len() as u32;
     }
 }
 

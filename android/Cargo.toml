@@ -20,6 +20,10 @@ leafbooru-core = { path = "../core", default-features = false }
 # Android platform backend for GPUI CE. It pins gpui-ce 0.3.0, the same
 # version the desktop shell uses, so UI code can eventually be shared.
 gpui_ce_mobile = "0.3.0"
+# Direct handle on the renderer for the present-cost experiments in
+# docs/16-ADRENO-PRESENT-RESEARCH.md (resolved to the vendored fork by the
+# workspace `[patch.crates-io]` entry).
+gpui_ce_wgpu = "0.3.0"
 # The platform crate statically links android-activity, whose entry glue
 # references `android_main`; every app linking it must define the symbol even
 # when it uses the host-driven path (as the upstream example does).

@@ -10,7 +10,9 @@ use crate::{WgpuAtlas, WgpuContext};
 
 #[cfg(not(target_family = "wasm"))]
 use super::GpuContext;
-use super::{WgpuRenderer, WgpuSurfaceConfig};
+#[cfg(target_os = "android")]
+use super::frame_stats::{self, AtlasUploadStats, FrameCounters};
+use super::{WgpuRenderer, WgpuSurfaceConfig, skip_scene};
 
 #[cfg(not(target_family = "wasm"))]
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
@@ -207,7 +209,11 @@ impl WgpuRenderer {
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        let rendered = self.render_to_view(scene, &view);
+        let rendered = if skip_scene() {
+            self.clear_frame(&view)
+        } else {
+            self.render_to_view(scene, &view)
+        };
         #[cfg(target_os = "android")]
         let phase_rendered = std::time::Instant::now();
         if rendered {
@@ -221,8 +227,37 @@ impl WgpuRenderer {
             self.reconfigure_surface();
         }
         #[cfg(target_os = "android")]
-        log_draw_phases(scene, phase_start, phase_acquired, phase_rendered);
+        {
+            let counters = frame_stats::take_frame();
+            let atlas_stats = self.atlas.take_frame_stats();
+            log_draw_phases(phase_start, phase_acquired, phase_rendered, counters, atlas_stats);
+        }
         rendered
+    }
+
+    /// Clears the acquired swapchain image to a solid colour without drawing
+    /// the scene. Used by the `set_skip_scene` measurement switch.
+    fn clear_frame(&self, frame_view: &wgpu::TextureView) -> bool {
+        const SOLID: wgpu::Color = wgpu::Color {
+            r: 0.15,
+            g: 0.15,
+            b: 0.15,
+            a: 1.0,
+        };
+        let resources = self.resources();
+        let mut encoder = resources
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("gpui_skip_scene_clear"),
+            });
+        drop(super::begin_color_render_pass(
+            &mut encoder,
+            "skip_scene_clear",
+            frame_view,
+            wgpu::LoadOp::Clear(SOLID),
+        ));
+        resources.queue.submit([encoder.finish()]);
+        true
     }
 
     fn reconfigure_surface(&mut self) {
@@ -622,52 +657,98 @@ mod tests {
     }
 }
 
-/// Diagnostic: accumulate per-frame acquire/render/present wall time on
-/// Android and log one line every two seconds (docs/15 E4).
+/// Diagnostic: accumulate per-frame acquire/render/present wall time and the
+/// frame's renderer work counters on Android, then log one line every two
+/// seconds (docs/15 E4, docs/16 E3).
+#[cfg(target_os = "android")]
+#[derive(Default)]
+struct PhaseTotals {
+    frames: u32,
+    acquire: std::time::Duration,
+    render: std::time::Duration,
+    present: std::time::Duration,
+    passes: u64,
+    draws: u64,
+    atlas_tiles: u64,
+    monochrome_tiles: u64,
+    subpixel_tiles: u64,
+    polychrome_tiles: u64,
+    atlas_bytes: u64,
+    write_texture_calls: u64,
+    write_texture_bytes: u64,
+    staging_allocations: u64,
+    copy_commands: u64,
+}
+
 #[cfg(target_os = "android")]
 fn log_draw_phases(
-    scene: &Scene,
     start: std::time::Instant,
     acquired: std::time::Instant,
     rendered: std::time::Instant,
+    counters: FrameCounters,
+    atlas: AtlasUploadStats,
 ) {
     use std::cell::{Cell, RefCell};
     use std::time::Duration;
     thread_local! {
-        static ACC: RefCell<(u32, Duration, Duration, Duration)> =
-            const { RefCell::new((0, Duration::ZERO, Duration::ZERO, Duration::ZERO)) };
+        static TOTALS: RefCell<PhaseTotals> = RefCell::new(PhaseTotals::default());
         static SINCE: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
     }
     let now = std::time::Instant::now();
-    let _ = scene;
-    ACC.with(|acc| {
-        let mut acc = acc.borrow_mut();
-        acc.0 += 1;
-        acc.1 += acquired - start;
-        acc.2 += rendered - acquired;
-        acc.3 += now - rendered;
-        let first = SINCE.with(|since| {
-            if since.get().is_none() {
-                since.set(Some(now));
-                true
-            } else {
-                false
-            }
-        });
-        if !first {
-            let elapsed = SINCE.with(|since| since.get().map(|t| now - t).unwrap_or_default());
-            if elapsed >= Duration::from_secs(2) {
-                let n = acc.0.max(1) as f64;
-                log::info!(
-                    "draw phases: frames={} acquire={:.1}ms render={:.1}ms present={:.1}ms",
-                    acc.0,
-                    acc.1.as_secs_f64() * 1000.0 / n,
-                    acc.2.as_secs_f64() * 1000.0 / n,
-                    acc.3.as_secs_f64() * 1000.0 / n
-                );
-                *acc = (0, Duration::ZERO, Duration::ZERO, Duration::ZERO);
-                SINCE.with(|since| since.set(Some(now)));
-            }
+    let first = SINCE.with(|since| {
+        if since.get().is_none() {
+            since.set(Some(now));
+            true
+        } else {
+            false
         }
+    });
+    TOTALS.with(|totals| {
+        let mut totals = totals.borrow_mut();
+        totals.frames += 1;
+        totals.acquire += acquired - start;
+        totals.render += rendered - acquired;
+        totals.present += now - rendered;
+        totals.passes += u64::from(counters.passes);
+        totals.draws += u64::from(counters.draws);
+        totals.atlas_tiles += u64::from(atlas.tiles);
+        totals.monochrome_tiles += u64::from(atlas.monochrome_tiles);
+        totals.subpixel_tiles += u64::from(atlas.subpixel_tiles);
+        totals.polychrome_tiles += u64::from(atlas.polychrome_tiles);
+        totals.atlas_bytes += atlas.bytes;
+        totals.write_texture_calls += u64::from(atlas.write_texture_calls);
+        totals.write_texture_bytes += atlas.write_texture_bytes;
+        totals.staging_allocations += u64::from(atlas.staging_allocations);
+        totals.copy_commands += u64::from(atlas.copy_commands);
+        if first {
+            return;
+        }
+        let elapsed = SINCE.with(|since| since.get().map(|t| now - t).unwrap_or_default());
+        if elapsed < Duration::from_secs(2) {
+            return;
+        }
+        let n = totals.frames.max(1) as f64;
+        log::info!(
+            "draw phases: frames={} acquire={:.1}ms render={:.1}ms present={:.1}ms \
+             passes={:.1} draws={:.1} atlas inserts={:.1} (mono={:.1} subpixel={:.1} image={:.1}) \
+             atlas bytes={:.0} write_texture={:.1}/{:.0}B staging_allocs={:.1} copy_cmds={:.1}",
+            totals.frames,
+            totals.acquire.as_secs_f64() * 1000.0 / n,
+            totals.render.as_secs_f64() * 1000.0 / n,
+            totals.present.as_secs_f64() * 1000.0 / n,
+            totals.passes as f64 / n,
+            totals.draws as f64 / n,
+            totals.atlas_tiles as f64 / n,
+            totals.monochrome_tiles as f64 / n,
+            totals.subpixel_tiles as f64 / n,
+            totals.polychrome_tiles as f64 / n,
+            totals.atlas_bytes as f64 / n,
+            totals.write_texture_calls as f64 / n,
+            totals.write_texture_bytes as f64 / n,
+            totals.staging_allocations as f64 / n,
+            totals.copy_commands as f64 / n,
+        );
+        *totals = PhaseTotals::default();
+        SINCE.with(|since| since.set(Some(now)));
     });
 }

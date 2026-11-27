@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use std::ops::Range;
 
 use gpui::{
-    Animation, AnimationExt, App, Bounds, ClipboardItem, ContentMask, Context,
+    Animation, AnimationExt, App, Bounds, ClipboardItem, ColorExt as _, ContentMask, Context,
     ElementInputHandler, EntityInputHandler, FocusHandle, Focusable as _, Font, ImageSource,
     IntoElement, KeyDownEvent, ObjectFit, PaintQuad, Pixels, Point, Render, ScrollHandle,
     ShapedLine, SpringAnimation, Subscription, SurfaceSource, Task, TextAlign, TextRun,
@@ -151,17 +151,24 @@ fn spinner(id: &'static str, size: f32, color: gpui::Rgba) -> gpui::AnyElement {
         .h(px(size))
         .with_animation(
             id,
-            Animation::new(millis(1000)).repeat_synced(),
+            // 20 fps is plenty for the pulse and keeps a visible spinner from
+            // re-rendering the root at display rate (docs/08).
+            Animation::new(millis(1000))
+                .repeat_synced()
+                .with_max_fps(20.0),
             move |_, delta| {
                 let dots: Vec<gpui::AnyElement> = (0..3)
                     .map(|index| {
                         let phase = (delta + index as f32 / 3.0) % 1.0;
                         let wave = 0.5 - 0.5 * (phase * std::f32::consts::TAU).cos();
+                        // Fold the pulse into the colour alpha. Element
+                        // `.opacity()` would give every dot a full-viewport
+                        // offscreen layer in gpui-ce; a colour costs nothing.
+                        let pulse = color.opacity(0.25 + 0.75 * wave);
                         div()
                             .size(px(dot))
                             .rounded_full()
-                            .bg(color)
-                            .opacity(0.25 + 0.75 * wave)
+                            .bg(pulse)
                             .into_any_element()
                     })
                     .collect();
@@ -727,14 +734,20 @@ fn detail_loading_view(
         .justify_center()
         .gap_2();
     if let Some(path) = preview_path {
-        view = view.child(
-            img(path)
-                .absolute()
-                .inset_0()
-                .size_full()
-                .object_fit(ObjectFit::Contain)
-                .opacity(preview_opacity),
-        );
+        let image = img(path)
+            .absolute()
+            .inset_0()
+            .size_full()
+            .object_fit(ObjectFit::Contain);
+        // Element opacity gives the image a viewport-sized offscreen layer in
+        // gpui-ce; omit the style entirely when full brightness is wanted
+        // (Android always passes 1.0).
+        let image = if preview_opacity < 1.0 {
+            image.opacity(preview_opacity)
+        } else {
+            image
+        };
+        view = view.child(image);
     }
     match progress {
         Some((downloaded, Some(total))) if total > 0 => {
@@ -1381,11 +1394,6 @@ pub struct Root {
     /// Android-only horizontal swipe state over the detail media.
     #[cfg(target_os = "android")]
     detail_swipe: DetailSwipe,
-    /// Post a swipe just landed on. Its media skips the 200 ms fade and its
-    /// loading preview stays at full brightness, so the page switch matches
-    /// the neighbour page that was already on screen (no black flash).
-    #[cfg(target_os = "android")]
-    detail_swipe_landed: Option<PostId>,
     /// Runs until the swipe's release spring has settled, then commits or resets.
     #[cfg(target_os = "android")]
     detail_settle_timer: Option<Task<()>>,
@@ -1656,8 +1664,6 @@ impl Root {
             detail_scroll: ScrollHandle::new(),
             #[cfg(target_os = "android")]
             detail_swipe: DetailSwipe::default(),
-            #[cfg(target_os = "android")]
-            detail_swipe_landed: None,
             #[cfg(target_os = "android")]
             detail_settle_timer: None,
             scroll: ScrollHandle::new(),
@@ -2407,14 +2413,10 @@ impl Root {
         // not request another rebuild.
     }
 
-    /// Switch to the post a swipe landed on, and mark it so its media does not
-    /// fade in from black after the switch.
+    /// Switch to the post a swipe landed on.
     #[cfg(target_os = "android")]
     fn land_detail_swipe(&mut self, target: usize, cx: &mut Context<Self>) {
-        let landed_id = self.state.posts().get(target).map(|post| post.id);
         self.select_detail(target, cx);
-        // `select_detail` resets the swipe state, so set this afterwards.
-        self.detail_swipe_landed = landed_id;
     }
 
     /// Drop any in-flight swipe and its release timer.
@@ -2427,7 +2429,6 @@ impl Root {
             settle_gen,
             ..DetailSwipe::default()
         };
-        self.detail_swipe_landed = None;
         self.detail_settle_timer = None;
     }
 
@@ -3699,6 +3700,18 @@ impl Root {
     }
 
     fn render_root(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        #[cfg(target_os = "android")]
+        {
+            static LOGGED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                log::info!(
+                    "android viewport={:?} scale={}",
+                    window.viewport_size(),
+                    window.scale_factor()
+                );
+            }
+        }
         self.record_perf_render();
         let available = window.viewport_size();
         let window_width = available.width.as_f32();
@@ -4263,7 +4276,7 @@ impl Root {
                     // preview happens to be animated. Animated Img elements
                     // request a frame on every layout pass, which would force
                     // the whole grid to re-render forever.
-                    img(path.clone())
+                    let image = img(path.clone())
                         .size_full()
                         .object_fit(ObjectFit::Cover)
                         .with_loading(|| {
@@ -4286,13 +4299,24 @@ impl Root {
                                     .child(format!("Image unavailable · post {source_id}"))
                                     .into_any_element()
                             }
-                        })
-                        .with_animation(
-                            ("thumb-in", id),
-                            Animation::new(millis(150)).with_easing(ease_out_quint()),
-                            |image, delta| image.opacity(delta),
-                        )
-                        .into_any_element()
+                        });
+                    // Element opacity allocates a viewport-sized offscreen
+                    // layer in gpui-ce, so Android shows the thumbnail
+                    // immediately instead of fading it in.
+                    #[cfg(target_os = "android")]
+                    {
+                        image.into_any_element()
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        image
+                            .with_animation(
+                                ("thumb-in", id),
+                                Animation::new(millis(150)).with_easing(ease_out_quint()),
+                                |image, delta| image.opacity(delta),
+                            )
+                            .into_any_element()
+                    }
                 } else if self.thumb_no_preview.contains(&id) {
                     div()
                         .size_full()
@@ -4706,13 +4730,14 @@ impl Root {
             self.page = Page::Grid;
             return div().id("detail-empty").into_any_element();
         };
-        // A swipe shows the neighbour page (its cached thumbnail) before the
-        // switch. Keep that appearance across the switch: the loading preview
-        // stays at full brightness and the full media skips its black fade-in.
+        // Element `.opacity()` on a large image creates a viewport-sized
+        // offscreen layer in gpui-ce. Android therefore skips detail media
+        // fades and keeps the loading preview fully visible; desktop keeps
+        // the existing dim preview.
         #[cfg(target_os = "android")]
-        let swipe_landed = self.detail_swipe_landed == Some(post.id);
+        let detail_preview_opacity = 1.0;
         #[cfg(not(target_os = "android"))]
-        let swipe_landed = false;
+        let detail_preview_opacity = 0.4;
         self.ensure_detail_media(&post, cx);
         // Start the player once its input is known: a streamed URL first,
         // otherwise the fully downloaded file. A recorded error wins so a
@@ -4860,12 +4885,21 @@ impl Root {
                 .items_center()
                 .justify_center()
                 .children(loading_preview.map(|preview| {
-                    img(preview)
+                    let preview = img(preview)
                         .absolute()
                         .inset_0()
                         .size_full()
-                        .object_fit(ObjectFit::Contain)
-                        .opacity(0.85)
+                        .object_fit(ObjectFit::Contain);
+                    // Element opacity would allocate a viewport-sized layer;
+                    // Android shows the preview at full opacity instead.
+                    #[cfg(target_os = "android")]
+                    {
+                        preview.into_any_element()
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        preview.opacity(0.85).into_any_element()
+                    }
                 }))
                 .child(
                     img(path.clone())
@@ -4886,11 +4920,15 @@ impl Root {
                                 .into_any_element()
                         }),
                 );
-            if swipe_landed {
-                // The page was already on screen as the swipe's neighbour;
-                // fading it from black would read as a flash at the switch.
+            // Element opacity on the still would create a viewport-sized
+            // offscreen layer per frame in gpui-ce. Android shows the media
+            // immediately; desktop keeps the 200 ms fade.
+            #[cfg(target_os = "android")]
+            {
                 still.into_any_element()
-            } else {
+            }
+            #[cfg(not(target_os = "android"))]
+            {
                 still
                     .with_animation(
                         detail_media_animation_id(post.id, &path),
@@ -4904,7 +4942,7 @@ impl Root {
                 pending_label,
                 loading_preview,
                 loading_progress,
-                if swipe_landed { 1.0 } else { 0.4 },
+                detail_preview_opacity,
                 "spinner-detail-still",
             )
         };

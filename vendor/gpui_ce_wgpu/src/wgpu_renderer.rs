@@ -30,15 +30,20 @@ mod buffers;
 mod drawing;
 mod filters;
 mod frame;
+pub(crate) mod frame_stats;
 #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
 mod headless;
 mod path_types;
 mod pipelines;
 mod platform;
+mod render_flags;
 mod resources;
 mod settings;
 mod surfaces;
 mod target;
+
+pub use render_flags::{set_batch_atlas_uploads, set_skip_scene};
+pub(crate) use render_flags::{batch_atlas_uploads, skip_scene};
 
 #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
 pub use headless::WgpuHeadlessRenderer;
@@ -295,6 +300,7 @@ fn begin_color_render_pass<'encoder>(
     target: &'encoder wgpu::TextureView,
     load: wgpu::LoadOp<wgpu::Color>,
 ) -> wgpu::RenderPass<'encoder> {
+    frame_stats::record_pass();
     encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some(label),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {

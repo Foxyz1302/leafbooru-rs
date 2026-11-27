@@ -5487,6 +5487,7 @@ dependencies = [
  "android-activity",
  "gpui-ce",
  "gpui_ce_mobile",
+ "gpui_ce_wgpu",
  "jni 0.22.4",
  "leafbooru-core",
  "leafbooru-gpui",

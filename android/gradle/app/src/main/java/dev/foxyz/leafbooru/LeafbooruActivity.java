@@ -33,8 +33,6 @@ import android.widget.EditText;
  */
 public class LeafbooruActivity extends Activity implements SurfaceHolder.Callback {
     private static final long HOST_ID = 1;
-    /** Swapchain render scale; gpui_ce_wgpu uses the same factor on Android. */
-    private static final float RENDER_SCALE = 1.0f;
 
     static {
         System.loadLibrary("leafbooru_android");
@@ -79,14 +77,7 @@ public class LeafbooruActivity extends Activity implements SurfaceHolder.Callbac
                     + "/" + bars.left + "/" + bars.right + " imeBottom=" + ime.bottom);
             // Physical pixels: the platform stores insets in device pixels and
             // converts with the surface scale factor.
-            // Insets arrive in display pixels; the swapchain is RENDER_SCALE
-            // of the display, so convert them to surface pixels.
-            nativeInsets(
-                    Math.round(bars.top * RENDER_SCALE),
-                    Math.round(bars.bottom * RENDER_SCALE),
-                    Math.round(bars.left * RENDER_SCALE),
-                    Math.round(bars.right * RENDER_SCALE),
-                    Math.round(ime.bottom * RENDER_SCALE));
+            nativeInsets(bars.top, bars.bottom, bars.left, bars.right, ime.bottom);
             return insets;
         });
     }
@@ -98,13 +89,13 @@ public class LeafbooruActivity extends Activity implements SurfaceHolder.Callbac
     @Override
     public void surfaceCreated(SurfaceHolder holder) {
         requestHighFrameRate(holder.getSurface());
-        nativeSurfaceCreated(HOST_ID, holder.getSurface(), density() * RENDER_SCALE);
+        nativeSurfaceCreated(HOST_ID, holder.getSurface(), density());
     }
 
     @Override
     public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
         requestHighFrameRate(holder.getSurface());
-        nativeSurfaceCreated(HOST_ID, holder.getSurface(), density() * RENDER_SCALE);
+        nativeSurfaceCreated(HOST_ID, holder.getSurface(), density());
     }
 
     /** The NDK path's API-level probe fails on newer Android; ask from Java. */

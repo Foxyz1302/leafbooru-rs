@@ -89,6 +89,15 @@ pub extern "system" fn Java_dev_foxyz_leafbooru_LeafbooruActivity_nativeStart<'c
             {
                 log::error!("open_window failed: {err:#}");
             }
+
+            // docs/16 E2: set this to true (and rebuild) to clear the
+            // swapchain to a solid colour every frame instead of drawing the
+            // scene, which measures the full-size present/GPU floor.
+            const SKIP_SCENE_FOR_PRESENT_FLOOR: bool = false;
+            if SKIP_SCENE_FOR_PRESENT_FLOOR {
+                gpui_ce_wgpu::set_skip_scene(true);
+                log::info!("present-floor measurement: scene drawing disabled");
+            }
         });
     });
 }

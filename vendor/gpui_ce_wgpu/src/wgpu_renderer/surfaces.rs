@@ -11,6 +11,14 @@ use gpui_render::shaders::{
 };
 
 use super::{WgpuRenderer, frame};
+#[cfg(any(
+    all(target_family = "wasm", feature = "custom-gpu"),
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "freebsd",
+    all(target_os = "windows", feature = "wgpu-surfaces")
+))]
+use super::frame_stats;
 
 #[cfg(target_os = "macos")]
 #[path = "surfaces/macos.rs"]
@@ -149,6 +157,7 @@ impl WgpuRenderer {
             &binding.bind_group,
             &[uniform_offset],
         );
+        frame_stats::record_draw();
         pass.draw(0..resources.pipelines.surfaces.fixed_vertex_count(), 0..1);
         Ok(())
     }

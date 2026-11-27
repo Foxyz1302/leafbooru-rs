@@ -9,4 +9,5 @@ pub use wgpu_context::*;
 pub use wgpu_renderer::WgpuHeadlessRenderer;
 pub use wgpu_renderer::{
     FontRasterizationSettings, GpuContext, SubpixelOrder, WgpuRenderer, WgpuSurfaceConfig,
+    set_batch_atlas_uploads, set_skip_scene,
 };
