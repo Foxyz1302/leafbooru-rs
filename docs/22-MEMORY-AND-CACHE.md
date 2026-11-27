@@ -81,8 +81,11 @@ graphs, because zram's pages are RAM and count as used.
 ## Optional system tuning (recommended, needs sudo)
 
 The app no longer creates the problem, but zram is still uncapped. Bound its
-RAM cost so no future tmpfs/anon spike can eat 9 GiB again. In
-`/etc/systemd/zram-generator.conf`:
+RAM cost so no future tmpfs/anon spike can eat 8.5 GiB again. In
+`/etc/systemd/zram-generator.conf` (zram-generator 1.2.1; `zram-resident-limit`
+is documented in `zram-generator.conf(5)` as "the maximum resident memory
+limit of the zram device (or 0 for no limit)", default 0, independent of
+writeback):
 
 ```ini
 [zram0]
