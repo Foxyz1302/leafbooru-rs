@@ -48,6 +48,8 @@ pub struct StoredSettings {
     pub video_loop: bool,
     /// Show the diagnostic performance overlay (UI/video frame pacing).
     pub perf_hud: bool,
+    /// Grid layout: `waterfall` (masonry) or `justified` (full-width rows).
+    pub grid_layout: String,
 }
 
 impl Default for StoredSettings {
@@ -61,6 +63,7 @@ impl Default for StoredSettings {
             video_muted: false,
             video_loop: false,
             perf_hud: false,
+            grid_layout: "waterfall".to_owned(),
         }
     }
 }

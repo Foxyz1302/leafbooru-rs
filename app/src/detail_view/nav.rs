@@ -45,6 +45,10 @@ impl DetailView {
         cx: &mut Context<Self>,
     ) {
         let key = event.keystroke.key.to_ascii_lowercase();
+        let shift = event.keystroke.modifiers.shift;
+        if self.on_video_key(&key, shift, window, cx) {
+            return;
+        }
         match key.as_str() {
             "escape" | "browserback" | "back" => self.back(window, cx),
             "left" | "arrowleft" | "pageup" => self.page_by(-1, window, cx),

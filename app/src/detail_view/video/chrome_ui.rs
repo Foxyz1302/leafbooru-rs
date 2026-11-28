@@ -25,6 +25,8 @@ struct ChromeSnapshot {
     pub looping: bool,
     pub speed: f64,
     pub buffering: bool,
+    /// Fraction of the media buffered ahead of the play position.
+    pub buffered: f32,
 }
 
 /// One user interaction from the chrome.
@@ -45,15 +47,26 @@ enum ChromeAction {
 impl DetailView {
     fn video_chrome_snapshot(&self) -> ChromeSnapshot {
         let (volume, muted, looping) = self.video_prefs();
-        let (playing, position, duration, buffering) = match self.video.player.borrow().as_ref() {
-            Some(player) => (
-                !player.is_paused(),
-                player.position(),
-                player.duration(),
-                !player.has_frame(),
-            ),
-            None => (false, 0.0, 0.0, true),
-        };
+        let (playing, position, duration, buffering, buffered) =
+            match self.video.player.borrow().as_ref() {
+                Some(player) => {
+                    let duration = player.duration();
+                    let ahead = player.buffered_ahead();
+                    let buffered = if duration > 0.0 {
+                        ((player.position() + ahead) / duration).clamp(0.0, 1.0) as f32
+                    } else {
+                        0.0
+                    };
+                    (
+                        !player.is_paused(),
+                        player.position(),
+                        duration,
+                        player.is_buffering(),
+                        buffered,
+                    )
+                }
+                None => (false, 0.0, 0.0, true, 0.0),
+            };
         ChromeSnapshot {
             playing,
             position,
@@ -63,6 +76,7 @@ impl DetailView {
             looping,
             speed: self.video.speed,
             buffering,
+            buffered,
         }
     }
 
@@ -85,6 +99,7 @@ impl DetailView {
                 looping: state.looping,
                 speed: state.speed,
                 buffering: state.buffering,
+                buffered: state.buffered,
             };
             leaf_widgets::video_controls::video_chrome(&widget_state, move |action, window, cx| {
                 let action = widget_action(action);
@@ -102,7 +117,15 @@ impl DetailView {
             .bottom_0()
             .px_3()
             .pb_2()
+            .pt_16()
             .occlude()
+            // Video-player scrim: transparent above, dark at the control row,
+            // instead of a hard-edged bar floating over the picture.
+            .bg(linear_gradient(
+                0.0,
+                linear_color_stop(rgba(0x000000d9), 0.0),
+                linear_color_stop(rgba(0x00000000), 1.0),
+            ))
             .child(chrome)
             .into_any_element()
     }
@@ -112,8 +135,7 @@ impl DetailView {
         action: ChromeAction,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        match action {
+    ) {        match action {
             ChromeAction::TogglePlay => {
                 if let Some(player) = self.video.player.borrow().as_ref() {
                     player.toggle_play();
@@ -192,11 +214,64 @@ impl DetailView {
                 // there is nowhere to expand to. Kept as a no-op.
             }
         }
+        // Any control interaction shows the chrome and re-arms auto-hide.
+        self.show_chrome();
         // Seeks/volume/speed changes while paused still need a poll to
         // surface the resulting frame.
         self.video.wake_ticks = 24;
         self.ensure_timer(window, cx);
         cx.notify();
+    }
+
+    /// Playback shortcuts, matching the Flutter viewer's standard keymap where
+    /// it does not collide with paging (bare Left/Right page in our viewer).
+    /// Returns false when the key is not a playback key.
+    pub(in crate::detail_view) fn on_video_key(
+        &mut self,
+        key: &str,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.video_is_active() {
+            return false;
+        }
+        let (volume, _muted, _looping) = self.video_prefs();
+        let action = match key {
+            "space" | "k" => Some(ChromeAction::TogglePlay),
+            "j" => Some(ChromeAction::SeekRelative(-10.0)),
+            "l" if shift => Some(ChromeAction::ToggleLoop),
+            "l" => Some(ChromeAction::SeekRelative(10.0)),
+            "m" => Some(ChromeAction::ToggleMute),
+            "arrowup" | "up" => Some(ChromeAction::SetVolume(volume.saturating_add(5).min(100))),
+            "arrowdown" | "down" => Some(ChromeAction::SetVolume(volume.saturating_sub(5))),
+            "[" => Some(ChromeAction::SetSpeed((self.video.speed - 0.25).max(0.25))),
+            "]" => Some(ChromeAction::SetSpeed((self.video.speed + 0.25).min(4.0))),
+            "backspace" => Some(ChromeAction::SetSpeed(1.0)),
+            "home" => Some(ChromeAction::Seek(0.0)),
+            digit if digit.len() == 1 && digit.chars().all(|c| c.is_ascii_digit()) => {
+                let duration = self
+                    .video
+                    .player
+                    .borrow()
+                    .as_ref()
+                    .map(|player| player.duration())
+                    .unwrap_or(0.0);
+                if duration > 0.0 {
+                    let fraction = f64::from(digit.as_bytes()[0] - b'0') / 10.0;
+                    Some(ChromeAction::Seek(duration * fraction))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(action) = action {
+            self.on_video_action(action, window, cx);
+            true
+        } else {
+            false
+        }
     }
 
     /// Plain-div chrome used when the `leaf-widgets/video` feature is not

@@ -35,6 +35,8 @@ mod video;
 
 /// Poll interval for pager/zoom springs and video frames.
 const TICK_MS: u64 = 8;
+/// Idle delay before the chrome hides over a playing video.
+const CHROME_HIDE_AFTER: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Debug)]
 pub enum DetailEvent {
@@ -85,6 +87,16 @@ pub struct DetailView {
     running: bool,
     last_tick: Instant,
     video: video::VideoState,
+    /// Debounced single-click generation. A second click within the platform's
+    /// double-click interval bumps it, cancelling the pending single action.
+    click_seq: u64,
+    single_click_task: Option<Task<()>>,
+    /// When the chrome auto-hides while a video plays.
+    chrome_deadline: Option<Instant>,
+    /// Last mouse position while the left button is held (pan gesture).
+    mouse_drag: Option<Point<Pixels>>,
+    /// A mouse press turned into a drag; suppress the click it also emits.
+    mouse_dragged: bool,
 }
 
 impl DetailView {
@@ -133,6 +145,11 @@ impl DetailView {
             running: false,
             last_tick: Instant::now(),
             video: video::VideoState::default(),
+            click_seq: 0,
+            single_click_task: None,
+            chrome_deadline: None,
+            mouse_drag: None,
+            mouse_dragged: false,
         }
     }
 
@@ -184,6 +201,23 @@ impl DetailView {
             false
         };
         let video_playing = self.poll_video(window, cx);
+
+        // Flutter's viewer chrome hides after 3 s of playing video; a paused
+        // video (or an image) keeps it up.
+        if self.video_is_active() && video_playing {
+            if self.chrome {
+                let deadline = *self
+                    .chrome_deadline
+                    .get_or_insert(now + CHROME_HIDE_AFTER);
+                if now >= deadline {
+                    self.chrome = false;
+                    self.chrome_deadline = None;
+                    cx.notify();
+                }
+            }
+        } else {
+            self.chrome_deadline = None;
+        }
 
         if changed || pager_moving || zoom_moving {
             cx.notify();
@@ -317,6 +351,21 @@ impl Render for DetailView {
             .overflow_hidden()
             .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
                 this.on_media_click(event, window, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, _cx| {
+                    this.on_mouse_down(event);
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, _cx| {
+                    this.on_mouse_up();
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                this.on_mouse_move(event, cx);
             }))
             .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
                 this.on_wheel(event, window, cx);

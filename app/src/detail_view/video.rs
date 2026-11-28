@@ -83,7 +83,10 @@ impl DetailView {
         }
 
         let source = if let Some(location) = self.model.media_location(id, MediaVariant::Full) {
-            VideoSource::Stream { url: location.url }
+            VideoSource::Stream {
+                url: location.url,
+                headers: location.headers,
+            }
         } else if let Some(path) = self.paths.get(&id).cloned() {
             VideoSource::Path(path)
         } else {

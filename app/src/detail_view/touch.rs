@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use gpui::*;
 
-use super::DetailView;
+use super::{DetailView, CHROME_HIDE_AFTER};
 
 /// Movement past this many logical px commits a touch to an axis.
 const TOUCH_SLOP: f32 = 4.0;
@@ -65,6 +65,11 @@ impl DetailView {
     ) {
         let local = self.local(event.position());
         if event.click_count() >= 2 {
+            // Cancel the pending single-click action: the platform delivers a
+            // click_count==1 event before the double, which used to page the
+            // viewer and only then zoom.
+            self.click_seq = self.click_seq.wrapping_add(1);
+            self.single_click_task = None;
             if self.zoom.double_tap(local) {
                 self.zoom_animating = true;
                 self.ensure_timer(window, cx);
@@ -72,12 +77,43 @@ impl DetailView {
             cx.notify();
             return;
         }
-        if self.zoom.is_zoomed() {
-            self.chrome = !self.chrome;
-            cx.notify();
+        if self.mouse_dragged {
+            // The press became a pan; its release is not a tap.
+            self.mouse_dragged = false;
             return;
         }
-        self.tap_action(local, window, cx);
+        // Debounce the single click below the platform's double-click
+        // interval (400 ms) so a double never triggers both actions.
+        self.click_seq = self.click_seq.wrapping_add(1);
+        let seq = self.click_seq;
+        self.single_click_task = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(260))
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.click_seq == seq {
+                    this.tap_action(local, window, cx);
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// Chrome becomes visible and re-arms its auto-hide countdown.
+    pub(super) fn show_chrome(&mut self) {
+        self.chrome = true;
+        self.chrome_deadline = self
+            .video_is_active()
+            .then(|| Instant::now() + CHROME_HIDE_AFTER);
+    }
+
+    pub(super) fn toggle_chrome(&mut self) {
+        if self.chrome {
+            self.chrome = false;
+            self.chrome_deadline = None;
+        } else {
+            self.show_chrome();
+        }
     }
 
     fn tap_action(&mut self, local: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
@@ -87,7 +123,7 @@ impl DetailView {
         } else if self.width > 0.0 && x > self.width * 0.7 {
             self.page_by(1, window, cx);
         } else {
-            self.chrome = !self.chrome;
+            self.toggle_chrome();
             cx.notify();
         }
     }
@@ -98,20 +134,25 @@ impl DetailView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !event.modifiers.control && !event.modifiers.platform {
-            return;
-        }
         let dy = match event.delta {
             ScrollDelta::Pixels(delta) => delta.y.as_f32(),
             ScrollDelta::Lines(delta) => delta.y * 24.0,
         };
+        if event.modifiers.shift {
+            // Shift+wheel pages instead of zooming.
+            if dy.abs() > 0.0 {
+                self.page_by(if dy > 0.0 { -1 } else { 1 }, window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
         let factor = (dy / 300.0).exp();
         if !factor.is_finite() || factor <= 0.0 {
             return;
         }
         let center = self.local(event.position);
-        // Each wheel notch is a complete pinch so ZoomState clamps and
-        // settles around the cursor.
+        // Plain wheel (and Ctrl/Cmd+wheel) zooms around the cursor. Each notch
+        // is a complete pinch so ZoomState clamps and settles around it.
         self.zoom.begin_pinch(center);
         self.zoom.pinch(center, factor);
         self.zoom.end_pinch();
@@ -119,6 +160,38 @@ impl DetailView {
         self.ensure_timer(window, cx);
         cx.stop_propagation();
         cx.notify();
+    }
+
+    // ------------------------------------------------------------ mouse drag
+
+    pub(super) fn on_mouse_down(&mut self, event: &MouseDownEvent) {
+        if event.button == MouseButton::Left {
+            self.mouse_drag = Some(event.position);
+            self.mouse_dragged = false;
+        }
+    }
+
+    pub(super) fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if !event.dragging() {
+            return;
+        }
+        let Some(last) = self.mouse_drag else { return };
+        let delta = event.position - last;
+        if delta.x.as_f32().abs() + delta.y.as_f32().abs() > 2.0 {
+            self.mouse_dragged = true;
+        }
+        self.mouse_drag = Some(event.position);
+        if self.mouse_dragged && self.zoom.is_zoomed() && self.zoom.pan(delta) {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn on_mouse_up(&mut self) {
+        self.mouse_drag = None;
     }
 
     pub(super) fn on_pinch(

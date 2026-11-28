@@ -47,6 +47,11 @@ impl DetailView {
             if post.is_video() && self.model.media_location(id, MediaVariant::Full).is_some() {
                 continue;
             }
+            // Restricted/pending posts have no URL at all; retrying cannot help.
+            if !post.has_media_urls() {
+                self.errors.insert(id, "no media URL for post".to_owned());
+                continue;
+            }
             let request = self.next_request_gen;
             self.next_request_gen = self.next_request_gen.wrapping_add(1);
             self.pending.insert(id, request);
@@ -159,6 +164,7 @@ impl DetailView {
             if is_current && self.zoom.is_zoomed() {
                 let bounds = self.zoom.image_bounds();
                 return img(image)
+                    .id(("detail-image", post.id))
                     .absolute()
                     .left(px(bounds.origin.x.as_f32()))
                     .top(px(bounds.origin.y.as_f32()))
@@ -168,6 +174,7 @@ impl DetailView {
                     .into_any_element();
             }
             return img(image)
+                .id(("detail-image", post.id))
                 .absolute()
                 .inset_0()
                 .size_full()
@@ -213,9 +220,14 @@ impl DetailView {
 
     fn error_view(&self, post: &Post, error: &str, cx: &mut Context<Self>) -> AnyElement {
         let id = post.id;
-        let kind = if post.is_video() { "Video" } else { "Image" };
-        let message = format!("{kind} unavailable · post {} · {error}", post.source_id);
-        div()
+        let missing = !post.has_media_urls() || error.contains("no media URL");
+        let message = if missing {
+            format!("No media available · post {}", post.source_id)
+        } else {
+            let kind = if post.is_video() { "Video" } else { "Image" };
+            format!("{kind} unavailable · post {} · {error}", post.source_id)
+        };
+        let mut view = div()
             .id(("detail-error", id))
             .size_full()
             .flex()
@@ -225,8 +237,9 @@ impl DetailView {
             .gap_2()
             .px_4()
             .text_center()
-            .child(div().text_sm().text_color(rgb(0xd6d6dc)).child(message))
-            .child(
+            .child(div().text_sm().text_color(rgb(0xd6d6dc)).child(message));
+        if !missing {
+            view = view.child(
                 div()
                     .id(("detail-retry", id))
                     .px_3()
@@ -240,8 +253,9 @@ impl DetailView {
                         this.retry_media(id, window, cx);
                     }))
                     .child("Retry"),
-            )
-            .into_any_element()
+            );
+        }
+        view.into_any_element()
     }
 
     fn retry_media(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {

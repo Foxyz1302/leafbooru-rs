@@ -164,6 +164,23 @@ impl SettingsView {
         settings: &StoredSettings,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let justified = settings.grid_layout == "justified";
+        let layout_switch = Switch::new("grid-layout")
+            .checked(justified)
+            .accessibility_label("Justified rows")
+            .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                let checked = *checked;
+                {
+                    let mut settings = this
+                        .model
+                        .settings
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    settings.grid_layout = if checked { "justified" } else { "waterfall" }.to_owned();
+                }
+                this.model.persist_settings();
+                cx.notify();
+            }));
         let perf_hud = settings.perf_hud;
         let switch = Switch::new("perf-hud")
             .checked(perf_hud)
@@ -186,6 +203,13 @@ impl SettingsView {
             .flex()
             .flex_col()
             .gap_2()
+            .child(section_heading("LAYOUT", theme.muted_foreground))
+            .child(toggle_row(
+                "Justified rows",
+                "Full-width rows with equal heights (waterfall when off).",
+                layout_switch,
+                theme,
+            ))
             .child(section_heading("DIAGNOSTICS", theme.muted_foreground))
             .child(toggle_row(
                 "Performance HUD",

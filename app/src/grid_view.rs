@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::*;
-use leaf_widgets::{GridEvent as GridWidgetEvent, WaterfallGrid};
+use leaf_widgets::{GridEvent as GridWidgetEvent, GridLayoutMode, WaterfallGrid};
 
 use leafbooru_core::models::SearchQuery;
 
@@ -81,6 +81,21 @@ pub struct GridView {
 
     poll_task: Option<Task<()>>,
     poll_running: bool,
+    layout: GridLayoutMode,
+}
+
+/// The layout preference stored in settings.
+fn layout_preference(model: &AppModel) -> GridLayoutMode {
+    let justified = model
+        .settings
+        .lock()
+        .map(|settings| settings.grid_layout == "justified")
+        .unwrap_or(false);
+    if justified {
+        GridLayoutMode::Justified
+    } else {
+        GridLayoutMode::Waterfall
+    }
 }
 
 impl GridView {
@@ -93,12 +108,12 @@ impl GridView {
         subscriptions.push(cx.subscribe_in(
             &grid,
             window,
-            |this, _grid, event: &GridWidgetEvent, _window, cx| match event {
+            |this, _grid, event: &GridWidgetEvent, window, cx| match event {
                 GridWidgetEvent::TileClicked(index) => {
                     cx.emit(GridEvent::OpenDetail(*index));
                 }
                 GridWidgetEvent::VisibleRangeChanged { first, last } => {
-                    this.request_thumb_band(*first, *last, cx);
+                    this.request_thumb_band(*first, *last, window, cx);
                 }
                 GridWidgetEvent::NearEnd => this.request_more(cx),
             },
@@ -106,6 +121,7 @@ impl GridView {
 
         let choice = model.choice();
         let query = model.query();
+        let layout = layout_preference(&model);
         let mut view = Self {
             model,
             grid,
@@ -130,6 +146,7 @@ impl GridView {
             last_thumb_error: None,
             poll_task: None,
             poll_running: false,
+            layout,
         };
         view.current_gen = view.model.search_gen();
 
@@ -193,7 +210,7 @@ impl GridView {
         cx.notify();
     }
 
-    fn poll_search(&mut self, cx: &mut Context<Self>) {
+    fn poll_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(job) = self.search_job.take() else {
             return;
         };
@@ -225,7 +242,7 @@ impl GridView {
                         if now > 0 {
                             self.grid.update(cx, |grid, cx| grid.scroll_to_index(0, cx));
                             let last = now.min(INITIAL_BAND).saturating_sub(1);
-                            self.request_thumb_band(0, last, cx);
+                            self.request_thumb_band(0, last, window, cx);
                         }
                     }
                     Err(err) => {
@@ -292,7 +309,7 @@ impl GridView {
         cx.notify();
     }
 
-    fn poll_more(&mut self, cx: &mut Context<Self>) {
+    fn poll_more(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(job) = self.more_job.take() else {
             return;
         };
@@ -320,7 +337,7 @@ impl GridView {
                         if appended > 0 {
                             let first = count.saturating_sub(appended + BAND_PREFETCH);
                             let last = count.saturating_sub(1);
-                            self.request_thumb_band(first, last, cx);
+                            self.request_thumb_band(first, last, window, cx);
                         }
                         if self.model.at_guest_limit() {
                             self.guest_capped = true;
@@ -352,8 +369,7 @@ impl GridView {
     /// Start the 50 ms poll loop if it is not already running. Every worker
     /// result (search, paging, thumbnails) is delivered through this tick, so
     /// `render` never does more than build elements.
-    fn ensure_poll(&mut self, cx: &mut Context<Self>) {
-        if self.poll_running {
+    fn ensure_poll(&mut self, cx: &mut Context<Self>) {        if self.poll_running {
             return;
         }
         self.poll_running = true;
@@ -373,9 +389,19 @@ impl GridView {
         }));
     }
 
+    /// Apply a layout preference changed in Settings without a new search.
+    pub(super) fn sync_layout(&mut self, cx: &mut Context<Self>) {
+        let preference = layout_preference(&self.model);
+        if preference != self.layout {
+            self.layout = preference;
+            self.grid
+                .update(cx, |grid, cx| grid.set_layout_mode(preference, cx));
+        }
+    }
+
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        self.poll_search(cx);
-        self.poll_more(cx);
+        self.poll_search(window, cx);
+        self.poll_more(window, cx);
         self.poll_thumbs(window, cx);
         self.search_job.is_some() || self.more_job.is_some() || !self.thumb_pending.is_empty()
     }

@@ -36,6 +36,8 @@ use mpv_engine::{Engine, PlaybackEvent};
 
 use crate::swizzle::{contain_bounds, fit_render_size, rgba_to_bgra};
 
+mod buffer;
+
 /// What mpv should play.
 ///
 /// Stream URLs are passed to mpv untouched and are never echoed into
@@ -48,6 +50,9 @@ pub enum VideoSource {
     Stream {
         /// The URL. Treat as sensitive: it can carry signed query tokens.
         url: String,
+        /// Header name/value pairs the host requires (Referer, auth, …).
+        /// Values must not contain commas; mpv joins entries with them.
+        headers: Vec<(String, String)>,
     },
 }
 
@@ -105,6 +110,17 @@ impl VideoPlayer {
             .property("vo", "libmpv")
             .property("keep-open", "always")
             .property("loop-file", if looping { "inf" } else { "no" })
+            // Network streams: a real cache makes start-up, stalls and the
+            // loop seek cheap (loop-file is implemented as a seek; without a
+            // seekable cache mpv refetches the stream at every loop point).
+            .property("cache", "yes")
+            .property("cache-secs", "10")
+            .property("demuxer-max-bytes", "150MiB")
+            .property("cache-pause", "yes")
+            .property("cache-pause-wait", "2")
+            // Enter buffering before the first frame instead of starting on
+            // an empty cache and immediately underrunning.
+            .property("cache-pause-initial", "yes")
             .build()
             .context("mpv init failed")?;
 
@@ -116,11 +132,20 @@ impl VideoPlayer {
             })
             .context("mpv software render attach failed")?;
 
-        if is_stream {
-            // The old player sent a user agent for stream fetches. There is
-            // no header map in this API, so this is the only stream header we
-            // reproduce.
+        if let VideoSource::Stream { headers, .. } = &source {
+            // Same user agent and host headers the HTTP media fetch sends
+            // (Gelbooru's CDN 302s to HTML without a same-site Referer; mpv
+            // would then retry/fail slowly).
             let _ = engine.set_property("user-agent", "Leafbooru/0.1");
+            let fields = headers
+                .iter()
+                .filter(|(name, value)| !name.contains(',') && !value.contains(','))
+                .map(|(name, value)| format!("{name}: {value}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            if !fields.is_empty() {
+                let _ = engine.set_property("http-header-fields", fields);
+            }
         }
         let _ = engine.set_muted(muted);
         let _ = engine.set_volume(f64::from(volume.min(100)));
@@ -129,7 +154,7 @@ impl VideoPlayer {
             VideoSource::Path(path) => engine
                 .load(&path.to_string_lossy())
                 .with_context(|| format!("mpv load failed: {}", path.display()))?,
-            VideoSource::Stream { url } => engine
+            VideoSource::Stream { url, .. } => engine
                 .load(url)
                 .map_err(|_| anyhow!("video stream unavailable"))?,
         }

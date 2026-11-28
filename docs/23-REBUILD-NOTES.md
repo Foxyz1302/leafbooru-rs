@@ -67,6 +67,44 @@ Retired from the workspace but kept on disk for reference: `gpui/`, `desktop/`,
     search bar on `Page::Detail`. The shared `video_chrome` widget is active
     (`app` feature `video`).
 
+## Feedback round 1 (2026-11-28)
+
+Fixed after the first desktop test pass:
+
+- **Paging reset**: appending a page no longer resets the scroll to the top and
+  no longer clears in-flight thumbnail loads; evicted visible thumbnails are
+  re-attached from the known path instead of waiting forever.
+- **Detail GIF/WebP** now animates: the `img` needs a stable `.id(...)`; the
+  detail view was missing it (the grid already had one).
+- **Video start/loop**: streamed video now sends `user-agent` and
+  `http-header-fields` from `MediaLocation.headers` (Gelbooru needs Referer),
+  and mpv runs with `cache=yes`, `cache-secs=10`, `demuxer-max-bytes=150MiB`,
+  `cache-pause-initial=yes`. `loop-file=inf` now has a seekable cache.
+- **Buffering UI**: `paused-for-cache` + `demuxer-cache-time` feed a buffered
+  span and a buffering label in the seek band.
+- **Input**: single click is debounced (260 ms) so a double-click no longer
+  pages first; plain wheel zooms around the cursor (Shift+wheel pages); mouse
+  drag pans while zoomed; drag does not emit a click.
+- **Video chrome**: 3 s auto-hide over playing video, gradient scrims top and
+  bottom, uosc-style capsules, buffered/played spans, times inside the band,
+  keyboard shortcuts (Space/K, J/L, M, ↑/↓, `[`/`]`, Shift+L, digits, Home).
+- **Theme**: dark by default (`Theme::change(ThemeMode::Dark)`).
+- **Chips**: Flutter parity — file size, resolution tier, extension top-left,
+  duration top-right, AI/copyright/artist badges bottom-left with the Flutter
+  palette; score/rating chips removed.
+- **Grid layout toggle**: Settings → Layout → "Justified rows" (full-width rows,
+  equal heights, cover-cropped); waterfall remains the default.
+- **Performance HUD**: renders when Settings → Performance HUD is on.
+
+Known limits after this round:
+
+- **No per-element backdrop blur in gpui.** True frosted glass (Flutter's
+  `BackdropFilter`) cannot be reproduced; chips use Flutter's non-blur
+  composition. This needs an upstream renderer feature.
+- Keyboard paging still snaps (`PagerState` has no animated `snap_to`).
+- Drag-to-scroll for the desktop grid is not implemented (use the wheel).
+- Native zoom tier remains the 1600 px `Full` image.
+
 ## Verification log
 
 | Gate | Status |

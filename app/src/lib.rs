@@ -20,6 +20,9 @@ use gpui::*;
 
 /// Build the shared model and open the application window.
 pub fn open_shell(cx: &mut App) {
+    // Dark by default: the app is a media browser and the dark palette is the
+    // intended look (the old shell was dark-only too).
+    gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
     let model = Arc::new(AppModel::new().expect("initialise leafbooru (settings/media cache dirs)"));
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(

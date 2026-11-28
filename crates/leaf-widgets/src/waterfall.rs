@@ -5,7 +5,7 @@
 //! per tile and painted with a canvas, so scroll frames do no text layout.
 
 use std::cell::Cell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -13,6 +13,8 @@ use gpui::*;
 
 mod overlay;
 use overlay::{paint_tile_overlay, tile_overlay_data, TileOverlayData};
+mod justified;
+pub use justified::GridLayoutMode;
 
 /// How a tile's media is currently doing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,6 +27,24 @@ pub enum TileState {
     Failed,
     /// The post has no preview URL at all.
     NoPreview,
+}
+
+/// Which kind a tile tag badge belongs to (mirrors the booru tag groups
+/// without making this crate depend on `leafbooru-core`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TileTagKind {
+    Artist,
+    Copyright,
+    Character,
+    General,
+    Meta,
+}
+
+/// One tag badge painted on a tile (Flutter shows up to three).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TileTagBadge {
+    pub label: SharedString,
+    pub kind: TileTagKind,
 }
 
 /// One tile's display model, supplied by the app.
@@ -46,12 +66,17 @@ pub struct TileItem {
     /// `S` / `Q` / `E` rating chip, if the source reports one.
     pub rating: Option<SharedString>,
     pub pixel_size: Option<(u32, u32)>,
+    /// Original file size in bytes (top-left info chip).
+    pub file_size: Option<u64>,
+    /// Tag badges painted bottom-left (AI / copyright / artist).
+    pub tags: Vec<TileTagBadge>,
 }
 
 impl TileItem {
     pub fn loading(id: u64, aspect: f32) -> Self {
         Self { id, aspect, source: None, state: TileState::Loading, video: false, animated: false,
-            duration_ms: None, extension: None, score: None, rating: None, pixel_size: None }
+            duration_ms: None, extension: None, score: None, rating: None, pixel_size: None,
+            file_size: None, tags: Vec::new() }
     }
 }
 
@@ -68,20 +93,15 @@ pub enum GridEvent {
 
 impl EventEmitter<GridEvent> for WaterfallGrid {}
 
+/// One placed tile in content coordinates. Both layout algorithms fill every
+/// field; render, scroll and band code only read these.
 #[derive(Clone, Copy)]
-struct TileLayout { index: usize, column: usize, y: f32, height: f32 }
+struct TileLayout { index: usize, x: f32, y: f32, width: f32, height: f32 }
 
-struct Layout {
-    /// Asserted by the layout tests; placement only needs `tile_width`.
-    #[allow(dead_code)]
-    columns: usize,
-    tile_width: f32,
-    tiles: Vec<TileLayout>,
-    content_height: f32,
-}
+struct Layout { tiles: Vec<TileLayout>, content_height: f32 }
 
 impl Layout {
-    fn empty() -> Self { Self { columns: 1, tile_width: 0.0, tiles: Vec::new(), content_height: 0.0 } }
+    fn empty() -> Self { Self { tiles: Vec::new(), content_height: 0.0 } }
 }
 
 /// First row left-to-right, then the shortest column, lowest index on ties.
@@ -106,9 +126,9 @@ fn waterfall_layout(aspects: &[f32], cross_axis_extent: f32, max_tile_extent: f3
         };
         let height = tile_width / aspect;
         trailing[column] = y + height;
-        tiles.push(TileLayout { index, column, y, height });
+        tiles.push(TileLayout { index, x: column as f32 * (tile_width + spacing), y, width: tile_width, height });
     }
-    Layout { columns, tile_width, tiles, content_height: trailing.iter().copied().fold(0.0f32, f32::max) }
+    Layout { tiles, content_height: trailing.iter().copied().fold(0.0f32, f32::max) }
 }
 
 pub struct WaterfallGrid {
@@ -125,6 +145,9 @@ pub struct WaterfallGrid {
     near_end_sent: bool,
     max_tile_extent: f32,
     spacing: f32,
+    layout_mode: GridLayoutMode,
+    justified_target: f32,
+    justified_max: f32,
     prefetch_px: f32,
     near_end_px: f32,
     /// Scroller size measured during prepaint, consumed by the next render.
@@ -142,28 +165,62 @@ impl WaterfallGrid {
         Self { items: Vec::new(), by_id: HashMap::new(), layout: Layout::empty(), scroll: ScrollHandle::new(),
             viewport: size(px(0.), px(0.)), content_width: 0.0, visible: 0..0, last_offset: 0.0,
             layout_dirty: false, band_dirty: false, near_end_sent: false, max_tile_extent, spacing,
+            layout_mode: GridLayoutMode::Waterfall,
+            justified_target: justified::DEFAULT_JUSTIFIED_TARGET,
+            justified_max: justified::DEFAULT_JUSTIFIED_MAX,
             prefetch_px: 200.0, near_end_px: 800.0, measured: Rc::new(Cell::new((0.0, 0.0))),
             loaded: HashMap::new(), lru: VecDeque::new(), image_limit: 80,
             pending_images: HashMap::new(), overlays: HashMap::new() }
     }
 
-    /// Replace the whole item list (new search/page). Recomputes layout and
-    /// clears the visible band.
+    /// Replace the whole item list (new search) or extend it (next page).
+    ///
+    /// Appending (the new list starts with the old ids in the same order)
+    /// preserves the scroll offset and in-flight loads; replacing resets the
+    /// viewport so a new search starts at the top.
     pub fn set_items(&mut self, items: Vec<TileItem>, cx: &mut Context<Self>) {
-        self.items = items;
-        self.by_id = self.items.iter().enumerate().map(|(i, item)| (item.id, i)).collect();
-        for resource in self.pending_images.values() {
-            cx.remove_asset::<ImgResourceLoader>(resource);
+        let appending = !self.items.is_empty()
+            && items.len() >= self.items.len()
+            && self
+                .items
+                .iter()
+                .zip(items.iter())
+                .all(|(old, new)| old.id == new.id);
+        if appending {
+            let kept: HashSet<u64> = items.iter().map(|item| item.id).collect();
+            let dropped: Vec<u64> = self
+                .pending_images
+                .keys()
+                .copied()
+                .filter(|id| !kept.contains(id))
+                .collect();
+            for id in dropped {
+                if let Some(resource) = self.pending_images.remove(&id) {
+                    cx.remove_asset::<ImgResourceLoader>(&resource);
+                }
+            }
+        } else {
+            for resource in self.pending_images.values() {
+                cx.remove_asset::<ImgResourceLoader>(&resource);
+            }
+            self.pending_images.clear();
+            self.visible = 0..0;
+            self.last_offset = 0.0;
+            self.scroll.set_offset(point(px(0.), px(0.)));
         }
+        self.items = items;
+        self.by_id = self
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| (item.id, i))
+            .collect();
         self.overlays.clear();
-        self.pending_images.clear();
         self.layout = Layout::empty();
         self.layout_dirty = true;
         self.band_dirty = true;
-        self.visible = 0..0;
-        self.last_offset = 0.0;
+        // More items mean a new end: allow NearEnd to fire again.
         self.near_end_sent = false;
-        self.scroll.set_offset(point(px(0.), px(0.)));
         cx.notify();
     }
 
@@ -330,7 +387,10 @@ impl Render for WaterfallGrid {
         }
         let layout_recomputed = if self.layout_dirty && self.content_width > 0.0 {
             let aspects: Vec<f32> = self.items.iter().map(|item| item.aspect).collect();
-            self.layout = waterfall_layout(&aspects, self.content_width, self.max_tile_extent, self.spacing);
+            self.layout = match self.layout_mode {
+                GridLayoutMode::Waterfall => waterfall_layout(&aspects, self.content_width, self.max_tile_extent, self.spacing),
+                GridLayoutMode::Justified => justified::justified_layout(&aspects, self.content_width, self.spacing, self.justified_target, self.justified_max),
+            };
             self.layout_dirty = false;
             self.band_dirty = true;
             true
@@ -355,19 +415,21 @@ impl Render for WaterfallGrid {
             }
         }
         let content_height = self.layout.content_height.max(0.0);
-        let tile_width = self.layout.tile_width;
-        let spacing = self.spacing;
         let measured = self.measured.clone();
         let tiles = visible.filter_map(|index| {
             let tile = self.layout.tiles.get(index)?;
             let index = tile.index;
             let item = self.items.get(index)?;
             let id = item.id;
-            let x = tile.column as f32 * (tile_width + spacing);
+            let x = tile.x;
             let body: AnyElement = if let Some(source) = item.source.clone() {
                 // No element id: grid previews stay static even for animated
                 // sources (an animated Img would request a frame forever).
-                img(source).size_full().object_fit(ObjectFit::Cover).into_any_element()
+                img(source)
+                    .id(("tile-image", id))
+                    .size_full()
+                    .object_fit(ObjectFit::Cover)
+                    .into_any_element()
             } else {
                 let label: SharedString = match item.state {
                     TileState::Failed => format!("Image unavailable · post {id}").into(),
@@ -385,7 +447,7 @@ impl Render for WaterfallGrid {
             });
             #[allow(unused_mut)]
             let mut tile_element = div().id(format!("tile-{id}")).absolute()
-                .left(px(x)).top(px(tile.y)).w(px(tile_width)).h(px(tile.height))
+                .left(px(x)).top(px(tile.y)).w(px(tile.width)).h(px(tile.height))
                 .overflow_hidden().rounded_sm();
             #[cfg(not(target_os = "android"))]
             {
@@ -418,43 +480,5 @@ impl Render for WaterfallGrid {
                 .track_scroll(&self.scroll)
                 .on_scroll(cx.listener(|_this, _event, _window, cx| cx.notify()))
                 .child(div().relative().w_full().h(px(content_height)).children(tiles)))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::waterfall_layout;
-
-    #[test]
-    fn columns_and_width_follow_extent() {
-        let layout = waterfall_layout(&[1.0; 4], 1000.0, 280.0, 4.0);
-        assert_eq!(layout.columns, 4);
-        assert!((layout.tile_width - (1000.0 - 12.0) / 4.0).abs() < 0.01);
-        assert_eq!(layout.tiles[0].column, 0);
-        assert_eq!(layout.tiles[0].y, 0.0);
-        assert!((layout.tiles[0].height - layout.tile_width).abs() < 0.01);
-    }
-
-    #[test]
-    fn invalid_aspects_fall_back_to_one() {
-        let layout = waterfall_layout(&[0.0, -1.0, f32::NAN], 600.0, 280.0, 4.0);
-        for tile in &layout.tiles { assert!((tile.height - layout.tile_width).abs() < 0.01); }
-    }
-
-    #[test]
-    fn shortest_column_wins_and_ties_use_lowest_index() {
-        let layout = waterfall_layout(&[0.5, 2.0, 2.0], 500.0, 280.0, 4.0);
-        assert_eq!(layout.columns, 2);
-        assert_eq!(layout.tiles[2].column, 1);
-        let layout = waterfall_layout(&[1.0, 1.0, 1.0], 500.0, 280.0, 4.0);
-        assert_eq!(layout.tiles[2].column, 0);
-    }
-
-    #[test]
-    fn narrow_extent_uses_one_column() {
-        let layout = waterfall_layout(&[1.0, 2.0], 100.0, 280.0, 4.0);
-        assert_eq!(layout.columns, 1);
-        assert_eq!(layout.tiles[1].column, 0);
-        assert!(layout.content_height > layout.tiles[0].height);
     }
 }

@@ -4,6 +4,7 @@
 //! around this view.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -21,6 +22,50 @@ pub enum Page {
     Detail,
 }
 
+/// Frame-rate sampler for the diagnostics overlay. Counts renders over a
+/// 500 ms window; `worst_ms` is the longest gap seen in that window.
+struct PerfHud {
+    frames: u32,
+    window_start: Instant,
+    last_render: Instant,
+    fps: f32,
+    avg_ms: f32,
+    worst_ms: f32,
+}
+
+impl PerfHud {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            frames: 0,
+            window_start: now,
+            last_render: now,
+            fps: 0.0,
+            avg_ms: 0.0,
+            worst_ms: 0.0,
+        }
+    }
+
+    fn frame(&mut self) {
+        let now = Instant::now();
+        let gap_ms = (now - self.last_render).as_secs_f32() * 1000.0;
+        self.last_render = now;
+        if gap_ms > self.worst_ms && gap_ms < 1000.0 {
+            self.worst_ms = gap_ms;
+        }
+        self.frames += 1;
+        let elapsed = now - self.window_start;
+        if elapsed >= Duration::from_millis(500) {
+            let secs = elapsed.as_secs_f32();
+            self.fps = self.frames as f32 / secs;
+            self.avg_ms = secs * 1000.0 / self.frames.max(1) as f32;
+            self.frames = 0;
+            self.window_start = now;
+            self.worst_ms = 0.0;
+        }
+    }
+}
+
 pub struct AppRoot {
     model: Arc<AppModel>,
     search: Entity<InputState>,
@@ -29,6 +74,8 @@ pub struct AppRoot {
     settings: Option<Entity<SettingsView>>,
     page: Page,
     toast: Option<(String, std::time::Instant)>,
+    perf: PerfHud,
+    _perf_task: Task<()>,
     _subscriptions: Vec<Subscription>,
     detail_sub: Option<Subscription>,
     settings_sub: Option<Subscription>,
@@ -60,6 +107,32 @@ impl AppRoot {
             }
         }));
 
+        // Keep the diagnostics overlay live while it is enabled. The timer is
+        // 2 Hz and only repaints when the setting is on; otherwise the app
+        // stays idle-driven.
+        let perf_task = cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(500))
+                .await;
+            let keep = this
+                .update(cx, |this, cx| {
+                    let enabled = this
+                        .model
+                        .settings
+                        .lock()
+                        .map(|settings| settings.perf_hud)
+                        .unwrap_or(false);
+                    if enabled {
+                        cx.notify();
+                    }
+                    true
+                })
+                .unwrap_or(false);
+            if !keep {
+                break;
+            }
+        });
+
         Self {
             model,
             search,
@@ -68,6 +141,8 @@ impl AppRoot {
             settings: None,
             page: Page::Grid,
             toast: None,
+            perf: PerfHud::new(),
+            _perf_task: perf_task,
             _subscriptions: subs,
             detail_sub: None,
             settings_sub: None,
@@ -243,6 +318,29 @@ impl AppRoot {
 
 impl Render for AppRoot {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.perf.frame();
+        let hud_enabled = self
+            .model
+            .settings
+            .lock()
+            .map(|settings| settings.perf_hud)
+            .unwrap_or(false);
+        let hud = hud_enabled.then(|| {
+            div()
+                .absolute()
+                .top_2()
+                .right_2()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(gpui::rgba(0x000000b0))
+                .text_xs()
+                .text_color(gpui::rgb(0xd8f5d0))
+                .child(format!(
+                    "{:>5.1} fps · {:>5.1} ms · worst {:>5.1} ms",
+                    self.perf.fps, self.perf.avg_ms, self.perf.worst_ms
+                ))
+        });
         let insets = window.insets().effective();
         let body: AnyElement = match (&self.page, &self.detail) {
             (Page::Detail, Some(detail)) => detail.clone().into_any_element(),
@@ -290,6 +388,7 @@ impl Render for AppRoot {
             .children(top_bar)
             .child(div().flex_1().min_h(px(0.)).child(body))
             .child(settings)
+            .children(hud)
             .children(self.toast_layer())
     }
 }

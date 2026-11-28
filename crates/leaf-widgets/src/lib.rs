@@ -13,7 +13,7 @@ pub mod zoomable;
 pub mod video_controls;
 
 #[cfg(feature = "waterfall")]
-pub use waterfall::{GridEvent, TileItem, TileState, WaterfallGrid};
+pub use waterfall::{GridEvent, GridLayoutMode, TileItem, TileState, TileTagBadge, TileTagKind, WaterfallGrid};
 #[cfg(feature = "pager")]
 pub use pager::{PagerPhase, PagerState};
 #[cfg(feature = "zoom")]

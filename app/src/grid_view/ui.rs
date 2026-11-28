@@ -45,6 +45,7 @@ impl GridView {
 
 impl Render for GridView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_layout(cx);
         let theme = cx.theme().clone();
         let count = self.model.post_count();
         let muted = theme.muted_foreground;

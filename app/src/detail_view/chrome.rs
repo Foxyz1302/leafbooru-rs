@@ -102,8 +102,14 @@ impl DetailView {
             .right_0()
             .occlude()
             .px_3()
-            .py_2()
-            .bg(rgba(0x000000cc))
+            .pt_2()
+            .pb_10()
+            // Fade the header into the image instead of a hard black band.
+            .bg(linear_gradient(
+                180.0,
+                linear_color_stop(rgba(0x000000e0), 0.0),
+                linear_color_stop(rgba(0x00000000), 1.0),
+            ))
             .child(header);
 
         let bottom = (!self.sheet_open && !self.video_is_active()).then(|| {
@@ -116,6 +122,12 @@ impl DetailView {
                 .flex()
                 .justify_center()
                 .pb_2()
+                .pt_12()
+                .bg(linear_gradient(
+                    0.0,
+                    linear_color_stop(rgba(0x000000cc), 0.0),
+                    linear_color_stop(rgba(0x00000000), 1.0),
+                ))
                 .child(chrome_button(
                     "detail-facts-bottom",
                     if self.sheet_open { "Hide details" } else { "Details" },

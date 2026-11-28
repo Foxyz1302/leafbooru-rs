@@ -10,7 +10,18 @@ use super::{GridView, BAND_PREFETCH, MAX_DRAIN};
 
 impl GridView {
     /// Ask the worker pool for thumbnails covering the visible band.
-    pub(super) fn request_thumb_band(&mut self, first: usize, last: usize, cx: &mut Context<Self>) {
+    ///
+    /// Tiles whose image was evicted from the GPU atlas still have a cached
+    /// path, so they are re-attached locally instead of being requested again
+    /// (the worker pool would skip them as already-known and they would stay
+    /// "Loading…" forever).
+    pub(super) fn request_thumb_band(
+        &mut self,
+        first: usize,
+        last: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if first > last {
             return;
         }
@@ -21,15 +32,25 @@ impl GridView {
         let first = first.saturating_sub(BAND_PREFETCH);
         let last = last.saturating_add(BAND_PREFETCH).min(count - 1);
         let mut needed = Vec::new();
+        let mut restore = Vec::new();
         for index in first..=last {
             let Some(post) = self.model.post_at(index) else {
                 continue;
             };
             let id = post.id;
-            if self.thumb_paths.contains_key(&id)
-                || self.thumb_pending.contains(&id)
-                || self.thumb_failed.contains(&id)
-            {
+            if self.thumb_pending.contains(&id) || self.thumb_failed.contains(&id) {
+                continue;
+            }
+            if let Some(path) = self.thumb_paths.get(&id).cloned() {
+                let evicted = self
+                    .grid
+                    .read(cx)
+                    .items()
+                    .get(index)
+                    .is_some_and(|item| item.state == TileState::Loading && item.source.is_none());
+                if evicted {
+                    restore.push((id, path));
+                }
                 continue;
             }
             // Posts without any media URL are marked NoPreview in sync_items.
@@ -38,6 +59,10 @@ impl GridView {
             }
             self.thumb_pending.insert(id);
             needed.push((id, post.is_video()));
+        }
+        for (id, path) in restore {
+            self.grid
+                .update(cx, |grid, cx| grid.set_item_image(id, &path, window, cx));
         }
         if needed.is_empty() {
             return;
