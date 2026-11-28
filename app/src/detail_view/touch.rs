@@ -116,16 +116,13 @@ impl DetailView {
         }
     }
 
-    fn tap_action(&mut self, local: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        let x = local.x.as_f32();
-        if self.width > 0.0 && x < self.width * 0.3 {
-            self.page_by(-1, window, cx);
-        } else if self.width > 0.0 && x > self.width * 0.7 {
-            self.page_by(1, window, cx);
-        } else {
-            self.toggle_chrome();
-            cx.notify();
-        }
+    fn tap_action(&mut self, _local: Point<Pixels>, _window: &mut Window, cx: &mut Context<Self>) {
+        // A tap toggles the chrome everywhere: the edge thirds used to page and
+        // that fought the toggle (tap to hide the chrome, then tap near an edge
+        // and the post changed instead). Paging is the swipe (touch) and the
+        // wheel/chevrons (desktop).
+        self.toggle_chrome();
+        cx.notify();
     }
 
     pub(super) fn on_wheel(

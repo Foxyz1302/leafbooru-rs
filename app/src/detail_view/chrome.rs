@@ -121,11 +121,6 @@ impl DetailView {
                 .justify_center()
                 .pb_2()
                 .pt_12()
-                .bg(linear_gradient(
-                    0.0,
-                    linear_color_stop(rgba(0x000000cc), 0.0),
-                    linear_color_stop(rgba(0x00000000), 1.0),
-                ))
                 .child(chrome_button(
                     "detail-facts-bottom",
                     if self.sheet_open { "Hide details" } else { "Details" },
