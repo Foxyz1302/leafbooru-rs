@@ -179,6 +179,11 @@ pub struct WaterfallGrid {
     image_limit: usize,
     pending_images: HashMap<u64, Resource>,
     overlays: HashMap<u64, Arc<TileOverlayData>>,
+    /// Frosted chips: a blurred copy of each tile thumbnail behind the chips.
+    frosted: bool,
+    /// Rebuild every overlay on the next render (dropping blurred atlas
+    /// images with the window, which owns their GPU tiles).
+    overlays_dirty: bool,
 }
 
 impl WaterfallGrid {
@@ -201,7 +206,8 @@ impl WaterfallGrid {
             drag_moved: false,
             prefetch_px: 200.0, near_end_px: 800.0, measured: Rc::new(Cell::new((0.0, 0.0))),
             loaded: HashMap::new(), lru: VecDeque::new(), image_limit: 80,
-            pending_images: HashMap::new(), overlays: HashMap::new() }
+            pending_images: HashMap::new(), overlays: HashMap::new(),
+            frosted: true, overlays_dirty: false }
     }
 
     /// Replace the whole item list (new search) or extend it (next page).
@@ -246,7 +252,10 @@ impl WaterfallGrid {
             .enumerate()
             .map(|(i, item)| (item.id, i))
             .collect();
-        self.overlays.clear();
+        // Overlays depend on tags/aspects and on the decoded thumbnail; rebuild
+        // them on the next render, where their blurred atlas images can be
+        // dropped with the window.
+        self.overlays_dirty = true;
         self.layout = Layout::empty();
         self.layout_dirty = true;
         self.band_dirty = true;
@@ -269,7 +278,6 @@ impl WaterfallGrid {
         let Some(&index) = self.by_id.get(&id) else { return };
         let before = self.items[index].aspect;
         f(&mut self.items[index]);
-        self.overlays.remove(&id);
         if self.items[index].aspect != before { self.layout_dirty = true; self.band_dirty = true; }
         cx.notify();
     }
@@ -293,7 +301,7 @@ impl WaterfallGrid {
             }
             Some(Err(_)) => {
                 cx.remove_asset::<ImgResourceLoader>(&resource);
-                self.set_failed(id);
+                self.set_failed(id, window);
                 cx.notify();
             }
             None => {
@@ -314,7 +322,29 @@ impl WaterfallGrid {
         cx.notify();
     }
 
+    /// Enable/disable the blurred backdrop behind tile chips.
+    pub fn set_frosted(&mut self, frosted: bool, cx: &mut Context<Self>) {
+        if self.frosted == frosted {
+            return;
+        }
+        self.frosted = frosted;
+        self.overlays_dirty = true;
+        cx.notify();
+    }
+
+    /// Drop one cached overlay, releasing its blurred atlas image.
+    fn drop_overlay(&mut self, id: u64, window: &mut Window) {
+        if let Some(data) = self.overlays.remove(&id) {
+            if let Some(blur) = data.blurred.clone() {
+                let _ = window.drop_image(blur);
+            }
+        }
+    }
+
     fn store_loaded(&mut self, id: u64, arc: Arc<RenderImage>, window: &mut Window) {
+        // The chip overlay embeds a blurred copy of the image, so it must be
+        // rebuilt when the source changes.
+        self.drop_overlay(id, window);
         if let Some(index) = self.by_id.get(&id).copied() {
             if let Some(item) = self.items.get_mut(index) {
                 let decoded = arc.size(0);
@@ -337,7 +367,8 @@ impl WaterfallGrid {
         self.band_dirty = true;
     }
 
-    fn set_failed(&mut self, id: u64) {
+    fn set_failed(&mut self, id: u64, window: &mut Window) {
+        self.drop_overlay(id, window);
         if let Some(index) = self.by_id.get(&id).copied() {
             if let Some(item) = self.items.get_mut(index) { item.source = None; item.state = TileState::Failed; }
         }
@@ -372,6 +403,7 @@ impl WaterfallGrid {
                 continue;
             }
             if let Some(arc) = self.loaded.remove(&id) {
+                self.drop_overlay(id, window);
                 if let Some(index) = self.by_id.get(&id).copied() {
                     if let Some(item) = self.items.get_mut(index) { item.source = None; item.state = TileState::Loading; }
                 }
@@ -394,7 +426,7 @@ impl WaterfallGrid {
                 Some(Err(_)) => {
                     self.pending_images.remove(&id);
                     cx.remove_asset::<ImgResourceLoader>(&resource);
-                    self.set_failed(id);
+                    self.set_failed(id, window);
                 }
                 None => {}
             }
@@ -655,19 +687,51 @@ impl Render for WaterfallGrid {
             false
         };
         let offset = (-self.scroll.offset().y.as_f32()).max(0.0);
-        if layout_recomputed || self.band_dirty || (offset - self.last_offset).abs() > 16.0 {
+        let band_changed =
+            layout_recomputed || self.band_dirty || (offset - self.last_offset).abs() > 16.0;
+        if band_changed {
             self.band_dirty = false;
             self.refresh_visible(offset, cx);
         }
         self.retry_pending(window, cx);
         if self.loaded.len() > self.image_limit { self.enforce_image_limit(window); }
 
+        // Rebuild every overlay when the frosted setting or the item list
+        // changed; dropping them here releases their blurred atlas images.
+        if self.overlays_dirty {
+            self.overlays_dirty = false;
+            for (_, data) in self.overlays.drain() {
+                if let Some(blur) = data.blurred.clone() {
+                    let _ = window.drop_image(blur);
+                }
+            }
+        }
+        // Keep overlay caches (and their blurred copies) for a window around
+        // the visible band; prune the rest so scrolling cannot grow the atlas.
+        if layout_recomputed || band_changed {
+            let visible = self.visible.clone();
+            let keep_lo = visible.start.saturating_sub(64);
+            let keep_hi = (visible.end + 64).min(self.items.len());
+            let stale: Vec<u64> = self
+                .overlays
+                .keys()
+                .copied()
+                .filter(|id| match self.by_id.get(id) {
+                    Some(&index) => index < keep_lo || index >= keep_hi,
+                    None => true,
+                })
+                .collect();
+            for id in stale {
+                self.drop_overlay(id, window);
+            }
+        }
+
         // Shape each visible overlay once; scroll frames only paint.
         let visible = self.visible.clone();
         for index in visible.clone() {
             let Some(item) = self.items.get(index) else { continue };
             if !self.overlays.contains_key(&item.id) {
-                let data = Arc::new(tile_overlay_data(item, window));
+                let data = Arc::new(tile_overlay_data(item, self.frosted, window));
                 self.overlays.insert(item.id, data);
             }
         }

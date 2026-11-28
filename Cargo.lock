@@ -4029,7 +4029,9 @@ name = "leaf-widgets"
 version = "0.1.0"
 dependencies = [
  "gpui-fast",
+ "image",
  "log",
+ "smallvec",
 ]
 
 [[package]]

@@ -48,6 +48,7 @@ impl Render for GridView {
         self.sync_layout(cx);
         self.sync_scroll(cx);
         self.sync_grid_sizing(cx);
+        self.sync_frosted(cx);
         let theme = cx.theme().clone();
         let count = self.model.post_count();
         let muted = theme.muted_foreground;

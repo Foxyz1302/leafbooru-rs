@@ -1,144 +1,118 @@
-# 24 — Apple-style glass on Windows/Linux/Android: the right architecture
+# 24 — Glass materials on Windows/Linux/Android (v4)
 
-**Revised 2026-11-28 (v3).** Supersedes the capture-first draft. Research:
-`docs/research/{frosted-gpui-renderer,liquid-glass-possibilities,frosted-prior-art}.md`.
+Scope: Windows, Linux, Android. Look: Apple-style material (blur + edge
+lensing/refraction + rim + adaptive tint), with optional dispersion. Hard gate:
+must not behave like Flutter's per-chip `BackdropFilter` (120 → 1–5 fps on
+Android). The shader is cheap; the design is **where the backdrop comes from and
+when it refreshes**.
 
-**Scope:** Windows, Linux, Android.
-**Look:** Apple-style material — blurred backdrop, edge lensing/refraction,
-subtle chromatic dispersion, specular rim, adaptive tint.
-**Hard requirement:** must not collapse like Flutter (`BackdropFilter` per chip:
-120 → 1–5 fps on Android). The shader is not the problem; the **backdrop source
-and refresh policy** are.
+## Three glass populations, three architectures
 
-## Reframing the problem
+| Material | What it samples | Live under scroll? | Cost (Adreno 710) | Fork? |
+|---|---|---|---|---|
+| **Grid tag chips** | Pre-blurred copy of the tile's own thumbnail | yes, rigid with tile | 0.05–0.15 ms | no |
+| **Floating video controls** | Video frame texture, Kawase-blurred | yes (video) | 0.4–0.9 ms | small |
+| **Sticky bar / search pill over scrolling UI** | Mini-scene re-render of primitives behind the bar: sharp strip + blurred strip | yes | 0.6–1.0 ms | yes (gpui-fast-wgpu) |
+| **Mica-style bar** (optional) | Static wallpaper/ambient texture or dominant colour, heavily blurred | no | ~0.05 ms | no |
+| Arbitrary large modal over mixed UI | One full-scene capture (fallback) | yes | 2.2–3.8 ms; 60 Hz/settle | yes |
 
-A glass fragment needs three things:
+Per-chip framebuffer capture is rejected (Flutter's failure mode). Full-screen
+capture is rejected for bars (≈40 MB/frame store+read+blit, 2–3 ms, plus
+swapchain `COPY_SRC` portability issues).
 
-1. **A texture of what is underneath** (`backdrop`).
-2. **A shader** that samples it with an SDF/lens/rim treatment (cheap: 5–20
-   taps over chip pixels).
-3. **A refresh rule** saying when the backdrop texture is valid.
+## A. Grid chips — tile-local pre-blur (ship first, no fork)
 
-Every design choice is really about (1) and (3). Flutter picks the worst
-combination: a new offscreen layer + capture **per chip** and a refresh every
-frame, hence O(N) captures and O(N) render-target switches. On a tile-based
-Android GPU each switch flushes tiles and re-loads the framebuffer, which is the
-real killer — not the blur arithmetic.
+Each chip sits on an image we own. On thumbnail decode (worker), downscale to
+48–64 px and box/Gaussian-blur it; store it as a `RenderImage`. Paint that image
+behind each chip with the tile's bounds as `image_bounds` (GPUI
+`Window::paint_image` crops it to the chip), then a translucent luminance-
+adaptive tint and a 1 px specular rim. Because the blur moves rigidly with the
+tile, scrolling never invalidates it and never shimmers.
 
-## The option space
+- Tint should adapt to the blurred image's average luminance (dark glass over
+  bright images, lighter over dark) for legibility.
+- Keep copies tiny (48×48 RGBA8 ≈ 9 KB; 100 tiles < 1 MB) and evict with the
+  tile's GPU image so the atlas stays bounded.
+- Fallback to the current solid chips for videos, contain-fit tiles, failures,
+  and when disabled.
 
-| # | Backdrop source | Refresh | Per-frame cost | Works over | Verdict |
-|---|---|---|---|---|---|
-| A | Solid tint (today) | never | one quad | anything | fallback |
-| B | **Blurred mip/downsample of the image the chip sits on** (content-owned) | once per image upload; video per frame or LOD | chip pixels only, no capture, no pass break | tile chips over images/video | **best for the chip-density case** |
-| C | Shared frame capture + blur | every frame | one capture + blur + one pass break (O(screen)) | arbitrary UI/video | okay on desktop; tiler cost on Android |
-| D | Shared capture cache keyed by scene version | only when the region under glass is dirty | idle: 0; while content changes: like C | bars/menus over UI | **best for chrome** |
-| E | Reuse gpui-fast scroll-layer tile textures as the backdrop | when tile raster changes | no extra capture; samples existing tiles | grid behind chrome | viable on desktop; layer tiles off on Android |
-| F | Native compositor material (DWM/Mica, Linux compositor, Android RenderEffect) | OS-managed | OS cost | whole window, behind app | not the Apple look; cannot follow chips |
-| G | Per-chip capture (Flutter) | every frame | O(N) captures/pass breaks | anything | **reject** |
-| H | Hybrid LOD: B/C while moving, D exact on settle | movement vs idle | bounded | anything | production default |
+## B. Floating video controls — owned video texture
 
-## Recommended architecture
+The player owns the decoded frame on the GPU. Run a small Dual-Kawase chain over
+the video texture (or the sub-rect behind the controls) **before** the main pass
+opens, then shade the controls in the main pass. No framebuffer capture, no pass
+break. Use a half-res sharp level for rim refraction and the blurred level for
+the interior. Refresh at video cadence (30–60 Hz), not display rate.
 
-### 1. Tile chips: content-owned glass (B) — no captures ever
+## C. Sticky bars over the scrolling grid — scissored mini-scene pass
 
-The chip always sits on a known image (its thumbnail or video frame). We already
-own that GPU texture. Give it a **blur pyramid** at upload time:
+The general solution, independent of whether the backdrop is images, text or
+mixed widgets:
 
-- static thumbnails: build a small box/Gaussian-downsampled atlas image once,
-  off the UI thread, when the thumbnail is decoded (≤ 32×32 or 64×64, 4–16 KB);
-  optionally also generate GPU mips for a two-level sample.
-- video: regenerate the small level from the video frame on the GPU (mip
-  generation or a tiny downsample pass) or reuse the last level for a frame or
-  two (imperceptible behind a chip).
+1. **Padded capture rect:** bar bounds + `blur_radius + max_refraction_px`
+   (e.g. +32 px). A 1220×220 bar → ~1220×284 (~1.3 MB).
+2. **Cull the scene:** keep primitives below the glass layer whose bounds
+   intersect the padded rect. For a media grid that is typically 6–12
+   thumbnails plus chips, not the whole screen. Requires a scene marker for the
+   glass layer/order so the bar (and anything above it) is excluded.
+3. **Pass 0 — `strip_sharp`:** render only those primitives into the small
+   offscreen texture at **full native resolution**, with the projection offset
+   by `-rect.origin`. ~0.1–0.2 ms.
+4. **Passes 1–3 — `strip_blur`:** Dual Kawase downsample to 1/2 → 1/4 and
+   upsample to 1/2 over that same small strip. ~0.15–0.25 ms.
+5. **Main swapchain pass (opened once):** draw the full UI, then the glass
+   primitive. The shader samples `strip_sharp` near the rim (refraction + RGB
+   dispersion) and `strip_blur` in the interior (one tap). No mid-pass pass
+   break, no GMEM unresolve, no swapchain sampling.
 
-Then a single **`GlassImage` primitive** (new, but small): a rounded quad that
-samples that texture with the glass shader — rounded-rect SDF, normal from the
-SDF gradient, refracted UV at the rim, 3-tap RGB dispersion, luminance tint,
-specular/opposing rim. The texture is mapped to the tile exactly like the
-thumbnail, so the chip shows the blurred content truly beneath it **while
-scrolling**, because it moves with the image — no invalidation, no capture, no
-pass break, no full-frame offscreen.
+Shader rules that matter:
+- **Rim-only dispersion:** 3 taps only in the outer ~18 px along the SDF normal;
+  interior = 1 blur tap. Cuts texture fetches ~70% and avoids rainbow fringing
+  over text.
+- Keep `strip_sharp` full-res: half-res sharp strips make 1 px thumbnail edges
+  crawl under the refracted rim at 120 Hz. Only `strip_blur` downsamples.
+- Pad the strip and clamp UVs inside it to avoid edge-stretch and dark halos.
+- Blur in linear space (or match GPUI's sRGB handling) to avoid a brightness
+  step at the bar edge.
+- Above ~35–40% screen coverage, the duplicated re-render stops paying; switch
+  to a full-scene offscreen path and drop to 60 Hz or freeze the backdrop while
+  a sheet is static.
 
-Cost: chip fill only (~0.1–0.3 ms for 60–100 chips), and the blur is precomputed.
-This is the piece that beats Flutter by construction, and it is the only path
-that stays cheap while the grid moves.
+## Platform reality
 
-### 2. Floating chrome (bars, video transport, sheets): invalidation-driven capture (D)
+- The mini-scene pass is a `gpui-fast-wgpu` patch: Linux (Vulkan/GL) and Android
+  (Vulkan/GLES) get it directly.
+- **Windows does not use `gpui-fast-wgpu`** (it uses `gpui-fast-windows`), and
+  the public `gpui_fast_wgpu::wgpu_context()` returns `None` there. Windows
+  needs the equivalent pass in its backend (or accept Mica/static glass) —
+  budget a separate small port.
+- Mica-style static glass is the cheap cross-platform fallback: Windows 11 DWM
+  `SYSTEMBACKDROP_TYPE`, or an app-level blurred ambient/dominant-colour texture
+  everywhere; it never shimmers while scrolling.
 
-Glass over arbitrary UI/video cannot be content-owned. Here a shared capture is
-correct, but **not every frame**:
+## Implementation order
 
-- key a cache by the window's paint/scene version and the glass union rect;
-- capture + downsample + blur only when the content underneath changed (scroll
-  offset, video frame, resize, theme change). Idle UI, menus, paused video: zero
-  cost. Typing/animations touch only their region if we track damages;
-- while the grid scrolls, either recompute at low LOD (1/4, 1–2 passes) or, for
-  a bar over the grid, fall back to sampling the scroll-layer/tile LOD (E);
-- still one capture and at most one pass break per dirty frame, independent of
-  how many glass controls exist.
+1. **A now** (no fork): pre-blurred 48 px thumbnails + tile-local clipping +
+   luminance tint + rim; setting/fallback; verify 120 Hz sustained.
+2. **B** (small shader/pass hook): video-owned Kawase + liquid controls.
+3. **C** (fork): scene marker + scissored mini-scene (`strip_sharp`,
+   `strip_blur`) + rim-only liquid shader; expose a `GlassSurface` API in
+   `leaf-widgets`.
+4. **Windows backend port** for C, or ship Mica there.
+5. Measure after 15 min sustained load (thermal throttling), not a 30 s cold run.
 
-On Windows/Linux (immediate-mode GPUs) the per-frame capture is affordable if
-needed; on Android the tiler pass break is the budget item, so default to LOD
-during motion and exact glass on settle.
+## Budgets and counters
 
-### 3. Shader (one WGSL, shared by both sources)
+120 Hz = 8.33 ms; the rebuilt grid currently uses ~7.1 ms GPU on the phone, so
+glass must fit in the remaining headroom. Counters: chip pixels, texture
+samples, strip texels, captures, pass breaks, GPU timestamps around strip/blur/
+composite, sustained 15-minute fling. Gate: A ≤0.2 ms, B ≤0.9 ms, C ≤1.0 ms,
+with no main-pass breaks.
 
-Rounded-rect SDF; edge normal; refracted UV (`uv + n * falloff * strength`);
-±0.5–1 px RGB dispersion; luminance-adaptive tint/saturation; `pow(edge, 6)`
-specular + opposite dark rim; optional soft inner shadow; premultiplied alpha;
-content mask. Reference math: `iyinchao/liquid-glass-studio` (WGSL, MIT),
-`Kyant0/AndroidLiquidGlass` (AGSL, Apache), `heonny/egui-glass` (wgpu, MIT).
-No captures or extra passes are implied by the shader itself.
+## References
 
-## Why this beats the alternatives
-
-- **vs Flutter (G):** captures go from O(chips) to 0 (tiles) or O(dirty frames)
-  (chrome); no per-chip render targets, so no tiler flush storm.
-- **vs capture-first (C):** no full-screen read per frame and no pass break for
-  chips; only chrome pays capture, and only when dirty.
-- **vs native OS material (F):** works per chip and follows the content.
-- **vs pre-blurred chips without shader:** adds the Apple lens/rim/dispersion
-  look for a few extra taps on the same small texture.
-
-## Implementation shape (fork is smaller than the capture-first plan)
-
-P0 — engine primitive for B:
-- vendor `gpui-fast` + `gpui-fast-wgpu` (path patch);
-- add `Primitive::GlassImage { bounds, radii, texture/atlas id, uv_rect, tint,
-  lens, dispersion, rim, content_mask }` + pipeline/shader; no offscreen, no
-  pass cut;
-- build the blurred small image in `leaf-widgets` when a thumbnail decodes and
-  reference it from the tile model;
-- wire an opt-in “Glass chips” setting; fall back to solid tint for failures,
-  contain-fit tiles and when the texture is missing.
-
-P1 — chrome with D:
-- `Primitive::GlassBackdrop` with a cut marker + shared capture/blur cache keyed
-  by scene version; `COPY_SRC`-gated with GLES fallback; Android LOD policy.
-
-P2 — look/measure:
-- shader tuning (lens strength, dispersion, rim); quality tiers `tint|blur|
-  liquid`; counters (chip px, texture samples, captures/frame, pass breaks, GPU
-  timestamps); 120 Hz A/B with 60–100 chips.
-
-Effort: P0 ≈ 1–1.5 days, P1 ≈ 1–2 days, P2 ≈ 1 day. Much of P1 is optional for
-the first useful build; P0 alone delivers the Apple-style chips with no capture
-path at all.
-
-## What to measure before committing to P1
-
-1. Chip-fill cost at 60/100 chips with the 10-tap shader (desktop + phone).
-2. Cost of one scissored capture + pass break on Adreno 710 (the tiler number
-   that decides whether per-frame chrome glass is viable).
-3. GPU mip/small-image generation cost for a 512 px thumbnail and a video frame.
-4. Cache hit behavior while scrolling: how often a chrome region is actually
-   dirty; whether LOD during motion is visually acceptable.
-
-## Rejected
-
-- Per-chip captures (Flutter's failure).
-- Full-frame capture every frame for chips.
-- Refreshing content-owned blur every frame when the image did not change.
-- Native whole-window materials as a substitute for per-chip glass (Windows/
-  Linux/Android compositor effects cannot follow arbitrary in-window content).
+- `docs/research/frosted-gpui-renderer.md` (scene/pass hooks, DynamicTexture).
+- `docs/research/liquid-glass-possibilities.md` (shader math, open implementations).
+- `docs/research/frosted-prior-art.md` (gpui-ce/sonorahq, Flutter costs).
+- Open shader references: liquid-glass-studio (MIT), AndroidLiquidGlass (Apache),
+  egui-glass (MIT), liquid_glass_widgets (MIT), haze (Apache).

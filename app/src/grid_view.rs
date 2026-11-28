@@ -84,6 +84,7 @@ pub struct GridView {
     layout: GridLayoutMode,
     smooth_scroll: bool,
     drag_scroll: bool,
+    frosted: bool,
     /// Startup silent sign-in with stored credentials.
     auth_rx: Option<Receiver<Result<(), String>>>,
     /// Query to run once the startup sign-in finishes (restored session).
@@ -115,6 +116,14 @@ impl Drop for GridView {
 fn scroll_preferences(model: &AppModel) -> (bool, bool) {
     let settings = model.settings.lock().unwrap_or_else(|e| e.into_inner());
     (settings.smooth_scroll, settings.drag_scroll)
+}
+
+fn frosted_preference(model: &AppModel) -> bool {
+    model
+        .settings
+        .lock()
+        .map(|settings| settings.frosted_tags)
+        .unwrap_or(true)
 }
 
 /// Grid sizing preferences: (justified target, justified max, waterfall width).
@@ -152,6 +161,7 @@ impl GridView {
         let query = model.query();
         let layout = layout_preference(&model);
         let (smooth_scroll, drag_scroll) = scroll_preferences(&model);
+        let frosted = frosted_preference(&model);
         let mut view = Self {
             model,
             grid,
@@ -179,6 +189,7 @@ impl GridView {
             layout,
             smooth_scroll,
             drag_scroll,
+            frosted,
             auth_rx: None,
             startup_query: None,
         };
@@ -517,6 +528,15 @@ impl GridView {
             grid.set_max_tile_extent(width);
             let _ = cx;
         });
+    }
+
+    /// Apply a frosted-chips preference changed in Settings.
+    pub(super) fn sync_frosted(&mut self, cx: &mut Context<Self>) {
+        let frosted = frosted_preference(&self.model);
+        if frosted != self.frosted {
+            self.frosted = frosted;
+            self.grid.update(cx, |grid, cx| grid.set_frosted(frosted, cx));
+        }
     }
 
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {

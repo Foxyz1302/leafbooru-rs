@@ -11,9 +11,15 @@
 //! `Color.alphaBlend(...)` fills below are the non-blurred composition, which
 //! is what Flutter itself paints when `useFrostedTags` is off.
 
+use std::sync::Arc;
+
 use gpui::*;
 
 use super::{TileItem, TileTagKind};
+
+/// Longest side of the pre-blurred tile thumbnail. 48 px keeps the atlas copy
+/// at ~9 KB while bilinear upscaling adds the rest of the softness.
+const BLUR_MAX_SIDE: u32 = 48;
 
 const TILE_OVERLAY_FONT_SIZE: f32 = 10.0;
 const TILE_OVERLAY_LINE_HEIGHT: f32 = 14.0;
@@ -43,7 +49,7 @@ const GENERAL_COLOR: u32 = 0x1e88e5;
 const META_COLOR: u32 = 0xffa000;
 
 #[derive(Clone)]
-struct TileBadgePaint {
+pub(super) struct TileBadgePaint {
     line: ShapedLine,
     /// Opaque `0xRRGGBB` tag colour, the source for the text and the
     /// fill/border tints mixed at paint time.
@@ -55,11 +61,16 @@ struct TileBadgePaint {
 /// scroll frame.
 pub(super) struct TileOverlayData {
     /// Top-left chips: file size, resolution tier, extension (in that order).
-    info: Vec<ShapedLine>,
+    pub(super) info: Vec<ShapedLine>,
     /// Top-right duration chip, with its video/GIF marker baked in.
-    duration: Option<ShapedLine>,
+    pub(super) duration: Option<ShapedLine>,
     /// Bottom-left tag badges, in the order supplied by the app.
-    badges: Vec<TileBadgePaint>,
+    pub(super) badges: Vec<TileBadgePaint>,
+    /// Tiny blurred copy of the tile's thumbnail, sampled behind the chips.
+    /// `None` when frosted chips are off or the tile has no decoded image.
+    pub(super) blurred: Option<Arc<RenderImage>>,
+    /// Average luminance (0..1) of the blurred copy; drives the tint alpha.
+    pub(super) luminance: f32,
 }
 
 /// `_formatBytes` from Flutter: `B`, then `KB`/`MB` with one decimal, `GB`
@@ -172,9 +183,128 @@ fn shape_tile_badge_line(
     line
 }
 
+/// In-place separable box blur (RGBA8, edge-clamped), used on the tiny
+/// thumbnail copy. Two passes at radius 1 are enough at 48 px; bilinear
+/// upscaling supplies the rest of the softness.
+fn box_blur_rgba(bytes: &mut [u8], width: u32, height: u32, radius: i32) {
+    if radius <= 0 || width == 0 || height == 0 {
+        return;
+    }
+    let w = width as i32;
+    let h = height as i32;
+    let mut scratch = vec![0u8; bytes.len()];
+    // Horizontal pass: bytes -> scratch.
+    for y in 0..h {
+        for x in 0..w {
+            let (mut r, mut g, mut b, mut a, mut n) = (0u32, 0u32, 0u32, 0u32, 0u32);
+            for dx in -radius..=radius {
+                let sx = (x + dx).clamp(0, w - 1);
+                let i = ((y * w + sx) * 4) as usize;
+                r += bytes[i] as u32;
+                g += bytes[i + 1] as u32;
+                b += bytes[i + 2] as u32;
+                a += bytes[i + 3] as u32;
+                n += 1;
+            }
+            let i = ((y * w + x) * 4) as usize;
+            scratch[i] = (r / n) as u8;
+            scratch[i + 1] = (g / n) as u8;
+            scratch[i + 2] = (b / n) as u8;
+            scratch[i + 3] = (a / n) as u8;
+        }
+    }
+    // Vertical pass: scratch -> bytes.
+    for y in 0..h {
+        for x in 0..w {
+            let (mut r, mut g, mut b, mut a, mut n) = (0u32, 0u32, 0u32, 0u32, 0u32);
+            for dy in -radius..=radius {
+                let sy = (y + dy).clamp(0, h - 1);
+                let i = ((sy * w + x) * 4) as usize;
+                r += scratch[i] as u32;
+                g += scratch[i + 1] as u32;
+                b += scratch[i + 2] as u32;
+                a += scratch[i + 3] as u32;
+                n += 1;
+            }
+            let i = ((y * w + x) * 4) as usize;
+            bytes[i] = (r / n) as u8;
+            bytes[i + 1] = (g / n) as u8;
+            bytes[i + 2] = (b / n) as u8;
+            bytes[i + 3] = (a / n) as u8;
+        }
+    }
+}
+
+/// Build the small blurred copy of a decoded tile image. Returns the render
+/// image plus its average luminance, or `None` when there is nothing usable.
+fn blurred_thumbnail(source: &RenderImage) -> Option<(Arc<RenderImage>, f32)> {
+    let size = source.size(0);
+    let (source_w, source_h) = (size.width.0, size.height.0);
+    if source_w <= 0 || source_h <= 0 {
+        return None;
+    }
+    let (source_w, source_h) = (source_w as u32, source_h as u32);
+    let bytes = source.as_bytes(0)?;
+    if bytes.len() < (source_w as usize * source_h as usize * 4) {
+        return None;
+    }
+
+    let scale = (BLUR_MAX_SIDE as f32 / source_w.max(source_h) as f32).min(1.0);
+    let width = ((source_w as f32 * scale).round() as u32).max(1);
+    let height = ((source_h as f32 * scale).round() as u32).max(1);
+    let mut out = vec![0u8; (width * height * 4) as usize];
+
+    // Area-average downsample (box filter over each destination cell).
+    for y in 0..height {
+        let y0 = y * source_h / height;
+        let y1 = (((y + 1) * source_h / height).max(y0 + 1)).min(source_h);
+        for x in 0..width {
+            let x0 = x * source_w / width;
+            let x1 = (((x + 1) * source_w / width).max(x0 + 1)).min(source_w);
+            let (mut r, mut g, mut b, mut a, mut n) = (0u64, 0u64, 0u64, 0u64, 0u64);
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let i = ((sy * source_w + sx) * 4) as usize;
+                    r += bytes[i] as u64;
+                    g += bytes[i + 1] as u64;
+                    b += bytes[i + 2] as u64;
+                    a += bytes[i + 3] as u64;
+                    n += 1;
+                }
+            }
+            let n = n.max(1);
+            let i = ((y * width + x) * 4) as usize;
+            out[i] = (r / n) as u8;
+            out[i + 1] = (g / n) as u8;
+            out[i + 2] = (b / n) as u8;
+            out[i + 3] = (a / n) as u8;
+        }
+    }
+
+    box_blur_rgba(&mut out, width, height, 1);
+    box_blur_rgba(&mut out, width, height, 1);
+
+    let mut luminance = 0.0f32;
+    for pixel in out.chunks_exact(4) {
+        luminance += 0.2126 * (pixel[0] as f32 / 255.0)
+            + 0.7152 * (pixel[1] as f32 / 255.0)
+            + 0.0722 * (pixel[2] as f32 / 255.0);
+    }
+    luminance /= (width * height).max(1) as f32;
+
+    let buffer = image::RgbaImage::from_raw(width, height, out)?;
+    let frame = image::Frame::new(buffer);
+    let render = Arc::new(RenderImage::new(smallvec::SmallVec::from_vec(vec![frame])));
+    Some((render, luminance.clamp(0.0, 1.0)))
+}
+
 /// Builds the overlay for `item` exactly once; `waterfall.rs` caches the result
 /// per item id.
-pub(super) fn tile_overlay_data(item: &TileItem, window: &Window) -> TileOverlayData {
+pub(super) fn tile_overlay_data(
+    item: &TileItem,
+    frosted: bool,
+    window: &Window,
+) -> TileOverlayData {
     let font = window.text_style().font();
     let info_color = rgba(INFO_TEXT_COLOR);
     let body = FontWeight::default();
@@ -229,7 +359,26 @@ pub(super) fn tile_overlay_data(item: &TileItem, window: &Window) -> TileOverlay
         })
         .collect();
 
-    TileOverlayData { info, duration, badges }
+    let (blurred, luminance) = if frosted {
+        item.source
+            .as_ref()
+            .and_then(|source| match source {
+                ImageSource::Render(image) => blurred_thumbnail(image),
+                _ => None,
+            })
+            .map(|(image, luminance)| (Some(image), luminance))
+            .unwrap_or((None, 0.5))
+    } else {
+        (None, 0.5)
+    };
+
+    TileOverlayData {
+        info,
+        duration,
+        badges,
+        blurred,
+        luminance,
+    }
 }
 
 /// A quad collected during layout so all backgrounds go down before any text.
@@ -264,6 +413,20 @@ pub(super) fn paint_tile_overlay(
     let content_right = tile_left + tile_w - EDGE;
     let content_width = (content_right - content_left).max(0.0);
     let chip_height = TILE_OVERLAY_LINE_HEIGHT + CHIP_PAD_Y * 2.0;
+    let frosted = data.blurred.is_some();
+    // Brighter thumbnails need a darker glass so white text stays legible.
+    let glass_alpha = (0x48u32 as f32 + data.luminance * 0x58u32 as f32) as u32;
+    let info_fill = if frosted {
+        rgba(glass_alpha & 0xff)
+    } else {
+        rgba(INFO_FILL)
+    };
+    let badge_fill = if frosted {
+        rgba(glass_alpha & 0xff)
+    } else {
+        rgba(BADGE_BASE_FILL)
+    };
+    let mut chips: Vec<Bounds<Pixels>> = Vec::with_capacity(4 + data.badges.len());
     let mut quads: Vec<PendingQuad> = Vec::with_capacity(4 + data.badges.len() * 3);
     let mut texts: Vec<(&ShapedLine, Point<Pixels>, Bounds<Pixels>)> = Vec::new();
 
@@ -277,7 +440,8 @@ pub(super) fn paint_tile_overlay(
             break;
         }
         let chip = Bounds::new(point(px(x), px(row_top)), size(px(width), px(chip_height)));
-        quads.push(PendingQuad::new(chip, rgba(INFO_FILL), None));
+        chips.push(chip);
+        quads.push(PendingQuad::new(chip, info_fill, None));
         texts.push((line, point(px(x + CHIP_PAD_X), px(row_top + CHIP_PAD_Y)), chip));
         x += natural + INFO_GAP;
     }
@@ -288,7 +452,8 @@ pub(super) fn paint_tile_overlay(
         let width = natural.min(content_width);
         let left = content_right - width;
         let chip = Bounds::new(point(px(left), px(row_top)), size(px(width), px(chip_height)));
-        quads.push(PendingQuad::new(chip, rgba(INFO_FILL), None));
+        chips.push(chip);
+        quads.push(PendingQuad::new(chip, info_fill, None));
         texts.push((line, point(px(left + CHIP_PAD_X), px(row_top + CHIP_PAD_Y)), chip));
     }
 
@@ -333,7 +498,8 @@ pub(super) fn paint_tile_overlay(
                 let width = widths[index];
                 let badge = &data.badges[index];
                 let chip = Bounds::new(point(px(x), px(top)), size(px(width), px(chip_height)));
-                quads.push(PendingQuad::new(chip, rgba(BADGE_BASE_FILL), None));
+                chips.push(chip);
+                quads.push(PendingQuad::new(chip, badge_fill, None));
                 // `alphaBlend(tag 0.12, black 0.45)` as a tint over the base.
                 quads.push(PendingQuad::new(chip, with_alpha(badge.hex, 0x1f), None));
                 quads.push(PendingQuad::new(
@@ -347,12 +513,46 @@ pub(super) fn paint_tile_overlay(
         }
     }
 
+    // Frosted backgrounds first: the tiny blurred thumbnail is painted with the
+    // tile as its `image_bounds`, so each chip receives exactly the part of the
+    // blur that lies under it and moves with the tile while scrolling.
+    if let Some(blur) = data.blurred.as_ref() {
+        for chip in &chips {
+            let mask = ContentMask { bounds: *chip };
+            let _ = window.with_content_mask(Some(mask), |window| {
+                let _ =
+                    window.paint_image(*chip, bounds, Corners::default(), blur.clone(), 0, false);
+            });
+        }
+    }
+
     for quad in &quads {
         let mut paint = fill(quad.bounds, quad.fill).corner_radii(px(CHIP_RADIUS));
         if let Some(border) = quad.border {
             paint = paint.border_widths(px(1.0)).border_color(border);
         }
         window.paint_quad(paint);
+    }
+    // Specular top rim + opposing dark bottom rim, inside the rounded chip.
+    if frosted {
+        for chip in &chips {
+            let (x, y) = (chip.origin.x.as_f32(), chip.origin.y.as_f32());
+            let (w, h) = (chip.size.width.as_f32(), chip.size.height.as_f32());
+            if w <= 2.0 || h <= 3.0 {
+                continue;
+            }
+            window.paint_quad(fill(
+                Bounds::new(point(px(x + 1.0), px(y + 1.0)), size(px(w - 2.0), px(1.0))),
+                rgba(0xffffff3d),
+            ));
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(px(x + 1.0), px(y + h - 2.0)),
+                    size(px(w - 2.0), px(1.0)),
+                ),
+                rgba(0x0000004a),
+            ));
+        }
     }
     for (line, origin, clip) in texts {
         paint_tile_line(line, origin, clip, window, cx);

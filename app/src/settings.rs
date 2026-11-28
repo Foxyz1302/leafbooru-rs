@@ -284,6 +284,22 @@ impl SettingsView {
                 this.model.persist_settings();
                 cx.notify();
             }));
+        let frosted_switch = Switch::new("frosted-tags")
+            .checked(settings.frosted_tags)
+            .accessibility_label("Frosted chips")
+            .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                let checked = *checked;
+                {
+                    let mut settings = this
+                        .model
+                        .settings
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    settings.frosted_tags = checked;
+                }
+                this.model.persist_settings();
+                cx.notify();
+            }));
         let perf_hud = settings.perf_hud;
         let switch = Switch::new("perf-hud")
             .checked(perf_hud)
@@ -323,6 +339,12 @@ impl SettingsView {
                 "Drag to scroll",
                 "Hold left mouse button and drag the grid.",
                 drag_switch,
+                theme,
+            ))
+            .child(toggle_row(
+                "Frosted chips",
+                "Blur the thumbnail behind tag chips (no per-chip framebuffer cost).",
+                frosted_switch,
                 theme,
             ))
             .child(section_heading("SIZING", theme.muted_foreground))

@@ -140,6 +140,14 @@ Fixed after the first desktop test pass:
   window controls sit at the right of the 44 px app bar, and the detail view
   gets a slim 30 px drag/control row. `WindowDecorations::Client` remains.
 
+- **Frosted chips (no-fork "Architecture A")**: on decode, each tile gets a
+  48 px box-blurred copy of its thumbnail; chips paint that image tile-locally
+  (GPUI `paint_image` crops it to the chip), so the blur moves with the tile and
+  stays correct while scrolling at zero per-frame cost. Tint alpha adapts to the
+  blurred image's luminance and a 1 px specular/opposing rim is drawn. Setting:
+  Settings → Layout → "Frosted chips". Blurred atlas images are dropped with
+  their overlay cache (bounded band +64). See `docs/24-FROSTED-GLASS.md`.
+
 Known limits after this round:
 
 - **No per-element backdrop blur in `gpui-fast`.** True frosted glass (Flutter's

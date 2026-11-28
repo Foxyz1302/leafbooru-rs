@@ -58,6 +58,8 @@ pub struct StoredSettings {
     pub justified_row_height: u32,
     /// Waterfall maximum tile width in logical px (160-420).
     pub waterfall_tile_width: u32,
+    /// Blurred tile thumbnails behind the tag/info chips (frosted glass).
+    pub frosted_tags: bool,
 }
 
 impl Default for StoredSettings {
@@ -76,6 +78,7 @@ impl Default for StoredSettings {
             drag_scroll: false,
             justified_row_height: 220,
             waterfall_tile_width: 280,
+            frosted_tags: true,
         }
     }
 }
