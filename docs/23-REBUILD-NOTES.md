@@ -118,7 +118,7 @@ Known limits after this round:
 | File-size rule (≤500 LOC; `settings.rs` parent ≤400) | PASS |
 | Desktop `--release` build | PASS (`target/release/leafbooru`, 76 MB) |
 | Desktop run on the real display | user-owned (not launched by the agent) |
-| Android APK build (`cargo ndk --platform 26` + `gradlew assembleDebug`) | PASS (`app-debug.apk`, 71 MB; packages `libleafbooru_android.so` + `libmpv.so`) |
+| Android APK build (`cargo ndk --platform 26` + `gradlew assembleDebug`) | PASS (`app-debug.apk`, debug build; packages `libleafbooru_android.so` (58 MB unstripped) + `libmpv.so`) |
 | Android device run / 120 Hz counters / pinch | user-owned, pending |
 | VRAM eviction bounded | code path in place (`drop_image`); measured check pending |
 
