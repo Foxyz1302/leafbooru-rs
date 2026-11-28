@@ -130,13 +130,18 @@ impl GridView {
             .border_1()
             .border_color(rgba(0xffffff33))
             .text_color(foreground);
-        if !has_backdrop {
-            pill = pill.bg(linear_gradient(
+        // Fill the whole border box before the blur canvas (which covers only
+        // the padding box): nothing crisp from the grid may read through the
+        // 1 px rim, and a frame without a sample still gets a solid pill.
+        pill = if has_backdrop {
+            pill.bg(rgba(0x12121acc))
+        } else {
+            pill.bg(linear_gradient(
                 180.0,
                 linear_color_stop(rgba(0x24242ff2), 0.0),
                 linear_color_stop(rgba(0x121218f2), 1.0),
-            ));
-        }
+            ))
+        };
         pill = pill.children(backdrop_canvas);
         if has_backdrop {
             pill = pill

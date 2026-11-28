@@ -155,6 +155,12 @@ impl Render for GridView {
 
         let pill = self.search_pill(window, cx);
 
+        // The grid paints its tile chips through a canvas element, which
+        // gpui-fast draws after the tile image it belongs to — over a pill that
+        // is a plain sibling of the grid entity, chips showed up sharp on top of
+        // the frost. Deferring the pill paints it after the whole tree (below
+        // dialogs, which are deferred at 10+), so nothing from the grid can
+        // land on it.
         v_flex()
             .relative()
             .size_full()
@@ -162,6 +168,6 @@ impl Render for GridView {
             .text_color(theme.foreground)
             .child(div().flex_1().min_h(px(0.)).child(body))
             .child(footer)
-            .child(pill)
+            .child(deferred(pill))
     }
 }

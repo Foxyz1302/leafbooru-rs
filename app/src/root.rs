@@ -390,11 +390,13 @@ impl Render for AppRoot {
                 None
             }
         };
-        let settings: AnyElement = self
-            .settings
-            .clone()
-            .map(|view| view.into_any_element())
-            .unwrap_or_else(|| div().into_any_element());
+        // Modal layer. Deferred in the dialogs' priority band so it stays above
+        // the search pill, which the grid defers at the default priority.
+        let settings: Option<AnyElement> = self.settings.clone().map(|view| {
+            deferred(view.into_any_element())
+                .with_priority(10)
+                .into_any_element()
+        });
         // Desktop Linux draws its own window chrome; the content fills the rest
         // and the search pill overlays it.
         let root = div()
@@ -432,7 +434,7 @@ impl Render for AppRoot {
                     .min_h(px(0.))
                     .child(body),
             )
-            .child(settings)
+            .children(settings)
             .children(hud)
             .children(self.toast_layer());
         // Invisible resize strips are the last overlay so they win hit-testing;
