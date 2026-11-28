@@ -22,8 +22,13 @@ pub enum Page {
     Detail,
 }
 
-/// Frame-rate sampler for the diagnostics overlay. Counts renders over a
-/// 500 ms window; `worst_ms` is the longest gap seen in that window.
+/// Frame-rate sampler for the diagnostics overlay.
+///
+/// The app is idle-driven: it renders when something changed, so the gap between
+/// renders is often hundreds of milliseconds while nothing is animating. Counting
+/// those as frame times made the HUD read "2 fps / 500 ms" on a still screen (and
+/// on the viewer, which only redraws when the picture changes). Gaps longer than
+/// `IDLE_GAP_MS` are treated as idle — they reset the window and are not recorded.
 struct PerfHud {
     frames: u32,
     window_start: Instant,
@@ -33,6 +38,8 @@ struct PerfHud {
     worst_ms: f32,
     max_ms: f32,
     p95_ms: f32,
+    /// Nothing has repainted recently: the numbers describe animation, not idle.
+    idle: bool,
     /// Last ~120 frame gaps for the graph (milliseconds).
     history: Arc<Mutex<VecDeque<f32>>>,
 }
@@ -49,19 +56,44 @@ impl PerfHud {
             worst_ms: 0.0,
             max_ms: 0.0,
             p95_ms: 0.0,
+            idle: true,
             history: Arc::new(Mutex::new(VecDeque::with_capacity(120))),
         }
     }
 
+    /// Drop the history so a screen change does not mix the two.
+    fn reset(&mut self) {
+        self.frames = 0;
+        self.window_start = Instant::now();
+        self.worst_ms = 0.0;
+        self.fps = 0.0;
+        self.avg_ms = 0.0;
+        self.p95_ms = 0.0;
+        self.max_ms = 0.0;
+        self.idle = true;
+        if let Ok(mut history) = self.history.lock() {
+            history.clear();
+        }
+    }
+
     fn frame(&mut self) {
+        const IDLE_GAP_MS: f32 = 120.0;
         let now = Instant::now();
         let gap_ms = (now - self.last_render).as_secs_f32() * 1000.0;
         self.last_render = now;
-        if gap_ms > self.worst_ms && gap_ms < 1000.0 {
+        if gap_ms > IDLE_GAP_MS {
+            // Not a frame time: the app simply had nothing to redraw.
+            self.idle = true;
+            self.frames = 0;
+            self.window_start = now;
+            self.worst_ms = 0.0;
+            return;
+        }
+        self.idle = false;
+        if gap_ms > self.worst_ms {
             self.worst_ms = gap_ms;
         }
-        if gap_ms < 1000.0 {
-            let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(mut history) = self.history.lock() {
             history.push_back(gap_ms);
             while history.len() > 120 {
                 history.pop_front();
@@ -99,6 +131,8 @@ pub struct AppRoot {
     detail: Option<Entity<DetailView>>,
     settings: Option<Entity<SettingsView>>,
     pub(crate) page: Page,
+    /// Page the HUD last sampled, so a screen change starts a fresh window.
+    perf_page: Page,
     /// Frosted strip behind the app bar, sampled from the grid's tile images.
     pub(crate) bar_backdrop: Option<Arc<gpui::RenderImage>>,
     pub(crate) bar_backdrop_key: Option<(u64, i32, usize, u32)>,
@@ -155,7 +189,10 @@ impl AppRoot {
                         .lock()
                         .map(|settings| settings.perf_hud)
                         .unwrap_or(false);
-                    if enabled {
+                    // Only while something is actually animating: the timer
+                    // itself was repainting at 2 Hz and the HUD then measured
+                    // those 500 ms gaps as frame times.
+                    if enabled && !this.perf.idle {
                         cx.notify();
                     }
                     true
@@ -173,6 +210,7 @@ impl AppRoot {
             detail: None,
             settings: None,
             page: Page::Grid,
+            perf_page: Page::Grid,
             bar_backdrop: None,
             bar_backdrop_key: None,
             toast: None,
@@ -266,7 +304,7 @@ impl AppRoot {
         self.grid.read(cx).focus_handle(cx)
     }
 
-    fn toast_layer(&self) -> Option<impl IntoElement> {
+    fn toast_layer(&self, bottom: Pixels) -> Option<impl IntoElement> {
         let (message, at) = self.toast.as_ref()?;
         if at.elapsed() > std::time::Duration::from_secs(3) {
             return None;
@@ -274,7 +312,7 @@ impl AppRoot {
         Some(
             div()
                 .absolute()
-                .bottom_4()
+                .bottom(bottom)
                 .left_0()
                 .right_0()
                 .flex()
@@ -294,7 +332,12 @@ impl AppRoot {
 
 impl Render for AppRoot {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.page != self.perf_page {
+            self.perf_page = self.page;
+            self.perf.reset();
+        }
         self.perf.frame();
+        let insets = window.insets().effective();
         let hud_enabled = self
             .model
             .settings
@@ -350,7 +393,10 @@ impl Render for AppRoot {
             .size_full();
             div()
                 .absolute()
-                .top(px(crate::top_bar::BAR_HEIGHT + crate::top_bar::BAR_MARGIN + 8.0))
+                .top(insets.top
+                    + px(crate::top_bar::BAR_HEIGHT
+                        + crate::top_bar::BAR_MARGIN
+                        + 8.0))
                 .right_2()
                 .w(px(210.))
                 .flex()
@@ -366,10 +412,14 @@ impl Render for AppRoot {
                     div()
                         .text_xs()
                         .text_color(gpui::rgb(0xd8f5d0))
-                        .child(format!(
-                            "{:>5.1} fps   avg {:>4.1} ms",
-                            self.perf.fps, self.perf.avg_ms
-                        )),
+                        .child(if self.perf.idle {
+                            "idle · nothing animating".to_owned()
+                        } else {
+                            format!(
+                                "{:>5.1} fps   avg {:>4.1} ms",
+                                self.perf.fps, self.perf.avg_ms
+                            )
+                        }),
                 )
                 .child(
                     div()
@@ -381,7 +431,6 @@ impl Render for AppRoot {
                         )),
                 )
         });
-        let insets = window.insets().effective();
         {
             use std::sync::atomic::{AtomicBool, Ordering};
             static ONCE: AtomicBool = AtomicBool::new(false);
@@ -392,6 +441,16 @@ impl Render for AppRoot {
                     gpui_kit::is_mobile(), window.viewport_size()
                 );
             }
+        }
+        // Android draws edge to edge; the bars are handed to the page views so
+        // the content can run under them while keeping the first/last rows clear.
+        self.grid.update(cx, |grid, cx| {
+            grid.set_safe_area(insets.top.as_f32(), insets.bottom.as_f32(), cx);
+        });
+        if let Some(detail) = self.detail.clone() {
+            detail.update(cx, |detail, cx| {
+                detail.set_safe_area(insets.top.as_f32(), insets.bottom.as_f32(), cx);
+            });
         }
         let body: AnyElement = match (&self.page, &self.detail) {
             (Page::Detail, Some(detail)) => detail.clone().into_any_element(),
@@ -411,7 +470,7 @@ impl Render for AppRoot {
             }
             self.bar_backdrop_key = None;
         }
-        let top_bar = bar_visible.then(|| self.top_bar(window, cx));
+        let top_bar = bar_visible.then(|| self.top_bar(window, insets, cx));
         // Modal layer. Deferred in the dialogs' priority band so it stays above
         // the app bar, which is deferred at the default priority.
         let settings: Option<AnyElement> = self.settings.clone().map(|view| {
@@ -457,32 +516,30 @@ impl Render for AppRoot {
                     cx.notify();
                 }
             }));
-        // The safe area is an inset *box*, not padding: absolute children (the
-        // app bar, the HUD, the toast) are laid out from the padding-box edge and
-        // would ignore padding — which put the search field under the status bar
-        // on Android.
-        let root = root.child(
-            div()
-                .id("app-content")
-                .absolute()
-                .top(insets.top)
-                .bottom(insets.bottom)
-                .left(insets.left)
-                .right(insets.right)
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h(px(0.))
-                        .child(body),
-                )
-                .children(settings)
-                .children(hud)
-                .children(self.toast_layer())
-                // Deferred so no grid paint can land on the glass.
-                .children(top_bar.map(deferred)),
-        );
+        let root = root
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .child(body),
+            )
+            .children(settings.map(|layer| {
+                // Modals keep clear of the system bars.
+                div()
+                    .absolute()
+                    .top(insets.top)
+                    .bottom(insets.bottom)
+                    .left(insets.left)
+                    .right(insets.right)
+                    .child(layer)
+                    .into_any_element()
+            }))
+            .children(hud)
+            .children(self.toast_layer(insets.bottom + px(16.)))
+            // Deferred so no grid paint can land on the glass.
+            .children(top_bar.map(deferred));
         // The component's window frame: shadow, rounded clip and the resize
         // band, plus `set_client_corner_radii` so the compositor treats the
         // corners as transparent. It passes through unchanged on server

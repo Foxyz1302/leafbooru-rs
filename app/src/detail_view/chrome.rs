@@ -92,7 +92,7 @@ impl DetailView {
         }
         let top = div()
             .absolute()
-            .top(px(crate::top_bar::BAR_MARGIN))
+            .top(px(crate::top_bar::BAR_MARGIN + self.safe_top))
             .left_0()
             .right_0()
             .occlude()
@@ -113,7 +113,7 @@ impl DetailView {
         let bottom = (!self.sheet_open && !self.video_is_active()).then(|| {
             div()
                 .absolute()
-                .bottom_0()
+                .bottom(px(self.safe_bottom))
                 .left_0()
                 .right_0()
                 .occlude()

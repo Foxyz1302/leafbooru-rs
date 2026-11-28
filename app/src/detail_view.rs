@@ -64,6 +64,10 @@ pub struct DetailView {
     sheet_open: bool,
     width: f32,
     height: f32,
+    /// System bar insets (Android): the artwork runs under the bars and only the
+    /// chrome keeps clear of them.
+    safe_top: f32,
+    safe_bottom: f32,
     /// Measured window-space bounds of the media surface (set in prepaint).
     viewport: Rc<Cell<Bounds<Pixels>>>,
     last_current: usize,
@@ -103,6 +107,17 @@ pub struct DetailView {
 }
 
 impl DetailView {
+    /// System bar insets (Android): the viewer draws edge to edge; only the
+    /// chrome rows keep clear of the bars.
+    pub(crate) fn set_safe_area(&mut self, top: f32, bottom: f32, cx: &mut Context<Self>) {
+        if (self.safe_top - top).abs() < 0.5 && (self.safe_bottom - bottom).abs() < 0.5 {
+            return;
+        }
+        self.safe_top = top;
+        self.safe_bottom = bottom;
+        cx.notify();
+    }
+
     pub fn new(
         model: Arc<AppModel>,
         index: usize,
@@ -129,6 +144,8 @@ impl DetailView {
             sheet_open: false,
             width: 0.0,
             height: 0.0,
+            safe_top: 0.0,
+            safe_bottom: 0.0,
             viewport: Rc::new(Cell::new(Bounds {
                 origin: point(px(0.), px(0.)),
                 size: size(px(0.), px(0.)),

@@ -105,6 +105,10 @@ pub struct GridView {
     poll_task: Option<Task<()>>,
     poll_running: bool,
     layout: GridLayoutMode,
+    /// System bar insets: the content runs under the bars, the scroll content
+    /// carries them as first/last-row padding.
+    safe_top: f32,
+    safe_bottom: f32,
     smooth_scroll: bool,
     drag_scroll: bool,
     frosted: bool,
@@ -220,6 +224,8 @@ impl GridView {
             poll_task: None,
             poll_running: false,
             layout,
+            safe_top: 0.0,
+            safe_bottom: 0.0,
             smooth_scroll,
             drag_scroll,
             frosted,
@@ -566,6 +572,20 @@ impl GridView {
             grid.set_justified_targets(target, max);
             grid.set_max_tile_extent(width);
             let _ = cx;
+        });
+    }
+
+    /// System bar insets (Android). The grid draws edge to edge; the bars are
+    /// honoured inside the scroll content, like a sliver header/footer.
+    pub fn set_safe_area(&mut self, top: f32, bottom: f32, cx: &mut Context<Self>) {
+        if (self.safe_top - top).abs() < 0.5 && (self.safe_bottom - bottom).abs() < 0.5 {
+            return;
+        }
+        self.safe_top = top;
+        self.safe_bottom = bottom;
+        self.grid.update(cx, |grid, cx| {
+            grid.set_top_inset(crate::top_bar::BAR_SPACE + top, cx);
+            grid.set_bottom_inset(bottom, cx);
         });
     }
 

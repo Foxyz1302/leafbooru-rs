@@ -41,7 +41,12 @@ const BLUR_SPAN: f32 = 26.0;
 impl AppRoot {
     /// The floating top bar: brand · status · search · settings · window
     /// controls.
-    pub(crate) fn top_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn top_bar(
+        &mut self,
+        window: &mut Window,
+        insets: Edges<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme().clone();
         let foreground = theme.foreground;
         let muted = theme.muted_foreground;
@@ -50,11 +55,8 @@ impl AppRoot {
         let mobile = gpui_kit::is_mobile();
         // Only desktops can own their chrome; mobile's backend need not answer.
         let client = !mobile && titlebar::is_client(window);
-        let insets = window.insets().effective();
-        let available = (window.viewport_size().width
-            - insets.left
-            - insets.right)
-            .as_f32();
+        let safe_top = insets.top.as_f32();
+        let available = (window.viewport_size().width - insets.left - insets.right).as_f32();
         let width = (available - BAR_MARGIN * 2.0).max(240.0);
         // A compact, centred capsule: a full-width bar was mostly drag area, and
         // the search never sat in the middle of the window. Above the mobile
@@ -64,9 +66,9 @@ impl AppRoot {
         } else {
             (width * 0.62).clamp(560.0, 1000.0).min(width)
         };
-        let capsule_x = BAR_MARGIN + ((width - capsule_w) * 0.5).max(0.0);
+        let capsule_x = insets.left.as_f32() + BAR_MARGIN + ((width - capsule_w) * 0.5).max(0.0);
 
-        self.sync_bar_backdrop(capsule_x, capsule_w, window, cx);
+        self.sync_bar_backdrop(capsule_x, safe_top, capsule_w, window, cx);
 
         let status = if self.page == Page::Grid {
             Some(self.grid.read(cx).bar_status())
@@ -109,7 +111,7 @@ impl AppRoot {
             left.flex_1().into_any_element()
         };
 
-        self.finish_bar(left, capsule_x, capsule_w, window, cx)
+        self.finish_bar(left, capsule_x, safe_top, capsule_w, window, cx)
     }
 
     /// Wrap a left section in the glass bar with the search field, settings and
@@ -118,6 +120,7 @@ impl AppRoot {
         &mut self,
         left: AnyElement,
         capsule_x: f32,
+        safe_top: f32,
         capsule_w: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -186,7 +189,7 @@ impl AppRoot {
             .id("top-bar")
             .occlude()
             .absolute()
-            .top(px(BAR_MARGIN))
+            .top(px(safe_top + BAR_MARGIN))
             // Pinned to both edges rather than given a width: the layout engine
             // then sizes it from the real parent width, so a stale viewport
             // size cannot push the controls off the window.
@@ -257,6 +260,7 @@ impl AppRoot {
     fn sync_bar_backdrop(
         &mut self,
         bar_x: f32,
+        safe_top: f32,
         width: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -281,7 +285,7 @@ impl AppRoot {
         // The grid spans the window content box, so the bar's window rect is
         // also its rect in grid-viewport coordinates.
         let rect = Bounds::new(
-            point(px(bar_x + 1.0), px(BAR_MARGIN + 1.0)),
+            point(px(bar_x + 1.0), px(safe_top + BAR_MARGIN + 1.0)),
             size(px(width - 2.0), px(BAR_HEIGHT - 2.0)),
         );
         let out_w = ((width / 4.0) as u32).clamp(96, 320);

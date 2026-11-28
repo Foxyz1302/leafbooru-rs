@@ -160,6 +160,8 @@ pub struct WaterfallGrid {
     top_inset: f32,
     /// Horizontal gutter between the viewport edges and the tile columns.
     content_padding: f32,
+    /// Room below the last row for the system bars, inside the scroll content.
+    bottom_inset: f32,
     visible: Range<usize>,
     last_offset: f32,
     layout_dirty: bool,
@@ -209,7 +211,7 @@ impl WaterfallGrid {
     pub fn new(max_tile_extent: f32, spacing: f32, cx: &mut Context<Self>) -> Self {
         let _ = cx;
         Self { items: Vec::new(), by_id: HashMap::new(), layout: Layout::empty(), scroll: ScrollHandle::new(),
-            viewport: size(px(0.), px(0.)), content_width: 0.0, top_inset: 0.0, content_padding: 0.0, visible: 0..0, last_offset: 0.0,
+            viewport: size(px(0.), px(0.)), content_width: 0.0, top_inset: 0.0, content_padding: 0.0, bottom_inset: 0.0, visible: 0..0, last_offset: 0.0,
             layout_dirty: false, band_dirty: false, near_end_sent: false, max_tile_extent, spacing,
             layout_mode: GridLayoutMode::Waterfall,
             justified_target: justified::DEFAULT_JUSTIFIED_TARGET,
@@ -539,6 +541,19 @@ impl WaterfallGrid {
             return;
         }
         self.content_padding = padding;
+        self.layout_dirty = true;
+        self.band_dirty = true;
+        cx.notify();
+    }
+
+    /// Room below the last row for the system bars (Android nav bar / gesture
+    /// area). The content still scrolls under it.
+    pub fn set_bottom_inset(&mut self, inset: f32, cx: &mut Context<Self>) {
+        let inset = inset.max(0.0);
+        if (self.bottom_inset - inset).abs() < 0.5 {
+            return;
+        }
+        self.bottom_inset = inset;
         self.layout_dirty = true;
         self.band_dirty = true;
         cx.notify();
@@ -974,8 +989,9 @@ impl Render for WaterfallGrid {
                 layout.content_height += self.top_inset;
             }
             // A matching gutter under the last row, so the grid does not sit
-            // flush against the window edge.
-            layout.content_height += self.content_padding;
+            // flush against the window edge, plus the system bar inset: the
+            // content scrolls under the bars but can always clear them.
+            layout.content_height += self.content_padding + self.bottom_inset;
             self.layout = layout;
             self.layout_dirty = false;
             self.band_dirty = true;

@@ -166,11 +166,9 @@ impl DetailView {
         }
 
         if let Some(image) = self.images.get(&post.id).cloned() {
-            let ambient = if is_current {
-                self.ambient(post.id, &image, window)
-            } else {
-                None
-            };
+            // Every slot, not just the current one: during a swipe the incoming
+            // post's letterbox was flat black.
+            let ambient = self.ambient(post.id, &image, window);
             if is_current && self.zoom.is_zoomed() {
                 let bounds = self.zoom.image_bounds();
                 return div()
@@ -256,17 +254,12 @@ impl DetailView {
                                 ),
                                 size(px(w), px(h)),
                             );
-                            let radius = px(crate::top_bar::WINDOW_RADIUS);
-                            let corners = Corners {
-                                top_left: radius,
-                                top_right: radius,
-                                bottom_right: radius,
-                                bottom_left: radius,
-                            };
+                            // Square: the fill runs under the system bars and to
+                            // the window edges, so it must not be cut.
                             let _ = window.paint_image(
                                 bounds.intersect(&rect),
                                 rect,
-                                corners,
+                                Corners::default(),
                                 blurred.clone(),
                                 0,
                                 false,
