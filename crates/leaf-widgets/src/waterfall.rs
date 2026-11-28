@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 use gpui::*;
 
 mod overlay;
@@ -153,6 +154,18 @@ pub struct WaterfallGrid {
     layout_mode: GridLayoutMode,
     justified_target: f32,
     justified_max: f32,
+    /// Eased wheel scrolling (desktop option).
+    smooth_scroll: bool,
+    /// Left-button drag scrolls the grid (desktop option).
+    drag_scroll: bool,
+    /// Target offset in positive, downward pixels for the smooth animation.
+    scroll_target: f32,
+    scroll_running: bool,
+    scroll_task: Option<Task<()>>,
+    /// (start y, start offset) while a mouse drag is in progress.
+    drag_start: Option<(f32, f32)>,
+    /// A drag turned into movement; the following click must not open a post.
+    drag_moved: bool,
     prefetch_px: f32,
     near_end_px: f32,
     /// Scroller size measured during prepaint, consumed by the next render.
@@ -173,6 +186,13 @@ impl WaterfallGrid {
             layout_mode: GridLayoutMode::Waterfall,
             justified_target: justified::DEFAULT_JUSTIFIED_TARGET,
             justified_max: justified::DEFAULT_JUSTIFIED_MAX,
+            smooth_scroll: true,
+            drag_scroll: false,
+            scroll_target: 0.0,
+            scroll_running: false,
+            scroll_task: None,
+            drag_start: None,
+            drag_moved: false,
             prefetch_px: 200.0, near_end_px: 800.0, measured: Rc::new(Cell::new((0.0, 0.0))),
             loaded: HashMap::new(), lru: VecDeque::new(), image_limit: 80,
             pending_images: HashMap::new(), overlays: HashMap::new() }
@@ -402,6 +422,125 @@ impl WaterfallGrid {
             self.near_end_sent = false;
         }
     }
+    /// Configure the desktop scroll feel. Grid preferences are applied by the
+    /// app on startup and whenever the setting changes.
+    pub fn set_scroll_options(&mut self, smooth: bool, drag: bool, cx: &mut Context<Self>) {
+        if self.smooth_scroll == smooth && self.drag_scroll == drag {
+            return;
+        }
+        self.smooth_scroll = smooth;
+        self.drag_scroll = drag;
+        self.drag_start = None;
+        self.drag_moved = false;
+        if !smooth {
+            self.scroll_running = false;
+            self.scroll_task = None;
+        }
+        cx.notify();
+    }
+
+    fn positive_offset(&self) -> f32 {
+        (-self.scroll.offset().y.as_f32()).max(0.0)
+    }
+
+    fn max_positive_offset(&self) -> f32 {
+        (self.layout.content_height - self.viewport.height.as_f32()).max(0.0)
+    }
+
+    fn on_wheel(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
+        if !self.smooth_scroll {
+            // Let the scroller apply the wheel delta directly; just refresh.
+            cx.notify();
+            return;
+        }
+        // The built-in handler adds the delta to the negative scroll offset;
+        // stop propagation so only this eased target drives the view.
+        cx.stop_propagation();
+        let dy = match event.delta {
+            ScrollDelta::Pixels(delta) => delta.y.as_f32(),
+            ScrollDelta::Lines(delta) => delta.y * 24.0,
+        };
+        if !dy.is_finite() || dy == 0.0 {
+            return;
+        }
+        let base = if self.scroll_running {
+            self.scroll_target
+        } else {
+            self.positive_offset()
+        };
+        self.scroll_target = (base - dy).clamp(0.0, self.max_positive_offset());
+        self.ensure_scroll_anim(cx);
+    }
+
+    fn ensure_scroll_anim(&mut self, cx: &mut Context<Self>) {
+        if self.scroll_running {
+            return;
+        }
+        self.scroll_running = true;
+        self.scroll_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(8))
+                    .await;
+                let keep = this
+                    .update(cx, |this, cx| this.step_scroll(cx))
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// One eased step toward `scroll_target`. Returns true while animating.
+    fn step_scroll(&mut self, cx: &mut Context<Self>) -> bool {
+        let current = self.positive_offset();
+        let remaining = self.scroll_target - current;
+        if remaining.abs() < 0.5 {
+            self.scroll
+                .set_offset(point(px(0.), px(-self.scroll_target.max(0.0))));
+            self.scroll_running = false;
+            cx.notify();
+            return false;
+        }
+        // ~40 ms time constant at the 8 ms tick: frame-rate independent enough
+        // and settles in a few frames without feeling laggy.
+        let next = current + remaining * 0.22;
+        self.scroll.set_offset(point(px(0.), px(-next.max(0.0))));
+        cx.notify();
+        true
+    }
+
+    fn on_drag_down(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        self.drag_moved = false;
+        if !self.drag_scroll || event.button != MouseButton::Left {
+            return;
+        }
+        self.drag_start = Some((event.position.y.as_f32(), self.positive_offset()));
+        self.scroll_running = false;
+        cx.notify();
+    }
+
+    fn on_drag_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if !event.dragging() {
+            return;
+        }
+        let Some((start_y, start_offset)) = self.drag_start else {
+            return;
+        };
+        let dy = event.position.y.as_f32() - start_y;
+        if dy.abs() > 3.0 {
+            self.drag_moved = true;
+        }
+        let next = (start_offset - dy).clamp(0.0, self.max_positive_offset());
+        self.scroll.set_offset(point(px(0.), px(-next)));
+        self.last_offset = next;
+        cx.notify();
+    }
+
+    fn on_drag_up(&mut self) {
+        self.drag_start = None;
+    }
 }
 
 impl Render for WaterfallGrid {
@@ -495,7 +634,11 @@ impl Render for WaterfallGrid {
                 .child(body)
                 .children(overlay)
                 .child(div().id(format!("tile-hit-{id}")).absolute().inset_0().cursor_pointer()
-                    .on_click(cx.listener(move |_this, _event, _window, cx| {
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        if this.drag_moved {
+                            // The press was a drag-scroll, not a tap on the post.
+                            return;
+                        }
                         cx.emit(GridEvent::TileClicked(index));
                     })))
                 .into_any_element())
@@ -516,7 +659,24 @@ impl Render for WaterfallGrid {
                 .size_full()
                 .overflow_y_scroll()
                 .track_scroll(&self.scroll)
-                .on_scroll(cx.listener(|_this, _event, _window, cx| cx.notify()))
+                .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
+                    this.on_wheel(event, cx);
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                        this.on_drag_down(event, cx);
+                    }),
+                )
+                .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                    this.on_drag_move(event, cx);
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseUpEvent, _, _cx| {
+                        this.on_drag_up();
+                    }),
+                )
                 .child(div().relative().w_full().h(px(content_height)).children(tiles)))
     }
 }

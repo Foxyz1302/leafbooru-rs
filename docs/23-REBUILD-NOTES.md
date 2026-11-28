@@ -118,6 +118,20 @@ Fixed after the first desktop test pass:
   metadata by >4% (usually posts with missing `width`/`height`, where the
   fallback cell is square), the tile uses `ObjectFit::Contain` and letterboxes
   instead of cropping the subject.
+- **Full media quality**: `full_media_url` now always prefers the original
+  `file_url` (the `sample_url` is a downscaled derivative; Gelbooru's made the
+  viewer look preview-sized). `AppState` cache key v7 decodes Full natively on
+  desktop; Android keeps a 1600 px cap to protect the atlas.
+- **Gelbooru tag types**: post search still returns an untyped tag string; the
+  core now resolves types from `s=tag&q=index` in batches of 100 (mapping
+  1/3/4/5 → artist/copyright/character/meta), persists them to
+  `gelbooru-tag-types.json`, and applies them to the page before it reaches the
+  UI (Flutter's `_resolveTagTypes` equivalent).
+- **Grid sizing**: Settings → Sizing exposes justified row height (140-360 px)
+  and waterfall tile width (160-420 px); applied live via the widget setters.
+- **Desktop scrolling**: Settings → Layout adds "Smooth wheel scrolling" (eased
+  target instead of instant deltas) and "Drag to scroll" (left-button pan; a
+  drag suppresses the tile click). Both persisted.
 
 Known limits after this round:
 

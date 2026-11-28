@@ -50,6 +50,14 @@ pub struct StoredSettings {
     pub perf_hud: bool,
     /// Grid layout: `waterfall` (masonry) or `justified` (full-width rows).
     pub grid_layout: String,
+    /// Desktop: ease wheel scrolling instead of applying deltas instantly.
+    pub smooth_scroll: bool,
+    /// Desktop: left-button drag scrolls the grid.
+    pub drag_scroll: bool,
+    /// Justified layout target row height in logical px (140-360).
+    pub justified_row_height: u32,
+    /// Waterfall maximum tile width in logical px (160-420).
+    pub waterfall_tile_width: u32,
 }
 
 impl Default for StoredSettings {
@@ -64,6 +72,10 @@ impl Default for StoredSettings {
             video_loop: false,
             perf_hud: false,
             grid_layout: "waterfall".to_owned(),
+            smooth_scroll: true,
+            drag_scroll: false,
+            justified_row_height: 220,
+            waterfall_tile_width: 280,
         }
     }
 }
@@ -128,6 +140,16 @@ pub fn media_cache_dir() -> PathBuf {
         })
         .unwrap_or_else(|| PathBuf::from(".cache"));
     base.join("leafbooru").join("media")
+}
+
+/// Small JSON cache of Gelbooru tag name -> type id, kept next to the media
+/// directory (not inside it, so the media LRU never treats it as media).
+pub fn tag_type_cache_path() -> PathBuf {
+    let media = media_cache_dir();
+    media
+        .parent()
+        .map(|dir| dir.join("gelbooru-tag-types.json"))
+        .unwrap_or_else(|| media.join("gelbooru-tag-types.json"))
 }
 
 pub fn load_settings() -> StoredSettings {

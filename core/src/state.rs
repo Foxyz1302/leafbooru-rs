@@ -149,13 +149,16 @@ impl AppState {
 
     fn key(&self, id: PostId, variant: MediaVariant, extension: &str) -> String {
         format!(
+            // v7: Full is the original file again (v6 used the downscaled
+            // sample), decoded natively on desktop; Android keeps a screen
+            // cap so a 4K original cannot blow up the atlas.
             // v6: full media is decoded to a screen-size tier (like Flutter's
             // ResizeImage for the pager); the native file will be fetched again
             // for zoom.
             // v5: previews are downscaled before caching (see downscale_media).
             // v4: animated posts now fetch the original file, and a cached
             // v3 static sample would shadow it for the same key.
-            "v6/{}/{}/{}.{}",
+            "v7/{}/{}/{}.{}",
             self.source.id(),
             variant.key_segment(),
             id,
@@ -233,7 +236,11 @@ impl AppState {
         // native file through a separate request.
         let max_dim = match variant {
             MediaVariant::Thumbnail => 512,
-            MediaVariant::Full => 1600,
+            // Detail media: desktop shows the native file (zoom needs it);
+            // Android caps the texture so a 4K original cannot exhaust the
+            // atlas on a phone.
+            MediaVariant::Full if cfg!(target_os = "android") => 1600,
+            MediaVariant::Full => u32::MAX,
         };
         let bytes = downscale_media(data.bytes, extension, max_dim);
         let key = self.key(id, variant, extension);

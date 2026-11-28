@@ -2,7 +2,7 @@
 //! fixture source; no request is made in unit tests. Request/response
 //! shapes follow Flutter leafbooru's `gelbooru.dart` and `sankaku.dart`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
@@ -113,6 +113,69 @@ impl SourceCredentials {
     }
 }
 
+fn gelbooru_tag_kind(raw: u8) -> TagKind {
+    match raw {
+        1 => TagKind::Artist,
+        3 => TagKind::Copyright,
+        4 => TagKind::Character,
+        5 => TagKind::Meta,
+        _ => TagKind::General,
+    }
+}
+
+/// Parse a `s=tag&q=index&json=1` response: `{"tag": [ {...} ]}`, a single
+/// object, or a bare array. Each entry has `name` and numeric `type`.
+fn parse_tag_type_list(value: &Value) -> HashMap<String, u8> {
+    let list = value.get("tag").unwrap_or(value);
+    let mut found = HashMap::new();
+    let mut push = |item: &Value| {
+        let Some(name) = item.get("name").and_then(Value::as_str) else {
+            return;
+        };
+        let raw = item.get("type").and_then(|value| {
+            value
+                .as_i64()
+                .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+        });
+        if let Some(raw) = raw {
+            found.insert(name.to_owned(), raw.clamp(0, 255) as u8);
+        }
+    };
+    match list {
+        Value::Array(items) => {
+            for item in items {
+                push(item);
+            }
+        }
+        Value::Object(_) => push(list),
+        _ => {}
+    }
+    found
+}
+
+fn load_tag_type_cache() -> HashMap<String, u8> {
+    std::fs::read(crate::config::tag_type_cache_path())
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// Persist the tag-type cache atomically; failures are harmless (the map is
+/// still in memory and the next search refetches).
+fn save_tag_type_cache(cache: &HashMap<String, u8>) {
+    let path = crate::config::tag_type_cache_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let Ok(bytes) = serde_json::to_vec(cache) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
 fn query_value(text: &str, name: &str) -> Option<String> {
     let needle = format!("{name}=");
     let start = text.find(&needle)? + needle.len();
@@ -143,6 +206,11 @@ pub struct HttpBooru {
     token: Arc<Mutex<Option<String>>>,
     media_urls: Arc<Mutex<HashMap<(PostId, MediaVariant), MediaUrl>>>,
     client: reqwest::blocking::Client,
+    /// Gelbooru tag name -> raw type id (1 artist, 3 copyright, 4 character,
+    /// 5 meta). Persisted in `config::tag_type_cache_path()`.
+    tag_types: Arc<Mutex<HashMap<String, u8>>>,
+    /// Names the tag index did not return; not retried this session.
+    unknown_tag_types: Arc<Mutex<HashSet<String>>>,
 }
 
 impl HttpBooru {
@@ -151,12 +219,18 @@ impl HttpBooru {
             .user_agent(USER_AGENT)
             .build()
             .map_err(|err| CoreError::Source(format!("HTTP client setup failed: {err}")))?;
+        let tag_types = match kind {
+            BooruKind::Gelbooru => load_tag_type_cache(),
+            BooruKind::Sankaku => HashMap::new(),
+        };
         Ok(Self {
             kind,
             credentials,
             token: Arc::new(Mutex::new(None)),
             media_urls: Arc::new(Mutex::new(HashMap::new())),
             client,
+            tag_types: Arc::new(Mutex::new(tag_types)),
+            unknown_tag_types: Arc::new(Mutex::new(HashSet::new())),
         })
     }
 
@@ -361,6 +435,92 @@ impl HttpBooru {
         }
     }
 
+    /// Resolve Gelbooru tag types for a freshly parsed page, mirroring the
+    /// Flutter client: collect uncached names, fetch the tag index in batches
+    /// of 100, cache the result, then apply it (uncached names stay general).
+    fn resolve_gelbooru_tag_types(&self, posts: &mut [Post]) {
+        let missing = {
+            let cache = self.tag_types.lock().unwrap_or_else(|e| e.into_inner());
+            let unknown = self
+                .unknown_tag_types
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut seen = HashSet::new();
+            let mut missing = Vec::new();
+            for post in posts.iter() {
+                for tag in &post.tags {
+                    if !cache.contains_key(&tag.name)
+                        && !unknown.contains(&tag.name)
+                        && seen.insert(tag.name.clone())
+                    {
+                        missing.push(tag.name.clone());
+                    }
+                }
+            }
+            missing
+        };
+        for chunk in missing.chunks(100) {
+            self.fetch_gelbooru_tag_batch(chunk);
+        }
+        let cache = self.tag_types.lock().unwrap_or_else(|e| e.into_inner());
+        for post in posts.iter_mut() {
+            for tag in &mut post.tags {
+                if let Some(raw) = cache.get(&tag.name) {
+                    tag.kind = gelbooru_tag_kind(*raw);
+                }
+            }
+        }
+    }
+
+    fn fetch_gelbooru_tag_batch(&self, names: &[String]) {
+        if names.is_empty() {
+            return;
+        }
+        let mut params = vec![
+            ("page".to_owned(), "dapi".to_owned()),
+            ("s".to_owned(), "tag".to_owned()),
+            ("q".to_owned(), "index".to_owned()),
+            ("json".to_owned(), "1".to_owned()),
+            ("limit".to_owned(), names.len().to_string()),
+            ("names".to_owned(), names.join(" ")),
+        ];
+        if let Ok(credentials) = self.credentials.lock() {
+            if !credentials.user.is_empty() {
+                params.push(("user_id".to_owned(), credentials.user.clone()));
+            }
+            if !credentials.key.is_empty() {
+                params.push(("api_key".to_owned(), credentials.key.clone()));
+            }
+        }
+        let found = self
+            .client
+            .get(GELBOORU_ENDPOINT)
+            .query(&params)
+            .send()
+            .and_then(|response| response.json::<Value>())
+            .map(|value| parse_tag_type_list(&value))
+            .unwrap_or_default();
+        let cache = {
+            let mut cache = self.tag_types.lock().unwrap_or_else(|e| e.into_inner());
+            for (name, raw) in &found {
+                cache.insert(name.clone(), *raw);
+            }
+            cache.clone()
+        };
+        if !found.is_empty() {
+            save_tag_type_cache(&cache);
+        }
+        let mut unknown = self
+            .unknown_tag_types
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for name in names {
+            if !found.contains_key(name) {
+                unknown.insert(name.clone());
+            }
+        }
+    }
+
     pub fn parse_gelbooru(value: &Value, page: u32, limit: u32) -> (Vec<Post>, bool) {
         let mut posts = Vec::new();
         if let Some(list) = value.get("post").and_then(Value::as_array) {
@@ -515,16 +675,14 @@ fn is_video_extension(ext: &str) -> bool {
 }
 
 /// URL for the detail ("full") variant. Animated formats must use the
-/// original `file_url`: sources serve a static resized `sample_url` (often
-/// JPEG), and a static sample can never animate. Everything else prefers the
-/// cheaper sample.
+/// URL used for the detail viewer's Full variant.
+///
+/// Always the original `file_url` when the source reports one: `sample_url` is
+/// a downscaled derivative (Gelbooru's is often ~720-1500 px), so using it made
+/// the fullscreen viewer look preview-sized. Animated posts and videos already
+/// required the original; static images now match.
 fn full_media_url(post: &Post) -> Option<&String> {
-    let animated = matches!(post.extension.as_deref(), Some("gif") | Some("webp"));
-    if post.is_video() || animated {
-        post.file_url.as_ref().or(post.sample_url.as_ref())
-    } else {
-        post.sample_url.as_ref().or(post.file_url.as_ref())
-    }
+    post.file_url.as_ref().or(post.sample_url.as_ref())
 }
 
 /// Classify a post from its reported type/extension or, failing that, the
@@ -839,10 +997,16 @@ impl BooruSource for HttpBooru {
         let body: Value = response
             .json()
             .map_err(|_| CoreError::Source("search response invalid".to_owned()))?;
-        let (posts, has_more) = match self.kind {
+        let (mut posts, has_more) = match self.kind {
             BooruKind::Gelbooru => Self::parse_gelbooru(&body, query.page, query.limit),
             BooruKind::Sankaku => Self::parse_sankaku(&body, query.page, query.limit),
         };
+        if self.kind == BooruKind::Gelbooru {
+            // Gelbooru's post search returns a bare tag string without types.
+            // Resolve them from the tag index (cached on disk), like Flutter's
+            // `_resolveTagTypes`; failures leave tags general.
+            self.resolve_gelbooru_tag_types(&mut posts);
+        }
         let next_cursor = match self.kind {
             BooruKind::Gelbooru => None,
             BooruKind::Sankaku => sankaku_next(&body),
@@ -1308,7 +1472,7 @@ mod tests {
         }));
         assert_eq!(
             full_media_url(&still).map(String::as_str),
-            Some("https://example.invalid/sample.jpg")
+            Some("https://example.invalid/original.png")
         );
 
         let video = parse_sankaku_post(&serde_json::json!({
@@ -1386,5 +1550,29 @@ mod tests {
         .unwrap();
         assert!(bytes.is_empty());
         assert_eq!(reports, vec![(0, Some(0))]);
+    }
+
+    #[test]
+    fn gelbooru_tag_type_index_parses_and_maps() {
+        let value = serde_json::json!({
+            "tag": [
+                {"name": "artist_name", "type": "1"},
+                {"name": "copyright_name", "type": 3},
+                {"name": "character_name", "type": "4"},
+                {"name": "meta_name", "type": 5},
+                {"name": "general_name", "type": 0},
+                {"name": "no_type"}
+            ]
+        });
+        let found = parse_tag_type_list(&value);
+        assert_eq!(found.len(), 5);
+        assert_eq!(gelbooru_tag_kind(found["artist_name"]), TagKind::Artist);
+        assert_eq!(gelbooru_tag_kind(found["copyright_name"]), TagKind::Copyright);
+        assert_eq!(gelbooru_tag_kind(found["character_name"]), TagKind::Character);
+        assert_eq!(gelbooru_tag_kind(found["meta_name"]), TagKind::Meta);
+        assert_eq!(gelbooru_tag_kind(found["general_name"]), TagKind::General);
+        // A single-object response is accepted too.
+        let single = parse_tag_type_list(&serde_json::json!({"name": "x", "type": 1}));
+        assert_eq!(single.get("x"), Some(&1));
     }
 }

@@ -115,6 +115,19 @@ impl WaterfallGrid {
 
     pub fn layout_mode(&self) -> GridLayoutMode { self.layout_mode }
 
+    /// Preferred tile size for the waterfall packer (desktop setting).
+    pub fn set_max_tile_extent(&mut self, max_tile_extent: f32) {
+        if !max_tile_extent.is_finite() || max_tile_extent <= 0.0 {
+            return;
+        }
+        if (max_tile_extent - self.max_tile_extent).abs() < f32::EPSILON {
+            return;
+        }
+        self.max_tile_extent = max_tile_extent;
+        self.layout_dirty = true;
+        self.band_dirty = true;
+    }
+
     /// Set the justified packer's preferred and maximum row heights. Out of
     /// range values are ignored. Callers repaint through their own notify.
     pub fn set_justified_targets(&mut self, target_row_height: f32, max_row_height: f32) {

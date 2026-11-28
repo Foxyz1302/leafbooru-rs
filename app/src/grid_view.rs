@@ -82,6 +82,8 @@ pub struct GridView {
     poll_task: Option<Task<()>>,
     poll_running: bool,
     layout: GridLayoutMode,
+    smooth_scroll: bool,
+    drag_scroll: bool,
     /// Startup silent sign-in with stored credentials.
     auth_rx: Option<Receiver<Result<(), String>>>,
     /// Query to run once the startup sign-in finishes (restored session).
@@ -109,6 +111,21 @@ impl Drop for GridView {
     }
 }
 
+/// The desktop scroll preferences stored in settings.
+fn scroll_preferences(model: &AppModel) -> (bool, bool) {
+    let settings = model.settings.lock().unwrap_or_else(|e| e.into_inner());
+    (settings.smooth_scroll, settings.drag_scroll)
+}
+
+/// Grid sizing preferences: (justified target, justified max, waterfall width).
+fn grid_sizing_preference(model: &AppModel) -> (f32, f32, f32) {
+    let settings = model.settings.lock().unwrap_or_else(|e| e.into_inner());
+    let target = settings.justified_row_height.clamp(140, 360) as f32;
+    let max = (target * 1.45).min(420.0);
+    let width = settings.waterfall_tile_width.clamp(160, 420) as f32;
+    (target, max, width)
+}
+
 impl GridView {
     pub fn new(model: Arc<AppModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let grid = cx.new(|cx| WaterfallGrid::new(MAX_TILE_EXTENT, SPACING, cx));
@@ -134,6 +151,7 @@ impl GridView {
         let choice = model.choice();
         let query = model.query();
         let layout = layout_preference(&model);
+        let (smooth_scroll, drag_scroll) = scroll_preferences(&model);
         let mut view = Self {
             model,
             grid,
@@ -159,6 +177,8 @@ impl GridView {
             poll_task: None,
             poll_running: false,
             layout,
+            smooth_scroll,
+            drag_scroll,
             auth_rx: None,
             startup_query: None,
         };
@@ -169,6 +189,10 @@ impl GridView {
         let startup_layout = view.layout;
         view.grid
             .update(cx, |grid, cx| grid.set_layout_mode(startup_layout, cx));
+        let smooth = view.smooth_scroll;
+        let drag = view.drag_scroll;
+        view.grid
+            .update(cx, |grid, cx| grid.set_scroll_options(smooth, drag, cx));
 
         let remembered = view.model.query();
         match choice {
@@ -471,6 +495,28 @@ impl GridView {
             }
             Err(TryRecvError::Disconnected) => false,
         }
+    }
+
+    /// Apply a scroll-feel preference changed in Settings.
+    pub(super) fn sync_scroll(&mut self, cx: &mut Context<Self>) {
+        let (smooth, drag) = scroll_preferences(&self.model);
+        if smooth != self.smooth_scroll || drag != self.drag_scroll {
+            self.smooth_scroll = smooth;
+            self.drag_scroll = drag;
+            self.grid
+                .update(cx, |grid, cx| grid.set_scroll_options(smooth, drag, cx));
+        }
+    }
+
+    /// Apply size preferences without a relayout storm: the widget setters are
+    /// no-ops when the value did not change.
+    pub(super) fn sync_grid_sizing(&mut self, cx: &mut Context<Self>) {
+        let (target, max, width) = grid_sizing_preference(&self.model);
+        self.grid.update(cx, |grid, cx| {
+            grid.set_justified_targets(target, max);
+            grid.set_max_tile_extent(width);
+            let _ = cx;
+        });
     }
 
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {

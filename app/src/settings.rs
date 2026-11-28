@@ -28,7 +28,7 @@ use std::time::Duration;
 
 use gpui::*;
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::slider::SliderState;
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme, Theme};
 use leafbooru_core::config::{config_path, StoredSettings};
@@ -64,6 +64,8 @@ pub struct SettingsView {
     auth_rx: Option<Receiver<Result<(), String>>>,
     auth_task: Option<Task<()>>,
     volume: Entity<SliderState>,
+    justified_height: Entity<SliderState>,
+    tile_width: Entity<SliderState>,
     cache_size: Option<(u64, bool)>,
     cache_status: Option<String>,
     clearing: bool,
@@ -118,6 +120,21 @@ impl SettingsView {
                 .default_value(settings.video_volume.min(100) as f32)
         });
 
+        let justified_height = cx.new(|_| {
+            SliderState::new()
+                .min(140.0)
+                .max(360.0)
+                .step(10.0)
+                .default_value(settings.justified_row_height.clamp(140, 360) as f32)
+        });
+        let tile_width = cx.new(|_| {
+            SliderState::new()
+                .min(160.0)
+                .max(420.0)
+                .step(10.0)
+                .default_value(settings.waterfall_tile_width.clamp(160, 420) as f32)
+        });
+
         let mut this = Self {
             model,
             choice,
@@ -132,6 +149,8 @@ impl SettingsView {
             auth_rx: None,
             auth_task: None,
             volume,
+            justified_height,
+            tile_width,
             cache_size: None,
             cache_status: None,
             clearing: false,
@@ -145,6 +164,7 @@ impl SettingsView {
 
         let mut subscriptions = this.credential_subscriptions(window, cx);
         subscriptions.extend(this.video_subscriptions(window, cx));
+        subscriptions.extend(this.layout_subscriptions(window, cx));
         this._subscriptions = subscriptions;
         this.start_cache_scan(window, cx);
         this
@@ -156,6 +176,57 @@ impl SettingsView {
         self.model.persist_settings();
         self.clear_armed = false;
         cx.emit(SettingsEvent::Close);
+    }
+
+    fn layout_subscriptions(&self, window: &Window, cx: &mut Context<Self>) -> Vec<Subscription> {
+        let mut subscriptions = Vec::new();
+        subscriptions.push(cx.subscribe_in(
+            &self.justified_height,
+            window,
+            |this, _state, event: &SliderEvent, _, cx| {
+                let (value, released) = match event {
+                    SliderEvent::Change(value) => (value, false),
+                    SliderEvent::Release(value) => (value, true),
+                };
+                let height = value.start().round().clamp(140.0, 360.0) as u32;
+                {
+                    let mut settings = this
+                        .model
+                        .settings
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    settings.justified_row_height = height;
+                }
+                if released {
+                    this.model.persist_settings();
+                }
+                cx.notify();
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &self.tile_width,
+            window,
+            |this, _state, event: &SliderEvent, _, cx| {
+                let (value, released) = match event {
+                    SliderEvent::Change(value) => (value, false),
+                    SliderEvent::Release(value) => (value, true),
+                };
+                let width = value.start().round().clamp(160.0, 420.0) as u32;
+                {
+                    let mut settings = this
+                        .model
+                        .settings
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    settings.waterfall_tile_width = width;
+                }
+                if released {
+                    this.model.persist_settings();
+                }
+                cx.notify();
+            },
+        ));
+        subscriptions
     }
 
     fn diagnostics_section(
@@ -177,6 +248,38 @@ impl SettingsView {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
                     settings.grid_layout = if checked { "justified" } else { "waterfall" }.to_owned();
+                }
+                this.model.persist_settings();
+                cx.notify();
+            }));
+        let smooth_switch = Switch::new("smooth-scroll")
+            .checked(settings.smooth_scroll)
+            .accessibility_label("Smooth wheel scrolling")
+            .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                let checked = *checked;
+                {
+                    let mut settings = this
+                        .model
+                        .settings
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    settings.smooth_scroll = checked;
+                }
+                this.model.persist_settings();
+                cx.notify();
+            }));
+        let drag_switch = Switch::new("drag-scroll")
+            .checked(settings.drag_scroll)
+            .accessibility_label("Drag to scroll")
+            .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                let checked = *checked;
+                {
+                    let mut settings = this
+                        .model
+                        .settings
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    settings.drag_scroll = checked;
                 }
                 this.model.persist_settings();
                 cx.notify();
@@ -210,6 +313,57 @@ impl SettingsView {
                 layout_switch,
                 theme,
             ))
+            .child(toggle_row(
+                "Smooth wheel scrolling",
+                "Ease mouse-wheel scrolling instead of applying it instantly.",
+                smooth_switch,
+                theme,
+            ))
+            .child(toggle_row(
+                "Drag to scroll",
+                "Hold left mouse button and drag the grid.",
+                drag_switch,
+                theme,
+            ))
+            .child(section_heading("SIZING", theme.muted_foreground))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .child(div().text_sm().child("Justified row height"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("{} px", settings.justified_row_height)),
+                            ),
+                    )
+                    .child(Slider::new(&self.justified_height).w_full()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .child(div().text_sm().child("Waterfall tile width"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("{} px", settings.waterfall_tile_width)),
+                            ),
+                    )
+                    .child(Slider::new(&self.tile_width).w_full()),
+            )
             .child(section_heading("DIAGNOSTICS", theme.muted_foreground))
             .child(toggle_row(
                 "Performance HUD",
