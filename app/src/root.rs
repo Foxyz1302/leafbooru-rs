@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::*;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::ActiveTheme;
 
 use crate::detail_view::{DetailEvent, DetailView};
@@ -102,12 +102,6 @@ pub struct AppRoot {
     toast: Option<(String, std::time::Instant)>,
     perf: PerfHud,
     _perf_task: Task<()>,
-    /// Floating search bar visible state (hidden while scrolling down).
-    bar_visible: bool,
-    last_scroll_offset: f32,
-    /// Blurred strip of the content behind the search pill.
-    pill_backdrop: Option<Arc<RenderImage>>,
-    pill_backdrop_key: Option<(u64, i32, usize, u32)>,
     _subscriptions: Vec<Subscription>,
     detail_sub: Option<Subscription>,
     settings_sub: Option<Subscription>,
@@ -120,7 +114,7 @@ impl AppRoot {
                 .placeholder("Search tags…")
                 .default_value(model.query())
         });
-        let grid = cx.new(|cx| GridView::new(Arc::clone(&model), window, cx));
+        let grid = cx.new(|cx| GridView::new(Arc::clone(&model), search.clone(), window, cx));
 
         let mut subs = Vec::new();
         subs.push(cx.subscribe_in(
@@ -130,27 +124,7 @@ impl AppRoot {
                 GridEvent::OpenDetail(index) => this.open_detail(*index, window, cx),
                 GridEvent::RequestSettings => this.open_settings(window, cx),
                 GridEvent::Notify(message) => this.toast(message.clone(), cx),
-                GridEvent::Scrolled { offset } => {
-                    // Only hide after real downward travel; a startup/layout
-                    // event near the top must never remove the search UI.
-                    let near_top = *offset < 64.0;
-                    let scrolled_down = *offset > this.last_scroll_offset + 4.0;
-                    let scrolled_up = *offset < this.last_scroll_offset - 4.0;
-                    this.last_scroll_offset = *offset;
-                    let next = if near_top || scrolled_up {
-                        true
-                    } else if scrolled_down {
-                        false
-                    } else {
-                        this.bar_visible
-                    };
-                    if next != this.bar_visible {
-                        this.bar_visible = next;
-                        cx.notify();
-                    } else if next {
-                        cx.notify();
-                    }
-                }
+                GridEvent::Search(query) => this.submit_search(query.clone(), cx),
             },
         ));
         subs.push(cx.subscribe_in(&search, window, |this, state, event: &InputEvent, _, cx| {
@@ -196,10 +170,6 @@ impl AppRoot {
             toast: None,
             perf: PerfHud::new(),
             _perf_task: perf_task,
-            bar_visible: true,
-            last_scroll_offset: 0.0,
-            pill_backdrop: None,
-            pill_backdrop_key: None,
             _subscriptions: subs,
             detail_sub: None,
             settings_sub: None,
@@ -286,231 +256,6 @@ impl AppRoot {
 
     fn focus_handle(&self, cx: &Context<Self>) -> FocusHandle {
         self.grid.read(cx).focus_handle(cx)
-    }
-
-    #[allow(dead_code)]
-    fn top_bar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let background = cx.theme().background;
-        let foreground = cx.theme().foreground;
-        let border = cx.theme().border;
-        let primary = cx.theme().primary;
-        let primary_foreground = cx.theme().primary_foreground;
-        let secondary = cx.theme().secondary;
-        let secondary_foreground = cx.theme().secondary_foreground;
-        let mobile = gpui_kit::is_mobile();
-
-        let brand = div()
-            .px_2()
-            .text_size(px(13.))
-            .font_weight(FontWeight::BOLD)
-            .text_color(foreground)
-            .child("leafbooru")
-            .into_any_element();
-        let search_button = div()
-            .id("search-button")
-            .flex_none()
-            .px_3()
-            .py_1()
-            .rounded_md()
-            .bg(primary)
-            .text_color(primary_foreground)
-            .cursor_pointer()
-            .on_click(cx.listener(|this, _, _, cx| {
-                let query = this.search.read(cx).value().to_string();
-                this.submit_search(query, cx);
-            }))
-            .child("Search")
-            .into_any_element();
-        let settings_button = div()
-            .id("settings-button")
-            .flex_none()
-            .px_3()
-            .py_1()
-            .rounded_md()
-            .bg(secondary)
-            .text_color(secondary_foreground)
-            .cursor_pointer()
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.open_settings(window, cx);
-            }))
-            .child("Settings")
-            .into_any_element();
-        let search = div()
-            .flex_1()
-            .min_w(px(180.))
-            .child(Input::new(&self.search))
-            .into_any_element();
-
-        let mut bar = div()
-            .id("app-bar")
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_2()
-            .h(px(44.))
-            .bg(background)
-            .border_b_1()
-            .border_color(border);
-        if mobile {
-            bar = bar.flex_wrap().py_1();
-        }
-        #[cfg(target_os = "linux")]
-        {
-            if crate::titlebar::is_client(window) {
-                // The app bar doubles as the window titlebar on Linux CSD:
-                // brand and a spacer are drag areas, window controls sit on
-                // the right. This reclaims the separate 32 px titlebar row.
-                bar = bar
-                    .child(crate::titlebar::drag_area(
-                        cx,
-                        "bar-brand",
-                        false,
-                        44.0,
-                        brand,
-                    ))
-                    .child(search)
-                    .child(search_button)
-                    .child(settings_button)
-                    .child(crate::titlebar::drag_area(
-                        cx,
-                        "bar-drag",
-                        true,
-                        44.0,
-                        div().into_any_element(),
-                    ))
-                    .child(crate::titlebar::window_controls(
-                        window,
-                        window.is_maximized(),
-                    ));
-            } else {
-                bar = bar
-                    .child(brand)
-                    .child(search)
-                    .child(search_button)
-                    .child(settings_button);
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            bar = bar
-                .child(brand)
-                .child(search)
-                .child(search_button)
-                .child(settings_button);
-        }
-        bar.into_any_element()
-    }
-
-    /// Centred floating search bar. It overlays the grid, so hiding it gives
-    /// the content its space back; it reappears on scroll-up or at the top.
-    fn search_pill(&self, pill_width: f32, pill_height: f32, cx: &mut Context<Self>) -> AnyElement {
-        let foreground = cx.theme().foreground;
-        let primary = cx.theme().primary;
-        let primary_foreground = cx.theme().primary_foreground;
-        let secondary = cx.theme().secondary;
-        let secondary_foreground = cx.theme().secondary_foreground;
-        let search = Input::new(&self.search)
-            .appearance(false)
-            .bordered(false);
-        let backdrop = self.pill_backdrop.clone();
-        let has_backdrop = backdrop.is_some();
-        let backdrop_canvas = backdrop.map(|image| {
-            canvas(
-                |bounds, _window, _cx| bounds,
-                move |bounds, _state, window, _cx| {
-                    let _ = window.paint_image(
-                        bounds,
-                        bounds,
-                        Corners::default(),
-                        image.clone(),
-                        0,
-                        false,
-                    );
-                },
-            )
-            .absolute()
-            .inset_0()
-            .into_any_element()
-        });
-
-        let mut pill = div()
-            .id("search-pill")
-            .occlude()
-            .flex()
-            .items_center()
-            .gap_2()
-            .w(px(pill_width))
-            .h(px(pill_height))
-            .px_3()
-            .rounded_full()
-            .overflow_hidden()
-            .border_1()
-            .border_color(rgba(0xffffff33))
-            .text_color(foreground);
-        if !has_backdrop {
-            // Pre-first-thumbnail fallback: a still pseudo-glass surface.
-            pill = pill.bg(linear_gradient(
-                180.0,
-                linear_color_stop(rgba(0x24242ff2), 0.0),
-                linear_color_stop(rgba(0x121218f2), 1.0),
-            ));
-        }
-        pill = pill.children(backdrop_canvas);
-        if has_backdrop {
-            // Readability tint over the live blurred strip + a soft top sheen.
-            pill = pill
-                .child(div().absolute().inset_0().bg(rgba(0x0b0b12a8)))
-                .child(
-                    div().absolute().inset_0().bg(linear_gradient(
-                        180.0,
-                        linear_color_stop(rgba(0xffffff1f), 0.0),
-                        linear_color_stop(rgba(0xffffff00), 0.6),
-                    )),
-                );
-        }
-        pill
-            .child(
-                div()
-                    .absolute()
-                    .top(px(1.))
-                    .left(px(18.))
-                    .right(px(18.))
-                    .h(px(1.))
-                    .bg(rgba(0xffffff40)),
-            )
-            .child(div().flex_1().min_w(px(120.)).child(search))
-            .child(
-                div()
-                    .id("search-button")
-                    .flex_none()
-                    .px_3()
-                    .py_1()
-                    .rounded_full()
-                    .bg(primary)
-                    .text_color(primary_foreground)
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let query = this.search.read(cx).value().to_string();
-                        this.submit_search(query, cx);
-                    }))
-                    .child("Search"),
-            )
-            .child(
-                div()
-                    .id("settings-button")
-                    .flex_none()
-                    .px_3()
-                    .py_1()
-                    .rounded_full()
-                    .bg(secondary)
-                    .text_color(secondary_foreground)
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_settings(window, cx);
-                    }))
-                    .child("Settings"),
-            )
-            .into_any_element()
     }
 
     fn toast_layer(&self) -> Option<impl IntoElement> {
@@ -645,66 +390,6 @@ impl Render for AppRoot {
                 None
             }
         };
-        let body_width = window.viewport_size().width.as_f32()
-            - (insets.left.as_f32() + insets.right.as_f32());
-        let pill_width = (body_width * 0.94).min(620.0).max(240.0);
-        let pill_height = 46.0;
-        let pill_visible = self.page == Page::Grid
-            && (self.bar_visible || self.model.post_count() == 0);
-        if pill_visible {
-            // A content-owned backdrop: composite the tile images under the
-            // pill into a small strip and blur it. Recompute only when the
-            // content (generation, ~8 px of scroll, count) changes.
-            let key = {
-                let (generation, offset_key, count) = self.grid.read(cx).backdrop_key(cx);
-                (generation, offset_key, count, (pill_width / 4.0) as u32)
-            };
-            if self.pill_backdrop_key != Some(key) {
-                self.pill_backdrop_key = Some(key);
-                let pill_x = ((body_width - pill_width) * 0.5).max(0.0);
-                let rect = Bounds::new(
-                    point(px(pill_x), px(10.)),
-                    size(px(pill_width), px(pill_height)),
-                );
-                const OUT_W: u32 = 256;
-                const OUT_H: u32 = 20;
-                let pixels = self.grid.read(cx).sample_backdrop(rect, OUT_W, OUT_H, cx);
-                let next = pixels
-                    .and_then(|rgba| image::RgbaImage::from_raw(OUT_W, OUT_H, rgba))
-                    .map(|buffer| {
-                        Arc::new(RenderImage::new(smallvec::SmallVec::from_vec(vec![
-                            image::Frame::new(buffer),
-                        ])))
-                    });
-                if let Some(previous) = self.pill_backdrop.take() {
-                    let _ = window.drop_image(previous);
-                }
-                self.pill_backdrop = next;
-            }
-        } else {
-            if let Some(previous) = self.pill_backdrop.take() {
-                let _ = window.drop_image(previous);
-            }
-            self.pill_backdrop_key = None;
-        }
-        let pill: Option<AnyElement> = pill_visible
-            .then(|| self.search_pill(pill_width, pill_height, cx));
-        let bar_reveal: Option<AnyElement> = (!self.bar_visible
-            && self.page == Page::Grid)
-            .then(|| {
-                div()
-                    .id("bar-reveal")
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .right_0()
-                    .h(px(6.))
-                    .on_mouse_move(cx.listener(|this, _, _, cx| {
-                        this.bar_visible = true;
-                        cx.notify();
-                    }))
-                    .into_any_element()
-            });
         let settings: AnyElement = self
             .settings
             .clone()
@@ -743,12 +428,9 @@ impl Render for AppRoot {
             .children(chrome)
             .child(
                 div()
-                    .relative()
                     .flex_1()
                     .min_h(px(0.))
-                    .child(body)
-                    .children(pill)
-                    .children(bar_reveal),
+                    .child(body),
             )
             .child(settings)
             .children(hud)
