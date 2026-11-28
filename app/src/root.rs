@@ -409,26 +409,25 @@ impl Render for AppRoot {
                 .into_any_element()
         });
         // Client-side decorations: the window is an alpha surface, so the app
-        // paints its own rounded shape and everything is clipped to it.
+        // paints its own rounded shape. The content sits a frame inside it —
+        // the scroll layer composites content-owned pixels and would otherwise
+        // paint the corners square.
         #[cfg(target_os = "linux")]
-        let window_radius = px(12.);
+        let frame = crate::top_bar::WINDOW_RADIUS;
         #[cfg(not(target_os = "linux"))]
-        let window_radius = px(0.);
+        let frame = 0.0;
         let root = div()
             .id("app-root")
             .size_full()
             .flex()
             .flex_col()
-            // Painted first, but the clip below also shapes every child.
-            .rounded(window_radius)
+            .rounded(px(frame))
             .overflow_hidden()
-            .border_1()
-            .border_color(rgba(0xffffff12))
             .bg(cx.theme().background)
-            .pt(insets.top)
-            .pb(insets.bottom)
-            .pl(insets.left)
-            .pr(insets.right)
+            .pt(insets.top + px(frame))
+            .pb(insets.bottom + px(frame))
+            .pl(insets.left + px(frame))
+            .pr(insets.right + px(frame))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 // Fallback for Back/Escape when the focused view did not consume
                 // it (Android Back arrives as Escape through the JNI host).

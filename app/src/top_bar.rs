@@ -27,6 +27,8 @@ use crate::titlebar;
 /// in the top corners, which read as unused space.
 pub const BAR_HEIGHT: f32 = 44.0;
 pub const BAR_MARGIN: f32 = 12.0;
+/// Window corner radius on client-decorated desktops.
+pub const WINDOW_RADIUS: f32 = 12.0;
 /// Vertical space the bar claims from the scroll content.
 pub const BAR_SPACE: f32 = BAR_MARGIN + BAR_HEIGHT + 8.0;
 /// Frost sample height, in texels. The width follows the bar so a wide window
@@ -54,9 +56,17 @@ impl AppRoot {
             - insets.right)
             .as_f32();
         let width = (available - BAR_MARGIN * 2.0).max(240.0);
-        let bar_x = BAR_MARGIN;
+        // A compact, centred capsule: a full-width bar was mostly drag area, and
+        // the search never sat in the middle of the window. Above the mobile
+        // breakpoint the capsule stops growing.
+        let capsule_w = if mobile {
+            width
+        } else {
+            (width * 0.62).clamp(560.0, 1000.0).min(width)
+        };
+        let capsule_x = BAR_MARGIN + ((width - capsule_w) * 0.5).max(0.0);
 
-        self.sync_bar_backdrop(bar_x, width, window, cx);
+        self.sync_bar_backdrop(capsule_x, capsule_w, window, cx);
 
         let status = if self.page == Page::Grid {
             Some(self.grid.read(cx).bar_status())
@@ -99,7 +109,7 @@ impl AppRoot {
             left.flex_1().into_any_element()
         };
 
-        self.finish_bar(left, width, window, cx)
+        self.finish_bar(left, capsule_x, capsule_w, window, cx)
     }
 
     /// Wrap a left section in the glass bar with the search field, settings and
@@ -107,7 +117,8 @@ impl AppRoot {
     fn finish_bar(
         &mut self,
         left: AnyElement,
-        width: f32,
+        capsule_x: f32,
+        capsule_w: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -116,7 +127,6 @@ impl AppRoot {
         let muted = theme.muted_foreground;
         let mobile = gpui_kit::is_mobile();
         let client = !mobile && titlebar::is_client(window);
-        let bar_x = BAR_MARGIN;
 
         let backdrop = self.bar_backdrop.clone();
         let corners = px(BAR_HEIGHT * 0.5);
@@ -141,7 +151,7 @@ impl AppRoot {
         let field_width = if mobile {
             None
         } else {
-            Some((width * 0.42).clamp(200.0, 460.0))
+            Some((capsule_w * 0.38).clamp(200.0, 360.0))
         };
         let mut field = div()
             .flex()
@@ -190,8 +200,8 @@ impl AppRoot {
             // Pinned to both edges rather than given a width: the layout engine
             // then sizes it from the real parent width, so a stale viewport
             // size cannot push the controls off the window.
-            .left(px(bar_x))
-            .right(px(bar_x))
+            .left(px(capsule_x))
+            .w(px(capsule_w))
             .h(px(BAR_HEIGHT))
             .flex()
             .items_center()
@@ -221,16 +231,25 @@ impl AppRoot {
             .child(div().absolute().inset_0().rounded_full().bg(rgba(0x0a0a11_3d)))
             .child(left)
             .child(field);
-        if !mobile {
-            // Symmetric slack: the search lands in the optical centre instead of
-            // being pushed right by the status, which read as a gap.
-            bar = bar.child(div().flex_1());
-        }
-        bar = bar.child(settings);
-        if client && !mobile {
-            bar = bar
-                .child(div().flex_none().w(px(1.)).h(px(18.)).bg(rgba(0xffffff1f)))
-                .child(titlebar::window_controls(window, window.is_maximized()));
+        if mobile {
+            bar = bar.child(settings);
+        } else {
+            // Both side groups take the same slack, so the field sits in the
+            // middle of the capsule — and the capsule is centred in the window.
+            let mut right = div()
+                .flex()
+                .flex_1()
+                .items_center()
+                .justify_end()
+                .gap_2()
+                .child(settings);
+            if client {
+                right = right
+                    .child(div().flex_none().w(px(1.)).h(px(18.)).bg(rgba(0xffffff1f)))
+                    .child(titlebar::window_controls(window, window.is_maximized()));
+            }
+            right = right.child(div().w(px(1.)));
+            bar = bar.child(right);
         }
         bar.into_any_element()
     }

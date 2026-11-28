@@ -114,7 +114,7 @@ impl Layout {
 }
 
 /// Colour behind the tiles inside the scroll content (the window background).
-const CONTENT_SURFACE: u32 = 0x0e0e12;
+const CONTENT_SURFACE: u32 = 0x0a0a0a;
 /// Tile corner radius: enough to read as a card, no more.
 const TILE_RADIUS: f32 = 6.0;
 

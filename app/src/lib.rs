@@ -47,8 +47,22 @@ pub fn open_shell(cx: &mut App) {
         window_background: WindowBackgroundAppearance::Transparent,
         ..Default::default()
     };
-    gpui_kit::open_window(options, cx, move |window, cx| {
+    let (handle, _) = gpui_kit::open_window(options, cx, move |window, cx| {
         cx.new(|cx| AppRoot::new(model, window, cx))
     })
     .expect("failed to open the leafbooru window");
+    // Whole-pixel rounded corners: the root paints the same radius and keeps
+    // its content a frame inside it, so the surface's own corners are the only
+    // thing the compositor has to round.
+    #[cfg(target_os = "linux")]
+    {
+        let radius = px(crate::top_bar::WINDOW_RADIUS);
+        let corners = Corners {
+            top_left: radius,
+            top_right: radius,
+            bottom_right: radius,
+            bottom_left: radius,
+        };
+        let _ = handle.update(cx, |_, window, _| window.set_client_corner_radii(corners));
+    }
 }
