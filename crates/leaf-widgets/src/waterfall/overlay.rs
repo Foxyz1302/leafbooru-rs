@@ -283,6 +283,7 @@ fn blurred_thumbnail(source: &RenderImage) -> Option<(Arc<RenderImage>, f32)> {
 
     box_blur_rgba(&mut out, width, height, 1);
     box_blur_rgba(&mut out, width, height, 1);
+    box_blur_rgba(&mut out, width, height, 1);
 
     let mut luminance = 0.0f32;
     for pixel in out.chunks_exact(4) {
@@ -414,8 +415,9 @@ pub(super) fn paint_tile_overlay(
     let content_width = (content_right - content_left).max(0.0);
     let chip_height = TILE_OVERLAY_LINE_HEIGHT + CHIP_PAD_Y * 2.0;
     let frosted = data.blurred.is_some();
-    // Brighter thumbnails need a darker glass so white text stays legible.
-    let glass_alpha = (0x48u32 as f32 + data.luminance * 0x58u32 as f32) as u32;
+    // Brighter thumbnails need a darker glass so white text stays legible, but
+    // keep the fill translucent: the blurred image should read through it.
+    let glass_alpha = (0x30u32 as f32 + data.luminance * 0x48u32 as f32) as u32;
     let info_fill = if frosted {
         rgba(glass_alpha & 0xff)
     } else {
@@ -441,7 +443,11 @@ pub(super) fn paint_tile_overlay(
         }
         let chip = Bounds::new(point(px(x), px(row_top)), size(px(width), px(chip_height)));
         chips.push(chip);
-        quads.push(PendingQuad::new(chip, info_fill, None));
+        quads.push(PendingQuad::new(
+            chip,
+            info_fill,
+            frosted.then_some(rgba(0xffffff24)),
+        ));
         texts.push((line, point(px(x + CHIP_PAD_X), px(row_top + CHIP_PAD_Y)), chip));
         x += natural + INFO_GAP;
     }
@@ -453,7 +459,11 @@ pub(super) fn paint_tile_overlay(
         let left = content_right - width;
         let chip = Bounds::new(point(px(left), px(row_top)), size(px(width), px(chip_height)));
         chips.push(chip);
-        quads.push(PendingQuad::new(chip, info_fill, None));
+        quads.push(PendingQuad::new(
+            chip,
+            info_fill,
+            frosted.then_some(rgba(0xffffff24)),
+        ));
         texts.push((line, point(px(left + CHIP_PAD_X), px(row_top + CHIP_PAD_Y)), chip));
     }
 

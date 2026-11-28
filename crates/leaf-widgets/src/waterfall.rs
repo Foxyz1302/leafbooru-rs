@@ -165,6 +165,9 @@ pub struct WaterfallGrid {
     scroll_target: f32,
     scroll_running: bool,
     scroll_task: Option<Task<()>>,
+    /// Instant of the previous easing step, so each step can use its real
+    /// elapsed time instead of assuming a fixed 8 ms timer.
+    scroll_step_at: Option<Instant>,
     /// (start y, start offset) while a mouse drag is in progress.
     drag_start: Option<(f32, f32)>,
     /// Recent (time, y) drag samples for release velocity.
@@ -203,6 +206,7 @@ impl WaterfallGrid {
             scroll_target: 0.0,
             scroll_running: false,
             scroll_task: None,
+            scroll_step_at: None,
             drag_start: None,
             drag_samples: Vec::new(),
             inertia: 0.0,
@@ -247,6 +251,7 @@ impl WaterfallGrid {
             self.visible = 0..0;
             self.last_offset = 0.0;
             self.scroll.set_offset(point(px(0.), px(0.)));
+            self.cancel_scroll_anim();
         }
         self.items = items;
         self.by_id = self
@@ -320,6 +325,7 @@ impl WaterfallGrid {
         let Some(tile) = self.layout.tiles.get(index) else { return };
         let y = tile.y.max(0.0);
         self.scroll.set_offset(point(px(0.), px(-y)));
+        self.cancel_scroll_anim();
         self.last_offset = y;
         self.band_dirty = true;
         cx.notify();
@@ -477,8 +483,12 @@ impl WaterfallGrid {
         self.drag_start = None;
         self.drag_moved = false;
         if !smooth {
-            self.scroll_running = false;
-            self.scroll_task = None;
+            self.cancel_scroll_anim();
+        } else if !self.scroll_running {
+            // The built-in scroller may have moved the offset while smooth
+            // scrolling was off; resume from what is on screen. Never touch
+            // an animation that is already running.
+            self.scroll_target = self.positive_offset();
         }
         cx.notify();
     }
@@ -502,34 +512,49 @@ impl WaterfallGrid {
         }
     }
 
+    /// Stop wheel easing and drag momentum, keeping the painted position as
+    /// the new target. Called after every direct offset write so a restart
+    /// resumes from what is actually on screen.
+    fn cancel_scroll_anim(&mut self) {
+        self.scroll_running = false;
+        self.scroll_task = None;
+        self.scroll_step_at = None;
+        self.inertia = 0.0;
+        self.scroll_target = self.positive_offset();
+    }
+
     fn on_wheel(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.smooth_scroll {
-            // Let the scroller apply the wheel delta directly; just refresh.
+        // Touch pans and input while the option is off belong to the built-in
+        // scroller: leave propagation alone so it can pan and run Android's
+        // post-release momentum. Only pointer wheel input is eased.
+        if !self.smooth_scroll || event.source != ScrollSource::Pointer {
+            self.cancel_scroll_anim();
             cx.notify();
             return;
         }
-        // The built-in handler adds the delta to the negative scroll offset;
-        // stop propagation so only this eased target drives the view.
-        cx.stop_propagation();
-        window.prevent_default();
-        let dy = match event.delta {
-            ScrollDelta::Pixels(delta) => delta.y.as_f32(),
-            ScrollDelta::Lines(delta) => delta.y * 24.0,
-        };
+        let delta = event.delta.pixel_delta(window.line_height());
+        let dy = if delta.y.as_f32() != 0.0 { delta.y.as_f32() } else { delta.x.as_f32() };
         if !dy.is_finite() || dy == 0.0 {
             return;
         }
+        // This listener is registered on the scroll content child, which is
+        // painted (and registered) after the scroll container itself. Bubble
+        // listeners run in reverse registration order, so this handler fires
+        // before the container's built-in wheel handler; stopping propagation
+        // keeps the built-in from jumping the offset underneath the eased
+        // target. `prevent_default` cannot do this: the built-in handler only
+        // checks the dispatch phase and its hitbox.
+        cx.stop_propagation();
         self.inertia = 0.0;
-        // Accumulate on the pending target, not the painted offset: a fast
-        // wheel spin delivers many events per frame and each must add to the
-        // destination instead of replacing the previous one.
-        let base = if self.scroll_running {
-            self.scroll_target
-        } else {
-            self.positive_offset()
-        };
-        self.scroll_target = (base - dy).clamp(0.0, self.scroll_limit());
+        let current = self.positive_offset();
+        let limit = self.scroll_limit();
+        // Accumulate on the pending target while an animation is running, so
+        // a fast spin adds every notch to the destination instead of each
+        // event replacing the previous one.
+        self.scroll_target =
+            accumulate_scroll_target(current, self.scroll_target, self.scroll_running, dy, limit);
         self.ensure_scroll_anim(cx);
+        cx.notify();
     }
 
     fn ensure_scroll_anim(&mut self, cx: &mut Context<Self>) {
@@ -537,6 +562,7 @@ impl WaterfallGrid {
             return;
         }
         self.scroll_running = true;
+        self.scroll_step_at = None;
         self.scroll_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -557,16 +583,29 @@ impl WaterfallGrid {
     fn step_scroll(&mut self, cx: &mut Context<Self>) -> bool {
         const MIN_INERTIA: f32 = 30.0;
         const MAX_INERTIA: f32 = 8000.0;
+        const RESPONSE_SECONDS: f32 = 0.018;
+        const MAX_WHEEL_SPEED: f32 = 18_000.0;
+        let now = Instant::now();
+        // Real elapsed time keeps the feel identical when the 8 ms timer is
+        // late (busy frames, suspended laptops).
+        let dt = match self.scroll_step_at {
+            Some(at) => now
+                .saturating_duration_since(at)
+                .as_secs_f32()
+                .clamp(0.001, 0.05),
+            None => 0.008,
+        };
+        self.scroll_step_at = Some(now);
         let limit = self.scroll_limit();
         let current = self.positive_offset();
 
         if self.inertia.abs() >= MIN_INERTIA {
-            let next = (current + self.inertia * 0.008).clamp(0.0, limit);
+            let next = (current + self.inertia * dt).clamp(0.0, limit);
             let hit_end = (next <= 0.0 && self.inertia < 0.0)
                 || (next >= limit && self.inertia > 0.0);
             self.scroll.set_offset(point(px(0.), px(-next)));
             // iOS UIScrollView "normal" deceleration: 0.998 per millisecond.
-            self.inertia *= 0.998f32.powf(8.0);
+            self.inertia *= 0.998f32.powf(dt * 1000.0);
             self.inertia = self.inertia.clamp(-MAX_INERTIA, MAX_INERTIA);
             if hit_end {
                 self.inertia = 0.0;
@@ -577,6 +616,7 @@ impl WaterfallGrid {
             cx.notify();
             if self.inertia.abs() < MIN_INERTIA {
                 self.scroll_running = false;
+                self.scroll_step_at = None;
                 return false;
             }
             return true;
@@ -586,15 +626,24 @@ impl WaterfallGrid {
         let remaining = target - current;
         if remaining.abs() < 0.5 {
             self.scroll.set_offset(point(px(0.), px(-target)));
+            self.scroll_target = target;
             self.scroll_running = false;
+            self.scroll_step_at = None;
+            self.band_dirty = true;
             cx.notify();
             return false;
         }
-        // A ~40 ms time constant at the 8 ms tick, but allow larger steps so a
-        // fast wheel spin catches up instead of feeling overwritten.
-        let step = (remaining * 0.35).clamp(-96.0, 96.0);
+        // Frame-rate-independent exponential approach: each step covers
+        // `1 - exp(-dt / tau)` of the remaining distance, with a speed cap so
+        // a huge wheel spin stays readable. Large pending distances therefore
+        // move proportionally faster instead of being overwritten.
+        let alpha = 1.0 - (-dt / RESPONSE_SECONDS).exp();
+        let max_step = MAX_WHEEL_SPEED * dt;
+        let step = (remaining * alpha).clamp(-max_step, max_step);
         let next = current + step;
         self.scroll.set_offset(point(px(0.), px(-next.max(0.0))));
+        // Keep the band fresh so NearEnd/paging fires during the whole glide.
+        self.band_dirty = true;
         cx.notify();
         true
     }
@@ -605,10 +654,7 @@ impl WaterfallGrid {
             return;
         }
         // A new press grabs the view: stop any easing/coast.
-        self.inertia = 0.0;
-        self.scroll_target = self.positive_offset();
-        self.scroll_running = false;
-        self.scroll_task = None;
+        self.cancel_scroll_anim();
         let y = event.position.y.as_f32();
         self.drag_start = Some((y, self.positive_offset()));
         self.drag_samples.clear();
@@ -668,6 +714,22 @@ impl WaterfallGrid {
         }
         cx.notify();
     }
+}
+
+/// Fold one wheel step into the eased target.
+///
+/// `dy` is the raw pixel delta from [`ScrollDelta::pixel_delta`]: negative
+/// when the wheel scrolls the content down. Offsets here are positive
+/// downward. While an animation is running its pending target is the base,
+/// so a fast spin adds every notch to the destination instead of each event
+/// replacing the previous one. When the user reverses direction, the pending
+/// travel is discarded so the view stops and turns around immediately
+/// instead of finishing the old glide first.
+fn accumulate_scroll_target(current: f32, target: f32, running: bool, dy: f32, limit: f32) -> f32 {
+    let movement = -dy;
+    let pending = target - current;
+    let base = if running && pending * movement >= 0.0 { target } else { current };
+    (base - dy).clamp(0.0, limit.max(0.0))
 }
 
 impl Render for WaterfallGrid {
@@ -818,9 +880,6 @@ impl Render for WaterfallGrid {
                 .size_full()
                 .overflow_y_scroll()
                 .track_scroll(&self.scroll)
-                .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
-                    this.on_wheel(event, window, cx);
-                }))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, event: &MouseDownEvent, _, cx| {
@@ -836,6 +895,60 @@ impl Render for WaterfallGrid {
                         this.on_drag_up(cx);
                     }),
                 )
-                .child(div().relative().w_full().h(px(content_height)).children(tiles)))
+                // The wheel listener lives on the content child: children are
+                // painted after their scroll container, and bubble listeners
+                // run in reverse registration order, so this runs before the
+                // container's built-in wheel handler and can pre-empt it.
+                // Touch pans are left to the built-in scroller.
+                .child(div().id("waterfall-content").relative().w_full().h(px(content_height))
+                    .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                        this.on_wheel(event, window, cx);
+                    }))
+                    .children(tiles)))
+    }
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    use super::accumulate_scroll_target;
+
+    #[test]
+    fn fast_wheel_notches_accumulate_on_the_target() {
+        let limit = 10_000.0;
+        // One downward notch (dy negative) from rest at 100.
+        let mut target = accumulate_scroll_target(100.0, 0.0, false, -40.0, limit);
+        assert_eq!(target, 140.0);
+        // While an animation is running, later notches add to the pending
+        // destination even though the painted offset has barely moved.
+        target = accumulate_scroll_target(112.0, target, true, -40.0, limit);
+        target = accumulate_scroll_target(124.0, target, true, -40.0, limit);
+        assert_eq!(target, 220.0);
+        // The painted offset at event time must not replace the target.
+        target = accumulate_scroll_target(0.0, target, true, -40.0, limit);
+        assert_eq!(target, 260.0);
+    }
+
+    #[test]
+    fn wheel_target_clamps_at_both_ends() {
+        assert_eq!(accumulate_scroll_target(0.0, 0.0, false, 120.0, 500.0), 0.0);
+        assert_eq!(accumulate_scroll_target(480.0, 480.0, false, -120.0, 500.0), 500.0);
+        // A running target past the end clamps too.
+        assert_eq!(accumulate_scroll_target(500.0, 500.0, true, -120.0, 500.0), 500.0);
+        // A stale target from before a layout shrink is clamped by the limit.
+        assert_eq!(accumulate_scroll_target(100.0, 9_000.0, true, -10.0, 800.0), 800.0);
+        // Degenerate sizes never produce a negative limit.
+        assert_eq!(accumulate_scroll_target(0.0, 0.0, false, -50.0, -20.0), 0.0);
+    }
+
+    #[test]
+    fn reversing_direction_discards_pending_travel() {
+        let limit = 1_000.0;
+        let target = accumulate_scroll_target(400.0, 0.0, false, -100.0, limit);
+        assert_eq!(target, 500.0);
+        // Wheeling back up while 100 px of downward travel is pending stops
+        // the glide and turns around from the painted position.
+        assert_eq!(accumulate_scroll_target(400.0, target, true, 30.0, limit), 370.0);
+        // Same-direction input still accumulates.
+        assert_eq!(accumulate_scroll_target(400.0, target, true, -30.0, limit), 530.0);
     }
 }
