@@ -12,8 +12,11 @@ use super::{GridEvent, GridView};
 
 const PILL_HEIGHT: f32 = 46.0;
 const PILL_TOP: f32 = 10.0;
+/// Vertical padding sampled above/below the pill so small scroll deltas can be
+/// followed by shifting the texture instead of resampling it every frame.
+const BACKDROP_PAD: f32 = 16.0;
 const OUT_W: u32 = 256;
-const OUT_H: u32 = 20;
+const OUT_H: u32 = 32;
 
 impl GridView {
     /// Centred floating search bar with a live, content-owned frosted backdrop.
@@ -32,21 +35,24 @@ impl GridView {
         let pill_width = (body_width * 0.94).min(620.0).max(240.0);
         let pill_x = ((body_width - pill_width) * 0.5).max(0.0);
 
+        let scroll_offset = self.grid.read(cx).scroll_offset();
         {
-            // Composite the tile images under the pill into a small strip and
-            // blur it. Recompute only when the generation, post count or ~8 px
-            // of scroll changed.
+            // Composite the tile images under the pill into a padded strip.
+            // Resample only every 32 px of scroll; between samples the texture
+            // is shifted by the exact delta in the paint below, so the frost
+            // follows scrolling 1:1 instead of stepping.
             let key = (
                 self.model.search_gen(),
-                (self.grid.read(cx).scroll_offset() / 8.0).round() as i32,
+                (scroll_offset / 32.0).round() as i32,
                 self.model.post_count(),
                 (pill_width / 4.0) as u32,
             );
             if self.pill_backdrop_key != Some(key) {
                 self.pill_backdrop_key = Some(key);
+                self.pill_backdrop_base = scroll_offset;
                 let rect = Bounds::new(
-                    point(px(pill_x), px(PILL_TOP)),
-                    size(px(pill_width), px(PILL_HEIGHT)),
+                    point(px(pill_x), px(PILL_TOP - BACKDROP_PAD)),
+                    size(px(pill_width), px(PILL_HEIGHT + BACKDROP_PAD * 2.0)),
                 );
                 let mut rgba = Vec::new();
                 let sampled = self
@@ -67,6 +73,7 @@ impl GridView {
                 self.pill_backdrop = next;
             }
         }
+        let backdrop_shift = scroll_offset - self.pill_backdrop_base;
 
         let search = Input::new(&self.search)
             .appearance(false)
@@ -74,13 +81,30 @@ impl GridView {
         let backdrop = self.pill_backdrop.clone();
         let has_backdrop = backdrop.is_some();
         let backdrop_canvas = backdrop.map(|image| {
+            let radius = px(PILL_HEIGHT * 0.5);
             canvas(
                 |bounds, _window, _cx| bounds,
                 move |bounds, _state, window, _cx| {
+                    // Padded strip shifted by the exact scroll delta: the top
+                    // pad sits above the pill, so shifting by `delta` samples
+                    // the content now under the pill without resampling.
+                    let image_bounds = Bounds::new(
+                        point(
+                            bounds.origin.x,
+                            bounds.origin.y - px(BACKDROP_PAD + backdrop_shift),
+                        ),
+                        size(bounds.size.width, bounds.size.height + px(BACKDROP_PAD * 2.0)),
+                    );
+                    let corners = Corners {
+                        top_left: radius,
+                        top_right: radius,
+                        bottom_right: radius,
+                        bottom_left: radius,
+                    };
                     let _ = window.paint_image(
                         bounds,
-                        bounds,
-                        Corners::default(),
+                        image_bounds,
+                        corners,
                         image.clone(),
                         0,
                         false,

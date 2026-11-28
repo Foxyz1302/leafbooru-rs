@@ -595,9 +595,14 @@ pub(super) fn paint_tile_overlay(
     if let Some(blur) = data.blurred.as_ref() {
         for chip in &chips {
             let mask = ContentMask { bounds: *chip };
+            let corners = Corners {
+                top_left: px(CHIP_RADIUS),
+                top_right: px(CHIP_RADIUS),
+                bottom_right: px(CHIP_RADIUS),
+                bottom_left: px(CHIP_RADIUS),
+            };
             let _ = window.with_content_mask(Some(mask), |window| {
-                let _ =
-                    window.paint_image(*chip, bounds, Corners::default(), blur.clone(), 0, false);
+                let _ = window.paint_image(*chip, bounds, corners, blur.clone(), 0, false);
             });
         }
     }

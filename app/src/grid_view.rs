@@ -67,6 +67,8 @@ pub struct GridView {
     _subscriptions: Vec<Subscription>,
     pill_backdrop: Option<Arc<RenderImage>>,
     pill_backdrop_key: Option<(u64, i32, usize, u32)>,
+    /// Scroll offset the current backdrop strip was sampled at.
+    pill_backdrop_base: f32,
 
     status: String,
     query: String,
@@ -195,6 +197,7 @@ impl GridView {
             _subscriptions: subscriptions,
             pill_backdrop: None,
             pill_backdrop_key: None,
+            pill_backdrop_base: 0.0,
             status: String::new(),
             query,
             current_gen: 0,
