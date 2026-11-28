@@ -29,7 +29,9 @@ use workers::{
 
 /// Largest tile side, matching the retired shell's waterfall layout.
 const MAX_TILE_EXTENT: f32 = 280.0;
-const SPACING: f32 = 4.0;
+const SPACING: f32 = 6.0;
+/// Gutter between the window edges and the tile columns.
+const GUTTER: f32 = 12.0;
 const THUMB_WORKERS: usize = 4;
 const TICK_MS: u64 = 50;
 /// Extra tiles requested on each side of the visible band.
@@ -239,6 +241,7 @@ impl GridView {
             // row is not hidden under it at rest (Flutter's sliver-header
             // behaviour); scrolled content still passes under the bar.
             grid.set_top_inset(crate::top_bar::BAR_SPACE, cx);
+            grid.set_content_padding(GUTTER, cx);
         });
 
         let remembered = view.model.query();

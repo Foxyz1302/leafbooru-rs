@@ -152,3 +152,17 @@ tree, below dialogs (deferred at 10) and tooltips/popups.
   scroll content (and grows `content_height`), so the first row is not hidden
   at rest — Flutter's `SliverPersistentHeader` behaviour; scrolled content still
   passes under the bar. `scroll_to_index` lands a tile below the chrome.
+
+### Full pass on the shell (2026-11-28)
+
+- Grid: 12 px gutter, 6 px tile gaps, 6 px tile radius, and the scroll content
+  paints its own opaque surface (`0e0e12`). The surface is not cosmetic: the
+  scroll layer composites content-owned pixels, so an empty band (the top inset)
+  showed the *window* behind it — the app bar's inset uncovered exactly that.
+- Bar: spans the grid's content box (12 px in from the window edges) instead of
+  a centred 900 px capsule, which left bare background in the top corners. Tint
+  `0a0a118c`, 1 px `ffffff1f` edge, `shadow_md`, blur back to radius 2 × 2 so the
+  frost keeps some structure instead of becoming a flat wash.
+- The window is an alpha surface on Linux CSD with a 12 px rounded root clip
+  (gpui-fast clips the rounded padding edge, so children are shaped too).
+- Bottom gutter under the last row; tiles no longer sit flush on the window edge.

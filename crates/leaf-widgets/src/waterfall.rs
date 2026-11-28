@@ -113,6 +113,11 @@ impl Layout {
     fn empty() -> Self { Self { tiles: Vec::new(), content_height: 0.0 } }
 }
 
+/// Colour behind the tiles inside the scroll content (the window background).
+const CONTENT_SURFACE: u32 = 0x0e0e12;
+/// Tile corner radius: enough to read as a card, no more.
+const TILE_RADIUS: f32 = 6.0;
+
 /// First row left-to-right, then the shortest column, lowest index on ties.
 /// Only `spacing` separates tiles; no other vertical or horizontal gaps.
 fn waterfall_layout(aspects: &[f32], cross_axis_extent: f32, max_tile_extent: f32, spacing: f32) -> Layout {
@@ -151,6 +156,8 @@ pub struct WaterfallGrid {
     /// chrome (the app bar) does not hide the first row at rest. Scrolled
     /// content still passes under the chrome.
     top_inset: f32,
+    /// Horizontal gutter between the viewport edges and the tile columns.
+    content_padding: f32,
     visible: Range<usize>,
     last_offset: f32,
     layout_dirty: bool,
@@ -200,7 +207,7 @@ impl WaterfallGrid {
     pub fn new(max_tile_extent: f32, spacing: f32, cx: &mut Context<Self>) -> Self {
         let _ = cx;
         Self { items: Vec::new(), by_id: HashMap::new(), layout: Layout::empty(), scroll: ScrollHandle::new(),
-            viewport: size(px(0.), px(0.)), content_width: 0.0, top_inset: 0.0, visible: 0..0, last_offset: 0.0,
+            viewport: size(px(0.), px(0.)), content_width: 0.0, top_inset: 0.0, content_padding: 0.0, visible: 0..0, last_offset: 0.0,
             layout_dirty: false, band_dirty: false, near_end_sent: false, max_tile_extent, spacing,
             layout_mode: GridLayoutMode::Waterfall,
             justified_target: justified::DEFAULT_JUSTIFIED_TARGET,
@@ -361,7 +368,8 @@ impl WaterfallGrid {
         }
 
         let offset = self.positive_offset();
-        let content_left = rect.origin.x.as_f32();
+        // Tile coordinates start at the padded content box.
+        let content_left = rect.origin.x.as_f32() - self.content_padding;
         let content_top = offset + rect.origin.y.as_f32();
         let content_right = content_left + rect.size.width.as_f32();
         let content_bottom = content_top + rect.size.height.as_f32();
@@ -463,6 +471,18 @@ impl WaterfallGrid {
             return;
         }
         self.top_inset = inset;
+        self.layout_dirty = true;
+        self.band_dirty = true;
+        cx.notify();
+    }
+
+    /// Horizontal gutter between the viewport edges and the tile columns.
+    pub fn set_content_padding(&mut self, padding: f32, cx: &mut Context<Self>) {
+        let padding = padding.max(0.0);
+        if (self.content_padding - padding).abs() < 0.5 {
+            return;
+        }
+        self.content_padding = padding;
         self.layout_dirty = true;
         self.band_dirty = true;
         cx.notify();
@@ -874,8 +894,9 @@ impl Render for WaterfallGrid {
         // Consume the size measured during the previous prepaint; a change
         // forces one relayout, and the prepaint listener requests that frame.
         let (measured_width, measured_height) = self.measured.get();
-        if measured_width > 0.0 && (measured_width - self.content_width).abs() > 0.5 {
-            self.content_width = measured_width;
+        let layout_width = (measured_width - self.content_padding * 2.0).max(0.0);
+        if measured_width > 0.0 && (layout_width - self.content_width).abs() > 0.5 {
+            self.content_width = layout_width;
             self.viewport.width = px(measured_width);
             self.layout_dirty = true;
             self.band_dirty = true;
@@ -896,6 +917,9 @@ impl Render for WaterfallGrid {
                 }
                 layout.content_height += self.top_inset;
             }
+            // A matching gutter under the last row, so the grid does not sit
+            // flush against the window edge.
+            layout.content_height += self.content_padding;
             self.layout = layout;
             self.layout_dirty = false;
             self.band_dirty = true;
@@ -1006,9 +1030,12 @@ impl Render for WaterfallGrid {
                 ).absolute().inset_0().into_any_element()
             });
             #[allow(unused_mut)]
+            // Absolute children are placed from the padding box, so the gutter
+            // is added to the tile's own x rather than to the content div.
             let mut tile_element = div().id(format!("tile-{id}")).absolute()
-                .left(px(x)).top(px(tile.y)).w(px(tile.width)).h(px(tile.height))
-                .overflow_hidden().rounded_sm();
+                .left(px(x + self.content_padding)).top(px(tile.y))
+                .w(px(tile.width)).h(px(tile.height))
+                .overflow_hidden().rounded(px(TILE_RADIUS));
             #[cfg(not(target_os = "android"))]
             {
                 tile_element = tile_element.bg(rgb(0x2b2b2b));
@@ -1062,7 +1089,11 @@ impl Render for WaterfallGrid {
                 // run in reverse registration order, so this runs before the
                 // container's built-in wheel handler and can pre-empt it.
                 // Touch pans are left to the built-in scroller.
+                // The content owns its surface colour: the scroll layer
+                // composites these pixels, so anything it does not paint shows
+                // the window behind it (the inset band and the tile gaps did).
                 .child(div().id("waterfall-content").relative().w_full().h(px(content_height))
+                    .bg(rgb(CONTENT_SURFACE))
                     .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
                         this.on_wheel(event, window, cx);
                     }))

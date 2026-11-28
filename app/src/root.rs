@@ -396,11 +396,22 @@ impl Render for AppRoot {
                 .with_priority(10)
                 .into_any_element()
         });
+        // Client-side decorations: the window is an alpha surface, so the app
+        // paints its own rounded shape and everything is clipped to it.
+        #[cfg(target_os = "linux")]
+        let window_radius = px(12.);
+        #[cfg(not(target_os = "linux"))]
+        let window_radius = px(0.);
         let root = div()
             .id("app-root")
             .size_full()
             .flex()
             .flex_col()
+            // Painted first, but the clip below also shapes every child.
+            .rounded(window_radius)
+            .overflow_hidden()
+            .border_1()
+            .border_color(rgba(0xffffff12))
             .bg(cx.theme().background)
             .pt(insets.top)
             .pb(insets.bottom)

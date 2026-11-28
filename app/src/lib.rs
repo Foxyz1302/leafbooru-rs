@@ -41,6 +41,10 @@ pub fn open_shell(cx: &mut App) {
         // the default decorated window.
         #[cfg(target_os = "linux")]
         window_decorations: Some(WindowDecorations::Client),
+        // Client-decorated windows own their shape: an alpha window lets the
+        // root paint rounded corners (and the shadow the WM no longer draws).
+        #[cfg(target_os = "linux")]
+        window_background: WindowBackgroundAppearance::Transparent,
         ..Default::default()
     };
     gpui_kit::open_window(options, cx, move |window, cx| {

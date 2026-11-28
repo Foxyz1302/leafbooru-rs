@@ -22,19 +22,18 @@ use crate::grid_view::{BarAction, BarStatus};
 use crate::root::{AppRoot, Page};
 use crate::titlebar;
 
-/// Bar height, its distance from the window edges, and the width it stops
-/// growing at — a 1920 px window should not turn the bar into a slab with a
-/// void in the middle (the Flutter reference caps its header the same way).
+/// Bar height and its distance from the window edges. The bar spans the grid's
+/// content box: a floating capsule narrower than the grid left bare background
+/// in the top corners, which read as unused space.
 pub const BAR_HEIGHT: f32 = 44.0;
-pub const BAR_MARGIN: f32 = 8.0;
-pub const BAR_MAX_WIDTH: f32 = 900.0;
+pub const BAR_MARGIN: f32 = 12.0;
 /// Vertical space the bar claims from the scroll content.
 pub const BAR_SPACE: f32 = BAR_MARGIN + BAR_HEIGHT + 8.0;
 /// Frost sample size and blur radius; coarse on purpose — see the comment in
 /// `GridView::sample_backdrop` and the pill's history in `docs/24-FROSTED-GLASS.md`.
 const OUT_W: u32 = 128;
 const OUT_H: u32 = 20;
-const BLUR_RADIUS: u32 = 3;
+const BLUR_RADIUS: u32 = 2;
 
 impl AppRoot {
     /// The floating top bar: brand · status · search · settings · window
@@ -53,14 +52,8 @@ impl AppRoot {
             - insets.left
             - insets.right)
             .as_f32();
-        let width = (available - BAR_MARGIN * 2.0).min(BAR_MAX_WIDTH);
-        // Below the cap the bar is edge-pinned; above it, the inset centres it.
-        let bar_x = if width >= BAR_MAX_WIDTH {
-            ((available - BAR_MAX_WIDTH) * 0.5).max(BAR_MARGIN)
-        } else {
-            BAR_MARGIN
-        };
-        let width = width.max(240.0);
+        let width = (available - BAR_MARGIN * 2.0).max(240.0);
+        let bar_x = BAR_MARGIN;
 
         self.sync_bar_backdrop(bar_x, width, window, cx);
         let backdrop = self.bar_backdrop.clone();
@@ -94,7 +87,7 @@ impl AppRoot {
         left = left.child(
             div()
                 .flex_none()
-                .text_size(px(12.5))
+                .text_size(px(13.))
                 .font_weight(FontWeight::BOLD)
                 .text_color(foreground)
                 .child("leafbooru"),
@@ -190,13 +183,13 @@ impl AppRoot {
             // itself is the frost, everything else only separates it from the
             // grid.
             .border_1()
-            .border_color(rgba(0xffffff14))
-            .shadow_lg()
+            .border_color(rgba(0xffffff1f))
+            .shadow_md()
             .text_color(foreground);
         let has_frost = self.bar_backdrop.is_some();
         bar = if has_frost {
             // Almost no fill: the blurred grid is the surface.
-            bar.bg(rgba(0x0a0a0f2e))
+            bar.bg(rgba(0x0a0a11_8c))
         } else {
             // Without a sample (detail page) the bar is its own surface.
             bar.bg(rgba(0x15151be6))
@@ -206,7 +199,7 @@ impl AppRoot {
             // Light tint only: the blurred grid colours should read through the
             // glass. The old full-strength tint plus a sheen gradient is what
             // made the bar look like an inert dark slab.
-            .child(div().absolute().inset_0().rounded_full().bg(rgba(0x0b0b12_4d)))
+            .child(div().absolute().inset_0().rounded_full().bg(rgba(0x0a0a11_3d)))
             .child(left)
             .child(field)
             .child(settings);
@@ -293,7 +286,7 @@ fn status_block(
             .min_w(px(0.))
             .overflow_hidden()
             .text_ellipsis()
-            .text_xs()
+            .text_size(px(11.5))
             .text_color(if status.danger { danger } else { muted })
             .child(status.text),
     );
