@@ -97,6 +97,9 @@ pub struct DetailView {
     preview_pending: HashMap<u64, u64>,
     preview_paths: HashMap<u64, PathBuf>,
     preview_sources: HashMap<u64, Resource>,
+    /// Decoded previews, kept while the full image is still loading so the
+    /// viewer can show the low-res picture immediately.
+    preview_images: HashMap<u64, Arc<RenderImage>>,
     preview_failed: HashSet<u64>,
     preview_tx: Sender<MediaResult>,
     preview_rx: Receiver<MediaResult>,
@@ -180,6 +183,7 @@ impl DetailView {
             preview_pending: HashMap::new(),
             preview_paths: HashMap::new(),
             preview_sources: HashMap::new(),
+            preview_images: HashMap::new(),
             preview_failed: HashSet::new(),
             preview_tx,
             preview_rx,

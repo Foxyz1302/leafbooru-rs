@@ -137,15 +137,20 @@ pub(super) fn drain(
         match event.kind {
             0 => {
                 COMPOSING.store(true, Ordering::Release);
+                // The Java proxy mirrors the whole field, so `event.text` is the
+                // document, not a fragment: replace all of it. `None` (replace the
+                // selection) inserted at the caret and duplicated the text.
+                let whole = document_range(&mut handler);
                 handler.replace_and_mark_text_in_range(
-                    None,
+                    Some(whole),
                     &event.text,
                     Some(event.start..event.end),
                 );
             }
             1 => {
                 COMPOSING.store(false, Ordering::Release);
-                handler.replace_text_in_range(None, &event.text);
+                let whole = document_range(&mut handler);
+                handler.replace_text_in_range(Some(whole), &event.text);
                 handler.unmark_text();
             }
             2 | 3 => {
@@ -169,6 +174,18 @@ pub(super) fn drain(
         if current.is_none() {
             *current = Some(handler);
         }
+    }
+}
+
+/// UTF-16 range covering the focused field's whole document.
+///
+/// The Android proxy mirrors the entire field, so a commit carries the whole
+/// buffer and must replace the document rather than the selection.
+fn document_range(handler: &mut PlatformInputHandler) -> std::ops::Range<usize> {
+    let mut adjusted = None;
+    match handler.text_for_range(0..usize::MAX, &mut adjusted) {
+        Some(text) => 0..text.chars().map(char::len_utf16).sum(),
+        None => 0..0,
     }
 }
 

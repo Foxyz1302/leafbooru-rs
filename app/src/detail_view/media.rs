@@ -120,6 +120,17 @@ impl DetailView {
         self.paths.retain(|id, _| active.contains(id));
         self.errors.retain(|id, _| active.contains(id));
         self.pending.retain(|id, _| active.contains(id));
+        let stale_previews: Vec<u64> = self
+            .preview_images
+            .keys()
+            .copied()
+            .filter(|id| !active.contains(id))
+            .collect();
+        for id in stale_previews {
+            if let Some(image) = self.preview_images.remove(&id) {
+                let _ = window.drop_image(image);
+            }
+        }
         self.preview_paths.retain(|id, _| active.contains(id));
         self.preview_pending.retain(|id, _| active.contains(id));
         self.preview_failed.retain(|id| active.contains(id));
@@ -150,6 +161,10 @@ impl DetailView {
             match window.use_asset::<ImgResourceLoader>(&*source, &mut *cx) {
                 Some(Ok(image)) => {
                     self.images.insert(id, image);
+                    // The preview was only the placeholder.
+                    if let Some(preview) = self.preview_images.remove(&id) {
+                        let _ = window.drop_image(preview);
+                    }
                 }
                 Some(Err(error)) => {
                     self.errors.insert(id, error.to_string());
@@ -167,9 +182,6 @@ impl DetailView {
     pub(super) fn ensure_previews(&mut self, slots: &[(usize, f32, Option<Post>)]) {
         for (_, _, post) in slots {
             let Some(post) = post else { continue };
-            if !post.is_video() {
-                continue;
-            }
             let id = post.id;
             if self.ambients.contains_key(&id)
                 || self.preview_paths.contains_key(&id)
@@ -208,9 +220,9 @@ impl DetailView {
         let mut todo: Vec<(u64, PathBuf)> = Vec::new();
         for (_, _, post) in slots {
             let Some(post) = post else { continue };
-            if !post.is_video()
-                || self.ambients.contains_key(&post.id)
+            if self.ambients.contains_key(&post.id)
                 || self.preview_failed.contains(&post.id)
+                || self.preview_images.contains_key(&post.id)
             {
                 continue;
             }
@@ -227,7 +239,11 @@ impl DetailView {
             match window.use_asset::<ImgResourceLoader>(&*source, &mut *cx) {
                 Some(Ok(image)) => {
                     let blurred = WaterfallGrid::blurred_backdrop(&image);
-                    let _ = window.drop_image(image);
+                    // Kept as the placeholder while the full image loads; the
+                    // eviction pass drops it with the slot.
+                    if let Some(previous) = self.preview_images.insert(id, Arc::clone(&image)) {
+                        let _ = window.drop_image(previous);
+                    }
                     if let Some(source) = self.preview_sources.remove(&id) {
                         cx.remove_asset::<ImgResourceLoader>(&source);
                     }
@@ -360,11 +376,33 @@ impl DetailView {
                 .into_any_element();
         }
 
+        if let Some(preview) = self.preview_images.get(&post.id).cloned() {
+            // Low-res preview at the same aspect: the picture is visible from the
+            // first frame and the full image simply replaces it.
+            return div()
+                .size_full()
+                .children(self.ambient_layer(post.id))
+                .child(
+                    img(preview)
+                        .id(("detail-preview", post.id))
+                        .absolute()
+                        .inset_0()
+                        .size_full()
+                        .object_fit(ObjectFit::Contain),
+                )
+                .into_any_element();
+        }
+
         if let Some(error) = self.errors.get(&post.id).cloned() {
             return self.error_view(post, &error, cx);
         }
 
-        self.loading_view(post, is_current)
+        // Still loading, but the preview's blur already fills the letterbox.
+        div()
+            .size_full()
+            .children(self.ambient_layer(post.id))
+            .child(self.loading_view(post, is_current))
+            .into_any_element()
     }
 
     /// Dimmed, heavily blurred copy of the current image filling the slot, so
