@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use gpui::*;
 
 mod overlay;
@@ -164,6 +164,10 @@ pub struct WaterfallGrid {
     scroll_task: Option<Task<()>>,
     /// (start y, start offset) while a mouse drag is in progress.
     drag_start: Option<(f32, f32)>,
+    /// Recent (time, y) drag samples for release velocity.
+    drag_samples: Vec<(Instant, f32)>,
+    /// Post-release drag momentum, in positive-offset px/s.
+    inertia: f32,
     /// A drag turned into movement; the following click must not open a post.
     drag_moved: bool,
     prefetch_px: f32,
@@ -192,6 +196,8 @@ impl WaterfallGrid {
             scroll_running: false,
             scroll_task: None,
             drag_start: None,
+            drag_samples: Vec::new(),
+            inertia: 0.0,
             drag_moved: false,
             prefetch_px: 200.0, near_end_px: 800.0, measured: Rc::new(Cell::new((0.0, 0.0))),
             loaded: HashMap::new(), lru: VecDeque::new(), image_limit: 80,
@@ -447,6 +453,17 @@ impl WaterfallGrid {
         (self.layout.content_height - self.viewport.height.as_f32()).max(0.0)
     }
 
+    /// The real scroll limit as the scroller computed it (falls back to the
+    /// content math while the first layout pass has not run yet).
+    fn scroll_limit(&self) -> f32 {
+        let handle_limit = (-self.scroll.max_offset().y.as_f32()).max(0.0);
+        if handle_limit > 0.5 {
+            handle_limit
+        } else {
+            self.max_positive_offset()
+        }
+    }
+
     fn on_wheel(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
         if !self.smooth_scroll {
             // Let the scroller apply the wheel delta directly; just refresh.
@@ -463,12 +480,13 @@ impl WaterfallGrid {
         if !dy.is_finite() || dy == 0.0 {
             return;
         }
+        self.inertia = 0.0;
         let base = if self.scroll_running {
             self.scroll_target
         } else {
             self.positive_offset()
         };
-        self.scroll_target = (base - dy).clamp(0.0, self.max_positive_offset());
+        self.scroll_target = (base - dy).clamp(0.0, self.scroll_limit());
         self.ensure_scroll_anim(cx);
     }
 
@@ -492,13 +510,40 @@ impl WaterfallGrid {
         }));
     }
 
-    /// One eased step toward `scroll_target`. Returns true while animating.
+    /// One animation step: post-release drag momentum first, then the eased
+    /// wheel target. Returns true while still animating.
     fn step_scroll(&mut self, cx: &mut Context<Self>) -> bool {
+        const MIN_INERTIA: f32 = 30.0;
+        const MAX_INERTIA: f32 = 8000.0;
+        let limit = self.scroll_limit();
         let current = self.positive_offset();
-        let remaining = self.scroll_target - current;
+
+        if self.inertia.abs() >= MIN_INERTIA {
+            let next = (current + self.inertia * 0.008).clamp(0.0, limit);
+            let hit_end = (next <= 0.0 && self.inertia < 0.0)
+                || (next >= limit && self.inertia > 0.0);
+            self.scroll.set_offset(point(px(0.), px(-next)));
+            // iOS UIScrollView "normal" deceleration: 0.998 per millisecond.
+            self.inertia *= 0.998f32.powf(8.0);
+            self.inertia = self.inertia.clamp(-MAX_INERTIA, MAX_INERTIA);
+            if hit_end {
+                self.inertia = 0.0;
+            }
+            self.scroll_target = next;
+            // Force a band refresh so paging can trigger while coasting.
+            self.band_dirty = true;
+            cx.notify();
+            if self.inertia.abs() < MIN_INERTIA {
+                self.scroll_running = false;
+                return false;
+            }
+            return true;
+        }
+
+        let target = self.scroll_target.clamp(0.0, limit);
+        let remaining = target - current;
         if remaining.abs() < 0.5 {
-            self.scroll
-                .set_offset(point(px(0.), px(-self.scroll_target.max(0.0))));
+            self.scroll.set_offset(point(px(0.), px(-target)));
             self.scroll_running = false;
             cx.notify();
             return false;
@@ -516,8 +561,15 @@ impl WaterfallGrid {
         if !self.drag_scroll || event.button != MouseButton::Left {
             return;
         }
-        self.drag_start = Some((event.position.y.as_f32(), self.positive_offset()));
+        // A new press grabs the view: stop any easing/coast.
+        self.inertia = 0.0;
+        self.scroll_target = self.positive_offset();
         self.scroll_running = false;
+        self.scroll_task = None;
+        let y = event.position.y.as_f32();
+        self.drag_start = Some((y, self.positive_offset()));
+        self.drag_samples.clear();
+        self.drag_samples.push((Instant::now(), y));
         cx.notify();
     }
 
@@ -528,18 +580,50 @@ impl WaterfallGrid {
         let Some((start_y, start_offset)) = self.drag_start else {
             return;
         };
-        let dy = event.position.y.as_f32() - start_y;
+        let y = event.position.y.as_f32();
+        let dy = y - start_y;
         if dy.abs() > 3.0 {
             self.drag_moved = true;
         }
-        let next = (start_offset - dy).clamp(0.0, self.max_positive_offset());
+        let now = Instant::now();
+        self.drag_samples.push((now, y));
+        let cutoff = now - Duration::from_millis(120);
+        while self.drag_samples.len() > 2 && self.drag_samples[1].0 < cutoff {
+            self.drag_samples.remove(0);
+        }
+        // Clamp against the scroller's real limit; while dragging, also force
+        // the band refresh so NearEnd/paging keeps working near the bottom.
+        let next = (start_offset - dy).clamp(0.0, self.scroll_limit());
         self.scroll.set_offset(point(px(0.), px(-next)));
-        self.last_offset = next;
+        self.scroll_target = next;
+        self.band_dirty = true;
         cx.notify();
     }
 
-    fn on_drag_up(&mut self) {
+    fn on_drag_up(&mut self, cx: &mut Context<Self>) {
         self.drag_start = None;
+        if !self.drag_moved || self.drag_samples.len() < 2 {
+            self.drag_samples.clear();
+            return;
+        }
+        // Release velocity from the last ~120 ms of pointer movement.
+        let last = *self.drag_samples.last().expect("non-empty");
+        let first = self.drag_samples[0];
+        let dt = last.0.saturating_duration_since(first.0).as_secs_f32();
+        if dt > 0.001 {
+            let velocity = -(last.1 - first.1) / dt; // positive offset units/s
+            if velocity.is_finite() {
+                self.inertia = velocity.clamp(-8000.0, 8000.0);
+            }
+        }
+        self.drag_samples.clear();
+        if self.inertia.abs() >= 30.0 {
+            self.scroll_target = self.positive_offset();
+            self.ensure_scroll_anim(cx);
+        } else {
+            self.inertia = 0.0;
+        }
+        cx.notify();
     }
 }
 
@@ -673,8 +757,8 @@ impl Render for WaterfallGrid {
                 }))
                 .on_mouse_up(
                     MouseButton::Left,
-                    cx.listener(|this, _: &MouseUpEvent, _, _cx| {
-                        this.on_drag_up();
+                    cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                        this.on_drag_up(cx);
                     }),
                 )
                 .child(div().relative().w_full().h(px(content_height)).children(tiles)))

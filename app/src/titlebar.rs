@@ -35,8 +35,15 @@ use gpui::*;
 
 use crate::root::AppRoot;
 
-/// Titlebar height in logical pixels.
-const HEIGHT: f32 = 32.0;
+/// True when the window uses client-side decorations (we own the chrome).
+pub fn is_client(window: &Window) -> bool {
+    matches!(window.window_decorations(), Decorations::Client { .. })
+}
+
+/// The app bar height when it doubles as the window titlebar.
+pub const BAR_HEIGHT: f32 = 44.0;
+/// Slim bar used over the fullscreen detail viewer.
+pub const SLIM_HEIGHT: f32 = 30.0;
 /// Drag slop: below this (squared) distance a press stays a click so a
 /// double-click can still maximize; above it the compositor takes the move.
 const DRAG_SLOP_SQ: f32 = 16.0;
@@ -55,50 +62,23 @@ thread_local! {
     static DRAG_ORIGIN: Cell<Option<Point<Pixels>>> = Cell::new(None);
 }
 
-/// The client-side titlebar row: title on the left, a full-width draggable
-/// strip in the middle, window controls on the right.
-///
-/// Renders an empty element when the window still uses server-side
-/// decorations, so the row collapses to zero height.
-pub fn titlebar(window: &Window, cx: &mut Context<AppRoot>) -> AnyElement {
-    if !matches!(window.window_decorations(), Decorations::Client { .. }) {
-        return div().into_any_element();
-    }
-    let maximized = window.is_maximized();
-    div()
-        .id("titlebar")
+/// A draggable region with arbitrary content. Used to make the app bar itself
+/// the window titlebar: the brand block and the spacer before the window
+/// controls are drag handles, while the search field and buttons stay
+/// interactive.
+pub fn drag_area(
+    cx: &mut Context<AppRoot>,
+    id: &'static str,
+    flex: bool,
+    height: f32,
+    child: AnyElement,
+) -> AnyElement {
+    let mut area = div()
+        .id(id)
         .flex()
         .items_center()
-        .flex_none()
-        .w_full()
-        .h(px(HEIGHT))
-        .px_2()
-        .bg(rgb(BAR_BG))
-        .border_b_1()
-        .border_color(rgb(BAR_BORDER))
-        .text_size(px(12.5))
-        .text_color(rgb(TITLE_FG))
-        .child(
-            div()
-                .pl_1()
-                .pr_3()
-                .font_weight(FontWeight::BOLD)
-                .child("leafbooru"),
-        )
-        .child(drag_strip(cx))
-        .child(window_controls(window, maximized))
-        .into_any_element()
-}
-
-/// The full-width drag area. A press is remembered; once the pointer has moved
-/// past the slop the origin is cleared and the compositor starts the move.
-/// A double click toggles maximize instead.
-fn drag_strip(cx: &mut Context<AppRoot>) -> AnyElement {
-    div()
-        .id("titlebar-drag")
-        .flex_1()
-        .h(px(HEIGHT))
-        .min_w(px(32.))
+        .h(px(height))
+        .min_w(px(24.))
         .cursor(CursorStyle::OpenHand)
         .on_mouse_down(
             MouseButton::Left,
@@ -137,6 +117,87 @@ fn drag_strip(cx: &mut Context<AppRoot>) -> AnyElement {
                 DRAG_ORIGIN.with(|origin| origin.set(None));
             }),
         )
+        .child(child);
+    if flex {
+        area = area.flex_1();
+    } else {
+        area = area.flex_none();
+    }
+    area.into_any_element()
+}
+
+/// Slim titlebar for the fullscreen detail viewer: brand, drag area, controls.
+pub fn compact_bar(window: &Window, cx: &mut Context<AppRoot>) -> AnyElement {
+    if !is_client(window) {
+        return div().into_any_element();
+    }
+    let brand = div()
+        .pl_1()
+        .pr_3()
+        .text_size(px(12.5))
+        .font_weight(FontWeight::BOLD)
+        .text_color(rgb(TITLE_FG))
+        .child("leafbooru")
+        .into_any_element();
+    div()
+        .flex()
+        .items_center()
+        .flex_none()
+        .w_full()
+        .h(px(SLIM_HEIGHT))
+        .px_2()
+        .bg(rgb(BAR_BG))
+        .border_b_1()
+        .border_color(rgb(BAR_BORDER))
+        .child(drag_area(cx, "slim-brand", false, SLIM_HEIGHT, brand))
+        .child(drag_area(
+            cx,
+            "slim-drag",
+            true,
+            SLIM_HEIGHT,
+            div().into_any_element(),
+        ))
+        .child(window_controls(window, window.is_maximized()))
+        .into_any_element()
+}
+
+/// The client-side titlebar row: title on the left, a full-width draggable
+/// strip in the middle, window controls on the right.
+///
+/// Kept for hosts that still want a dedicated row; the app bar embeds
+/// [`drag_area`] and [`window_controls`] directly instead.
+pub fn titlebar(window: &Window, cx: &mut Context<AppRoot>) -> AnyElement {
+    if !is_client(window) {
+        return div().into_any_element();
+    }
+    let brand = div()
+        .pl_1()
+        .pr_3()
+        .text_size(px(12.5))
+        .font_weight(FontWeight::BOLD)
+        .text_color(rgb(TITLE_FG))
+        .child("leafbooru")
+        .into_any_element();
+    div()
+        .id("titlebar")
+        .flex()
+        .items_center()
+        .flex_none()
+        .w_full()
+        .h(px(32.))
+        .px_2()
+        .bg(rgb(BAR_BG))
+        .border_b_1()
+        .border_color(rgb(BAR_BORDER))
+        .child(drag_area(cx, "titlebar-brand", false, 32.0, brand))
+        .child(drag_area(
+            cx,
+            "titlebar-drag",
+            true,
+            32.0,
+            div().into_any_element(),
+        ))
+        .child(window_controls(window, window.is_maximized()))
         .into_any_element()
 }
 
@@ -155,7 +216,7 @@ fn window_button(
         .items_center()
         .justify_center()
         .flex_none()
-        .h(px(HEIGHT - 4.0))
+        .h(px(28.))
         .w(px(36.0))
         .rounded_md()
         .bg(rgb(BUTTON_BG))
@@ -173,7 +234,7 @@ fn window_button(
 
 /// The minimize / maximize-restore / close group. Controls unsupported by the
 /// platform are omitted (queried through `Window::window_controls`).
-fn window_controls(window: &Window, maximized: bool) -> AnyElement {
+pub fn window_controls(window: &Window, maximized: bool) -> AnyElement {
     let supported = window.window_controls();
     let mut controls = div()
         .id("window-controls")

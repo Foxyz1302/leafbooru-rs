@@ -131,7 +131,14 @@ Fixed after the first desktop test pass:
   and waterfall tile width (160-420 px); applied live via the widget setters.
 - **Desktop scrolling**: Settings → Layout adds "Smooth wheel scrolling" (eased
   target instead of instant deltas) and "Drag to scroll" (left-button pan; a
-  drag suppresses the tile click). Both persisted.
+  drag suppresses the tile click). Both persisted. Drag release now coasts
+  with iOS-style momentum (0.998/ms, 30 px/s stop, 8000 px/s cap), and every
+  drag step refreshes the visible band so `NearEnd`/auto-paging still fires;
+  the drag clamp uses the scroller's real `max_offset`, not the content math.
+- **App bar doubles as the window titlebar on Linux CSD**: the separate 32 px
+  titlebar row is gone. The brand block and a spacer are drag handles,
+  window controls sit at the right of the 44 px app bar, and the detail view
+  gets a slim 30 px drag/control row. `WindowDecorations::Client` remains.
 
 Known limits after this round:
 

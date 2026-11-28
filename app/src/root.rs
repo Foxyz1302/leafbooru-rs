@@ -6,7 +6,6 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::ActiveTheme;
@@ -231,7 +230,7 @@ impl AppRoot {
         self.grid.read(cx).focus_handle(cx)
     }
 
-    fn top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn top_bar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let background = cx.theme().background;
         let foreground = cx.theme().foreground;
         let border = cx.theme().border;
@@ -240,54 +239,100 @@ impl AppRoot {
         let secondary = cx.theme().secondary;
         let secondary_foreground = cx.theme().secondary_foreground;
         let mobile = gpui_kit::is_mobile();
-        div()
+        #[cfg(target_os = "linux")]
+        let client_decorations = crate::titlebar::is_client(window);
+        #[cfg(not(target_os = "linux"))]
+        let client_decorations = false;
+
+        let brand = div()
+            .px_2()
+            .text_size(px(13.))
+            .font_weight(FontWeight::BOLD)
+            .text_color(foreground)
+            .child("leafbooru")
+            .into_any_element();
+        let search_button = div()
+            .id("search-button")
+            .flex_none()
+            .px_3()
+            .py_1()
+            .rounded_md()
+            .bg(primary)
+            .text_color(primary_foreground)
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                let query = this.search.read(cx).value().to_string();
+                this.submit_search(query, cx);
+            }))
+            .child("Search")
+            .into_any_element();
+        let settings_button = div()
+            .id("settings-button")
+            .flex_none()
+            .px_3()
+            .py_1()
+            .rounded_md()
+            .bg(secondary)
+            .text_color(secondary_foreground)
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_settings(window, cx);
+            }))
+            .child("Settings")
+            .into_any_element();
+        let search = div()
+            .flex_1()
+            .min_w(px(180.))
+            .child(Input::new(&self.search))
+            .into_any_element();
+
+        let mut bar = div()
+            .id("app-bar")
             .flex()
-            .flex_wrap()
             .items_center()
             .gap_2()
-            .px_3()
-            .py_2()
+            .px_2()
+            .h(px(44.))
             .bg(background)
             .border_b_1()
-            .border_color(border)
-            .child(
-                div()
-                    .text_lg()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(foreground)
-                    .child("leafbooru"),
-            )
-            .child(div().flex_1().min_w(px(160.)).child(Input::new(&self.search)))
-            .child(
-                div()
-                    .id("search-button")
-                    .px_3()
-                    .py_1()
-                    .rounded_md()
-                    .bg(primary)
-                    .text_color(primary_foreground)
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let query = this.search.read(cx).value().to_string();
-                        this.submit_search(query, cx);
-                    }))
-                    .child("Search"),
-            )
-            .child(
-                div()
-                    .id("settings-button")
-                    .px_3()
-                    .py_1()
-                    .rounded_md()
-                    .bg(secondary)
-                    .text_color(secondary_foreground)
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_settings(window, cx);
-                    }))
-                    .child("Settings"),
-            )
-            .when(mobile, |bar| bar.flex_col())
+            .border_color(border);
+        if mobile {
+            bar = bar.flex_wrap().py_1();
+        }
+        if client_decorations {
+            // The app bar doubles as the window titlebar on Linux CSD: brand
+            // and a spacer are drag areas, window controls sit on the right.
+            // This reclaims the separate 32 px titlebar row.
+            bar = bar
+                .child(crate::titlebar::drag_area(
+                    cx,
+                    "bar-brand",
+                    false,
+                    44.0,
+                    brand,
+                ))
+                .child(search)
+                .child(search_button)
+                .child(settings_button)
+                .child(crate::titlebar::drag_area(
+                    cx,
+                    "bar-drag",
+                    true,
+                    44.0,
+                    div().into_any_element(),
+                ))
+                .child(crate::titlebar::window_controls(
+                    window,
+                    window.is_maximized(),
+                ));
+        } else {
+            bar = bar
+                .child(brand)
+                .child(search)
+                .child(search_button)
+                .child(settings_button);
+        }
+        bar.into_any_element()
     }
 
     fn toast_layer(&self) -> Option<impl IntoElement> {
@@ -347,21 +392,27 @@ impl Render for AppRoot {
             _ => self.grid.clone().into_any_element(),
         };
         // The detail viewer is fullscreen: its own chrome replaces the search
-        // bar. The sheet/toast hosts below still overlay it.
+        // bar. On Linux CSD a slim title row keeps the window draggable and
+        // closable; the sheet/toast hosts still overlay the viewer.
         let top_bar: Option<AnyElement> = if self.page == Page::Detail {
-            None
+            #[cfg(target_os = "linux")]
+            {
+                Some(crate::titlebar::compact_bar(window, cx))
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                None
+            }
         } else {
-            Some(self.top_bar(cx).into_any_element())
+            Some(self.top_bar(window, cx))
         };
         let settings: AnyElement = self
             .settings
             .clone()
             .map(|view| view.into_any_element())
             .unwrap_or_else(|| div().into_any_element());
-        // Desktop Linux draws its own window chrome. The titlebar is a real
-        // layout row (not an overlay) so the grid starts below it.
-        #[cfg(target_os = "linux")]
-        let titlebar = crate::titlebar::titlebar(window, cx);
+        // Desktop Linux draws its own window chrome, integrated into the app
+        // bar (see `top_bar` / `compact_bar`).
         let root = div()
             .id("app-root")
             .size_full()
@@ -389,8 +440,6 @@ impl Render for AppRoot {
                     cx.notify();
                 }
             }));
-        #[cfg(target_os = "linux")]
-        let root = root.child(titlebar);
         let root = root
             .children(top_bar)
             .child(div().flex_1().min_h(px(0.)).child(body))
