@@ -384,7 +384,6 @@ impl Render for DetailView {
         let mut root = div()
             .relative()
             .size_full()
-            .bg(rgb(0x07070a))
             .text_color(rgb(0xf4f4f8))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {

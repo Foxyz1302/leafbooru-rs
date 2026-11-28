@@ -117,6 +117,8 @@ impl Layout {
 const CONTENT_SURFACE: u32 = 0x0a0a0a;
 /// Tile corner radius: enough to read as a card, no more.
 const TILE_RADIUS: f32 = 6.0;
+/// The window's corner radius, so the scroller clips to the window shape.
+const WINDOW_CORNER_RADIUS: f32 = 12.0;
 
 /// First row left-to-right, then the shortest column, lowest index on ties.
 /// Only `spacing` separates tiles; no other vertical or horizontal gaps.
@@ -1121,6 +1123,9 @@ impl Render for WaterfallGrid {
             .child(div()
                 .id("waterfall-scroll")
                 .size_full()
+                // Rounded to the window corner: the scroll layer composites its
+                // own pixels, and this is the clip it says inside.
+                .rounded(px(WINDOW_CORNER_RADIUS))
                 .overflow_y_scroll()
                 .track_scroll(&self.scroll)
                 .on_mouse_down(

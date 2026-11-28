@@ -66,10 +66,10 @@ impl Render for GridView {
                 .into_any_element()
         };
 
+        // No background of its own: the window's rounded surface is behind.
         div()
             .relative()
             .size_full()
-            .bg(theme.background)
             .text_color(theme.foreground)
             .child(body)
     }

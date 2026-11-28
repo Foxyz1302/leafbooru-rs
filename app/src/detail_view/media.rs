@@ -244,7 +244,10 @@ impl DetailView {
                             if iw <= 0.0 || ih <= 0.0 || bw <= 0.0 || bh <= 0.0 {
                                 return;
                             }
-                            let scale = (bw / iw).max(bh / ih);
+                            // Cover, then zoom: the border columns of a
+                            // blurred copy keep a band of the image's own edge
+                            // colour (the yellow strip on bright artwork).
+                            let scale = (bw / iw).max(bh / ih) * 1.35;
                             let (w, h) = (iw * scale, ih * scale);
                             let rect = Bounds::new(
                                 point(
@@ -253,10 +256,17 @@ impl DetailView {
                                 ),
                                 size(px(w), px(h)),
                             );
+                            let radius = px(crate::top_bar::WINDOW_RADIUS);
+                            let corners = Corners {
+                                top_left: radius,
+                                top_right: radius,
+                                bottom_right: radius,
+                                bottom_left: radius,
+                            };
                             let _ = window.paint_image(
                                 bounds.intersect(&rect),
                                 rect,
-                                Corners::default(),
+                                corners,
                                 blurred.clone(),
                                 0,
                                 false,
