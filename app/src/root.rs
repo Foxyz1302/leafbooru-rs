@@ -239,10 +239,6 @@ impl AppRoot {
         let secondary = cx.theme().secondary;
         let secondary_foreground = cx.theme().secondary_foreground;
         let mobile = gpui_kit::is_mobile();
-        #[cfg(target_os = "linux")]
-        let client_decorations = crate::titlebar::is_client(window);
-        #[cfg(not(target_os = "linux"))]
-        let client_decorations = false;
 
         let brand = div()
             .px_2()
@@ -299,33 +295,44 @@ impl AppRoot {
         if mobile {
             bar = bar.flex_wrap().py_1();
         }
-        if client_decorations {
-            // The app bar doubles as the window titlebar on Linux CSD: brand
-            // and a spacer are drag areas, window controls sit on the right.
-            // This reclaims the separate 32 px titlebar row.
-            bar = bar
-                .child(crate::titlebar::drag_area(
-                    cx,
-                    "bar-brand",
-                    false,
-                    44.0,
-                    brand,
-                ))
-                .child(search)
-                .child(search_button)
-                .child(settings_button)
-                .child(crate::titlebar::drag_area(
-                    cx,
-                    "bar-drag",
-                    true,
-                    44.0,
-                    div().into_any_element(),
-                ))
-                .child(crate::titlebar::window_controls(
-                    window,
-                    window.is_maximized(),
-                ));
-        } else {
+        #[cfg(target_os = "linux")]
+        {
+            if crate::titlebar::is_client(window) {
+                // The app bar doubles as the window titlebar on Linux CSD:
+                // brand and a spacer are drag areas, window controls sit on
+                // the right. This reclaims the separate 32 px titlebar row.
+                bar = bar
+                    .child(crate::titlebar::drag_area(
+                        cx,
+                        "bar-brand",
+                        false,
+                        44.0,
+                        brand,
+                    ))
+                    .child(search)
+                    .child(search_button)
+                    .child(settings_button)
+                    .child(crate::titlebar::drag_area(
+                        cx,
+                        "bar-drag",
+                        true,
+                        44.0,
+                        div().into_any_element(),
+                    ))
+                    .child(crate::titlebar::window_controls(
+                        window,
+                        window.is_maximized(),
+                    ));
+            } else {
+                bar = bar
+                    .child(brand)
+                    .child(search)
+                    .child(search_button)
+                    .child(settings_button);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
             bar = bar
                 .child(brand)
                 .child(search)
