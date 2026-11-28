@@ -1,7 +1,6 @@
 //! Grid rendering: status bar, tile surface, and the paging footer. This file
 //! only builds elements; all state changes happen in the poll tick.
 
-use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
@@ -53,19 +52,6 @@ impl Render for GridView {
         let count = self.model.post_count();
         let muted = theme.muted_foreground;
 
-        let status_bar = h_flex()
-            .flex_none()
-            .px_3()
-            .py_1()
-            .gap_2()
-            .bg(theme.background)
-            .border_b_1()
-            .border_color(theme.border)
-            .text_sm()
-            .text_color(muted)
-            .child(self.status.clone())
-            .when(self.searching && count == 0, |row| row.child(Spinner::new()));
-
         let body: AnyElement = if count > 0 {
             self.grid.clone().into_any_element()
         } else if self.searching {
@@ -113,49 +99,64 @@ impl Render for GridView {
         };
 
         let (footer_text, footer_action, footer_danger) = self.footer();
-        let footer: AnyElement = if footer_text.is_empty() {
-            div().into_any_element()
-        } else {
-            let mut row = h_flex()
-                .id("grid-footer")
-                .flex_none()
-                .px_3()
-                .py_2()
-                .justify_center()
-                .gap_2()
-                .bg(theme.background)
-                .border_t_1()
-                .border_color(theme.border)
-                .text_sm()
-                .text_color(if footer_danger {
-                    theme.danger
-                } else {
-                    muted
-                });
-            if self.more_loading {
-                row = row.child(Spinner::new());
-            }
-            row = row.child(footer_text);
-            if footer_action != FooterAction::None {
-                row = row.cursor_pointer().on_click(cx.listener(
-                    move |this, _, _, cx| match footer_action {
-                        FooterAction::Settings => cx.emit(GridEvent::RequestSettings),
-                        FooterAction::Retry => {
-                            this.more_error = None;
-                            this.request_more(cx);
-                        }
-                        FooterAction::None => {}
-                    },
-                ));
-            }
-            row.into_any_element()
-        };
+        // Status and paging state share the footer: the top row is now the
+        // floating search pill's space, so a second bar there would overlap it.
+        let status = self.status.clone();
+        let mut right = h_flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .text_color(if footer_danger { theme.danger } else { muted });
+        if self.more_loading {
+            right = right.child(Spinner::new());
+        }
+        if footer_action != FooterAction::None {
+            let label = footer_text.clone();
+            right = right.child(
+                h_flex()
+                    .id("grid-footer-action")
+                    .cursor_pointer()
+                    .on_click(cx.listener(
+                        move |this, _, _, cx| match footer_action {
+                            FooterAction::Settings => cx.emit(GridEvent::RequestSettings),
+                            FooterAction::Retry => {
+                                this.more_error = None;
+                                this.request_more(cx);
+                            }
+                            FooterAction::None => {}
+                        },
+                    ))
+                    .child(label),
+            );
+        } else if !footer_text.is_empty() {
+            right = right.child(footer_text);
+        }
+        let footer = h_flex()
+            .id("grid-footer")
+            .flex_none()
+            .px_3()
+            .py_1()
+            .gap_3()
+            .justify_between()
+            .bg(theme.background)
+            .border_t_1()
+            .border_color(theme.border)
+            .text_xs()
+            .text_color(muted)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .child(status),
+            )
+            .child(right)
+            .into_any_element();
 
         v_flex()
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .child(status_bar)
             .child(div().flex_1().min_h(px(0.)).child(body))
             .child(footer)
     }

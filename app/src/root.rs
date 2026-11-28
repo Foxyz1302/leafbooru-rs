@@ -413,6 +413,7 @@ impl AppRoot {
             .child(
                 div()
                     .id("search-pill")
+                    .occlude()
                     .flex()
                     .items_center()
                     .gap_2()
@@ -421,10 +422,25 @@ impl AppRoot {
                     .h(px(46.))
                     .px_3()
                     .rounded_full()
-                    .bg(rgba(0x16161ce6))
+                    // Pseudo-glass sheen until the real backdrop pass exists:
+                    // vertical gradient, neutral rim, inner highlight.
+                    .bg(linear_gradient(
+                        180.0,
+                        linear_color_stop(rgba(0x24242ff2), 0.0),
+                        linear_color_stop(rgba(0x121218f2), 1.0),
+                    ))
                     .border_1()
-                    .border_color(rgba(0xffffff1f))
+                    .border_color(rgba(0xffffff2e))
                     .text_color(foreground)
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(1.))
+                            .left(px(18.))
+                            .right(px(18.))
+                            .h(px(1.))
+                            .bg(rgba(0xffffff30)),
+                    )
                     .child(div().flex_1().min_w(px(120.)).child(search))
                     .child(
                         div()
