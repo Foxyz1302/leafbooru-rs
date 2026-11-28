@@ -1,121 +1,124 @@
-# 24 — Frosted glass and Liquid Glass: feasibility and recommendation
+# 24 — Frosted / Liquid-style glass for Windows, Linux and Android
 
-**Date:** 2026-11-28. Inputs: `docs/research/frosted-gpui-renderer.md`,
+**Date:** 2026-11-28 (revised). Inputs: `docs/research/frosted-gpui-renderer.md`,
 `docs/research/liquid-glass-possibilities.md`, `docs/research/frosted-prior-art.md`.
-**Question:** can we render Flutter-style frosted chips and/or Apple Liquid Glass
-in this stack, and what is the cheapest honest path?
+**Scope:** Windows, Linux, Android only. No macOS/iOS native material.
+**Target:** the real Apple-style effect (blur + edge lensing/refraction + specular
+rim + adaptive tint), not just translucent fills, and **strictly cheaper than
+Flutter's per-chip `BackdropFilter`** — Flutter drops from 120 fps to 1–5 fps
+with many chips on Android.
 
-## Executive summary
+## Why Flutter collapses, and what beats it
 
-- `gpui-fast 0.1.19` (our engine) has **no per-element backdrop blur**: the Scene
-  only carries quads/paths/shadows/atlas sprites/dynamic textures, and the
-  swapchain cannot be sampled mid-pass (RENDER_ATTACHMENT only). The only blur
-  is shadow `blur_radius` and whole-window OS materials.
-- **Our previous engine, vendored `gpui-ce 0.3.0`, already implemented this**
-  (`Styled::blur` / `Styled::backdrop_blur`, `Primitive::BackdropFilter`,
-  half-res downsample + separable Gaussian + scissored composite, Apache-2.0).
-  The rebuild dropped it with the engine. It is the primary porting blueprint.
-- Upstream Zed's effect-layer stack (backdrop blur, rounded clip, variable
-  blur) exists only as **closed, unmerged PRs** (#63773/#63778/#63779/…). Do not
-  expect it upstream.
-- `sonorahq/gpui` (Apache-2.0) independently implements backdrop blur with a
-  Gaussian pyramid and radius batching, but mirrors the **full frame** for any
-  backdrop — wrong cost profile for Adreno.
-- **Cheapest real frost** needs no renderer work: paint a tiny pre-blurred copy
-  of each decoded thumbnail behind its chips, cropped to the same rect. ~4-16 KB
-  per tile, ~0.05-0.1 ms, works inside scroll tiles. This is the recommended
-  frosted-chip mode.
-- **True backdrop blur for floating chrome** (bottom bar, video transport) is a
-  ~450-550 LOC renderer port (2-3 days, 4-6 with phone validation), gated on
-  surface `COPY_SRC`, desktop-on / Android-off by default.
-- **Apple Liquid Glass** proper is an OS material (`UIGlassEffect` /
-  `NSGlassEffectView`, iOS/macOS 26). GPUI can host its Metal view inside the
-  native glass view on macOS (proven by `1234igor/gpui-liquid-glass`); per-chip
-  native glass is not practical. The "lensing/dispersion" look is reproducible
-  with SDF + refraction WGSL for a few small controls, too costly full-screen.
+Flutter's `BackdropFilter` is a *layer* per filtered subtree: each chip forces a
+save-layer, a backdrop readback/capture and a filter pass. Its own benchmark
+(flutter#191207) shows 36 unbounded panels at 12.4 ms p50 on desktop, and bounded
+filters cannot be grouped. On a phone with 60–100 chips it is O(N) captures per
+frame — hence 1–5 fps.
 
-## Options
+The only architecture that scales is **one shared backdrop per frame, sampled by
+N glass quads**:
 
-| # | Option | Fidelity | Effort | 120 Hz risk | Works over scrolling grid |
-|---|---|---|---|---|---|
-| 0 | Solid translucent chips (today) | Flutter non-frosted | done | none | yes |
-| 1 | Pre-blurred thumbnail behind chips | Real blur of the image under the chip | **S** (50-80 LOC) | ~0.1 ms | yes |
-| 2 | Port gpui-ce backdrop pipeline into gpui-fast-wgpu | True backdrop blur | **M-L** (450-550 LOC, 2-3 d) | 0.8-2.7 ms/scene cut; borderline on Android | yes |
-| 3 | Liquid extras (SDF refraction, dispersion, rim, morph) | High-ish | **L** (weeks) | 17-33 taps; small controls only | visually noisy over photos |
-| 4 | Native macOS/iOS 26 glass | Exact, accessibility-adaptive | M (macOS full-window), L/unproven (iOS per-chip) | system compositor | full-window/bar only |
+1. Draw the normal scene once.
+2. Capture the frame region that contains glass (union rect, or full frame) into
+   a small texture — one copy/downsample, independent of chip count.
+3. Blur it (two separable passes on the 1/2 or 1/4 target).
+4. Composite the glass quads in one pass: each chip is a rounded quad that
+   samples the shared blurred texture at its screen UV, applies SDF edge
+   refraction, chromatic dispersion, tint and specular rim.
 
-## Evidence highlights
+Cost is O(1) in captures plus O(chip pixels) for quads. 60 chips of ~100×24 px
+are ~0.15 Mpx of shader work; the shared capture on the phone's 1220×2712 frame
+downsampled to 1/4 is ~0.8 MB. That is the difference between a few hundred
+microseconds and Flutter's per-chip layers.
 
-**Renderer (gpui-fast).** One main pass; opaque quads first, then batched
-sprites; swapchain lacks `COPY_SRC`, so a backdrop cut needs either an
-offscreen color target or a surface with COPY_SRC and a scissored copy. A
-chip-sized copy is ≤48 KB; a full-target load is ~13.2 MB. MSAA is 1, depth is
-Depth32Float, target is non-sRGB BGRA8 — blur in encoded space, premultiply
-first (frame clear is transparent). Rounded clips are shader masks, not
-offscreens. Scroll-layer tiles are the only subtree-to-texture path and are
-not compiled on Android.
+## What exists to build on
 
-**gpui-ce blueprint.** `vendor/gpui_ce_wgpu/src/wgpu_renderer/filters.rs`
-(249 lines) and `gpui_ce_render-0.3.0/src/blur.rs` (247 lines):
-`Styled::backdrop_blur`, scene primitive with an order cut, direct sampling of
-the current target (no full-frame mirror), half-res downsample when sigma > 4,
-2-pass separable Gaussian, 3-sigma scissor, max 32 taps/side, rounded
-composite. `sigma = radius * 0.5`; Flutter sigma 8 ⇒ gpui-ce radius 16.
-Optimizations to keep: `LoadOp::Load` instead of clears, one end-of-scene cut,
-batch equal radii, premultiply.
+- **`gpui-ce 0.3.0` (retired, Apache-2.0, in the registry):** already had
+  `Styled::backdrop_blur`, a `BackdropFilter` scene primitive, half-res
+  downsample, 2-pass separable Gaussian, 3-sigma scissor and rounded composite
+  (`vendor/gpui_ce_wgpu/src/wgpu_renderer/filters.rs`,
+  `gpui_ce_render-0.3.0/src/blur.rs`, ~500 LOC). **Primary porting source.**
+- **`sonorahq/gpui` (Apache-2.0):** Gaussian pyramid (6 levels, variance-budgeted)
+  and radius batching; mirrors a full frame for any backdrop, which is the wrong
+  cost model for Adreno but useful algorithmically.
+- **`gpui-fast` / `gpui-fast-wgpu` (ours, Apache-2.0):** no blur primitive; one
+  main pass, opaque quads first, swapchain is RENDER_ATTACHMENT-only. The patch
+  points are mapped in `docs/research/frosted-gpui-renderer.md`.
+- **Shader references for the Apple-style extras (all MIT/Apache):**
+  `iyinchao/liquid-glass-studio` (full WGSL: SDF normals, refraction,
+  dispersion, glare, squircle corners), `Kyant0/AndroidLiquidGlass` (AGSL
+  refraction math, portable to WGSL), `heonny/egui-glass` (wgpu offscreen
+  backdrop + SDF bevel, closest architecture), `ziuus/liquid-glass` (Snell
+  refraction/Fresnel), `sdegenaar/liquid_glass_widgets` (quality tiers).
+  Avoid AGPL/unlicensed repos and do not copy Apple assets or ship an
+  "Apple Liquid Glass" clone by name.
 
-**Measured budgets (Adreno 710, 1220×2712, 120 Hz).** Post-rebuild grid:
-7.1 ms GPU / 120 fps (docs/18), ~1.2 ms headroom. gpui-ce-era: one viewport
-opacity group 2.6-5.3 ms; whole-scene offscreen+blit 1.5-2.7 ms; 3 spinner
-dots 8-16 ms. Flutter's own 36-panel BackdropFilter benchmark: 12.4 ms
-ungrouped, 4.16 ms grouped-unbounded, 9.76 ms grouped-bounded (desktop RTX
-4070). Flutter ships `useFrostedTags` **on for desktop, off on mobile** — that
-product default is the strongest signal.
+## Design to implement
 
-**Liquid Glass sources.** Apple HIG: never in the content layer, use sparingly,
-no glass-on-glass. APIs: SwiftUI `.glassEffect`, UIKit `UIGlassEffect`,
-AppKit `NSGlassEffectView` (platform 26; guard older). Open references:
-`1234igor/gpui-liquid-glass` (MIT; NSGlassEffectView hosting a GPUI Metal view,
-M4 Pro 120 Hz: 8.340 vs 8.343 ms with/without glass), `iyinchao/liquid-glass-studio`
-(MIT; full WGSL shader math), `Kyant0/AndroidLiquidGlass` (Apache; AGSL
-refraction), `heonny/egui-glass` (MIT; wgpu offscreen backdrop),
-`sdegenaar/liquid_glass_widgets` (MIT; Flutter/Impeller tiers),
-`chrisbanes/haze` (Apache; Android capture/perf reference). Avoid AGPL or
-unlicensed repos (`martin65536`, `ybouane`, `BarredEwe`), private APIs, and
-shipping a pixel-identical "Apple Liquid Glass" clone under that name.
+### Renderer (one fork, all three platforms)
 
-## Recommendation
+Vendor `gpui-fast` and `gpui-fast-wgpu` (patch.crates-io) and add:
 
-1. **Ship option 1 now** as an opt-in "Frosted tags" setting (default on
-   desktop, off Android, matching Flutter). In `waterfall/overlay.rs`, derive a
-   tiny (≤32×32) box-downsampled `RenderImage` from the tile's decoded
-   thumbnail, paint it stretched+cropped behind each chip (same image bounds so
-   the crop matches), then the existing tint/border on top. Fall back to the
-   solid composition for videos, contain-fit tiles, failures, and when the
-   setting is off. No renderer fork, no per-frame cost beyond one small image
-   paint per chip.
-2. **Only if frosted glass is needed over non-image content** (toolbar, video
-   transport, sheets), port the gpui-ce filter stack into `gpui-fast-wgpu`
-   and the vendored mobile path: `EndOfScene` cut only, `COPY_SRC`-gated,
-   desktop on / Android off until counters show ≤0.5 ms. Use the same
-   `BackdropFilter` semantics as gpui-ce (samples everything painted before).
-3. **macOS only:** add an optional `NSGlassEffectView` full-window host
-   (the `gpui-liquid-glass` technique) when a Mac toolchain is available.
-   Park iOS until a device/SDK exists; do not simulate it with shaders there.
-4. **Do not** put per-chip backdrop filters on Android, mirror full frames for
-   small regions, or use the vendored `gpui-mobile::components::glass` widgets
-   (they are translucent fills only; that metadata says AGPL, verify before
-   redistribution).
+- `Primitive::Glass(GlassPrimitive { bounds, corner_radii, cut: DrawOrder |
+  EndOfScene, blur_sigma, tint, saturation, refraction, dispersion,
+  rim_strength, content_mask })`, reusing `gpui-ce`'s "samples everything painted
+  before" semantics.
+- Renderer: after the cut, capture the union of glass rects (scissored) into a
+  COPY_DST texture at 1/2 (high) or 1/4 (balanced) resolution, run the separable
+  blur, then one `LoadOp::Load` pass draws all glass quads in a single pipeline.
+- Shader (WGSL, shared by Vulkan/DX12/Metal/GLES):
+  - rounded-rect SDF; normal = normalized gradient;
+  - refracted UV = uv + normal * edge_falloff * strength (lensing at the rim);
+  - 3 taps with ±0.5–1 px RGB offset for dispersion;
+  - luminance-adaptive tint (regular vs clear) and slight saturation boost;
+  - `pow(edge, 6)` specular rim + opposite dark rim; optional soft inner shadow;
+  - premultiplied alpha; content mask/rounded clip from the scene.
+- Surface kinds:
+  - Vulkan (Linux/Android) and DX12 (Windows): request `COPY_SRC` on the surface
+    and copy only the scissored union rect (chips ≤ ~30% of the frame).
+  - GL/GLES (fallback): render the main pass into one offscreen color texture,
+    composite to the swapchain with glass; still O(1) captures.
+  - No surface write/readback leaves the GPU.
 
-## Measurement plan for option 2
+### Quality tiers (setting, default per platform)
 
-Add `backdrop_mode = off|cut|offscreen`; counters: chips/frame, texels copied,
-copy bytes, pass breaks, GPU timestamps around copy/blur/composite; 30 s fling
-A/B on the phone; sweep chip count and sigma. Success gate: ≤0.5 ms added at
-120 Hz, no tiler pass break, no alpha halos.
+| Tier | Capture | Shader | Default |
+|---|---|---|---|
+| `tint` | none | solid Flutter composition | fallback / GLES |
+| `blur` | shared, 1/4 | blur + tint + rounded clip | Android default |
+| `liquid` | shared, 1/2 | blur + refraction + dispersion + rim | Windows/Linux default |
+| `off` | — | current chips | |
 
-## Files
+Bars (video transport, bottom sheets) use the same primitive; the capture is
+shared, so one bar and 80 chips cost the same capture.
 
-- `docs/research/frosted-gpui-renderer.md` — prismatics, pass order, patch design.
-- `docs/research/liquid-glass-possibilities.md` — HIG/APIs, open implementations, tiers.
-- `docs/research/frosted-prior-art.md` — Zed PRs, gpui-ce/sonorahq, crates, costs.
+### Where glass goes
+
+- Tag/info chips on tiles (the user-visible use case).
+- Floating chrome: video transport, bottom facts pill, toasts — where Apple HIG
+  actually recommends glass.
+- Not full-screen surfaces and not glass-on-glass.
+
+## Phases and effort
+
+| Phase | Work | Effort |
+|---|---|---|
+| P0 | Vendor `gpui-fast` + `gpui-fast-wgpu`; add the `Glass` primitive + a no-op renderer path behind a feature; keep current builds green | 0.5–1 d |
+| P1 | Shared capture + downsample + separable blur + tint composite (no lensing); counters; desktop and phone A/B | 1–1.5 d |
+| P2 | Liquid shader (SDF refraction, dispersion, rim, adaptive tint); quality tiers + settings; chip integration | 1–2 d |
+| P3 | Phone tuning against the 120 Hz budget; fallback matrix (Vulkan/DX12/GLES); document | 0.5–1 d |
+
+**Gate:** added GPU cost for 60–100 chips ≤ 1 ms at 120 Hz on the phone, no
+full-frame offscreen per chip, and clearly better than Flutter's 1–5 fps case.
+Counters: capture bytes, blurred texels, glass quads/pixels, pass breaks, GPU
+timestamps.
+
+## Rejected options
+
+- Per-chip `BackdropFilter`/per-chip offscreens — Flutter's failure mode.
+- Full-frame offscreen + blur for a few chips when scissored capture is possible.
+- Native macOS/iOS materials — out of scope now.
+- Relying on the vendored `gpui-mobile` “glass” widgets — translucent fills only.
+- wgpu-27/29 crates (`backdrop-blur-wgpu`, `dual-kawase-blur`) as dependencies —
+  version-mismatched; port the techniques instead.
