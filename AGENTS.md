@@ -80,6 +80,14 @@ Xvfb caveats) describe the retired shells unless a section says otherwise.
 - Video streaming: pass `MediaLocation.headers` into `VideoSource::Stream` (mpv `http-header-fields`, comma-joined, no commas in values). mpv runs with `cache=yes`, `cache-secs=10`, `demuxer-max-bytes=150MiB`, `cache-pause-initial=yes`; buffer UI reads `paused-for-cache`/`demuxer-cache-time`.
 - Grid layout: Settings → Layout → "Justified rows" toggles `GridLayoutMode`; waterfall is the default. The app applies it live from `GridView::sync_layout`.
 - Android host: the JNI layer must pass **all** motion-event pointers (`nativeTouch(int[], float[], float[])`); the vendored backend derives pinch from the first two and cancels the pan. `nativeInsets` now updates safe areas (IME folded into bottom). The backend asks for 120 Hz itself; `nativeRefreshRate` only logs.
+- Android emulator loop (2026-11-28): `android/gradle/app/build.gradle.kts` has
+  `abiFilters = arm64-v8a`, so the APK contains *only* the arm64 lib — the x86_64
+  `leafbooru` AVD runs it through ARM translation. Rebuild the **arm64** lib
+  before repackaging or Gradle reports everything up-to-date with stale Rust.
+  The emulator needs `-gpu swiftshader_indirect` (Vulkan on SwiftShader works).
+  Drive it with `adb shell input tap/text/keyevent` and read `run-as
+  dev.foxyz.leafbooru cat files/config.json` to check the submitted query;
+  `LeafbooruActivity` logs `insets safe=…` and Gboard logs its `EditorInfo`.
 - Content: default to synthetic fixtures. The user explicitly permits real Sankaku testing with `rating:s` (safe) only. Never open, describe or screenshot adult media; do not log credentials. Keep real-media inspection to the minimum needed for the bug.
 - `leafbooru-rs` is not a git repo; initialize one before substantial work. Audit hashes are in `docs/AGENT-WORK-REVIEW.md`.
 - Xvfb is not a visual gate: `khronos-egl` panics at `lib.rs:1779`; mpv GBM export fails (`gbm_bo_create ... AR24/XR24`). Use the real display.

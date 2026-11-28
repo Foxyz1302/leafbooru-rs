@@ -433,6 +433,14 @@ impl Render for AppRoot {
             .rounded(window_radius)
             .bg(cx.theme().background)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                // Android: the soft keyboard's search key and hardware Enter both
+                // arrive as Return through the JNI host, and the input's Enter
+                // binding does not fire there — submit from the root instead.
+                if cfg!(target_os = "android") && event.keystroke.key == "enter" {
+                    let query = this.search.read(cx).value().to_string();
+                    this.submit_search(query, cx);
+                    return;
+                }
                 // Fallback for Back/Escape when the focused view did not consume
                 // it (Android Back arrives as Escape through the JNI host).
                 if event.keystroke.key != "escape" {

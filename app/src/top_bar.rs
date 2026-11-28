@@ -172,24 +172,14 @@ impl AppRoot {
                 .bordered(false)
                 .cleanable(true)
                 .text_color(foreground)
-                .prefix(
-                    Icon::new(IconName::Search)
-                        .w(px(14.))
-                        .h(px(14.))
-                        .text_color(muted),
-                )
+                .prefix(glyph("bar-search-glyph", IconName::Search, 14.0, muted))
                 .flex_1(),
         );
 
         let settings = icon_button("bar-settings", cx, |this, window, cx| {
             this.open_settings(window, cx)
         })
-        .child(
-            Icon::new(IconName::Settings)
-                .w(px(15.))
-                .h(px(15.))
-                .text_color(muted),
-        )
+        .child(glyph("bar-settings-glyph", IconName::Settings, 15.0, muted))
         .into_any_element();
 
         let mut bar = div()
@@ -233,7 +223,15 @@ impl AppRoot {
             .child(left)
             .child(field);
         if mobile {
-            bar = bar.child(settings);
+            // No Enter key on a phone keyboard, so the bar carries the action.
+            let submit = icon_button("bar-search-go", cx, |this, window, cx| {
+                let query = this.search.read(cx).value().to_string();
+                this.submit_search(query, cx);
+                let _ = window;
+            })
+            .child(glyph("bar-search-go-glyph", IconName::Search, 16.0, muted))
+            .into_any_element();
+            bar = bar.child(submit).child(settings);
         } else {
             // Both side groups take the same slack, so the field sits in the
             // middle of the capsule — and the capsule is centred in the window.
@@ -366,6 +364,25 @@ fn action_chip(label: String, action: BarAction, cx: &mut Context<AppRoot>) -> A
             }
         }))
         .child(label)
+        .into_any_element()
+}
+
+/// An icon wrapped in its own id, so sibling icons do not collide on the
+/// stateless-component identity gpui keys them by (the second one would not
+/// paint).
+fn glyph(id: &'static str, icon: IconName, size: f32, color: Hsla) -> AnyElement {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_none()
+        .child(
+            Icon::new(icon)
+                .w(px(size))
+                .h(px(size))
+                .text_color(color),
+        )
         .into_any_element()
 }
 

@@ -236,7 +236,10 @@ public class LeafbooruActivity extends Activity implements SurfaceHolder.Callbac
                 addContentView(input, new ViewGroup.LayoutParams(1, 1));
             }
             input.reset(session);
-            int type = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE;
+            // Single line, with correction on: a multi-line field makes the IME
+            // insert a newline instead of running the editor action, and without
+            // AUTO_CORRECT the keyboard offers no suggestions at all.
+            int type = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_AUTO_CORRECT;
             switch (keyboardType) {
                 case 1: type = InputType.TYPE_CLASS_TEXT
                         | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS; break;
@@ -249,7 +252,12 @@ public class LeafbooruActivity extends Activity implements SurfaceHolder.Callbac
                 default: break;
             }
             input.setInputType(type);
-            input.setImeOptions(EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+            // A search action gives the IME a submit key; the InputConnection
+            // turns `performEditorAction` into Return for GPUI.
+            input.setImeOptions(EditorInfo.IME_ACTION_SEARCH
+                    | EditorInfo.IME_FLAG_NO_EXTRACT_UI
+                    | EditorInfo.IME_FLAG_NO_FULLSCREEN);
+            input.setSingleLine(true);
             input.requestFocus();
             InputMethodManager imm = inputMethodManager();
             if (imm != null) {
@@ -338,6 +346,13 @@ public class LeafbooruActivity extends Activity implements SurfaceHolder.Callbac
                     if (depth == 0) { depth++; endEdit(); }
                 }
             });
+            // The IME's search/done key (and Enter on keyboards that route it
+            // through the editor action) means "submit" for the query field.
+            setOnEditorActionListener((v, actionId, event) -> {
+                nativeKey(KeyEvent.KEYCODE_ENTER, KeyEvent.ACTION_DOWN, 0);
+                nativeKey(KeyEvent.KEYCODE_ENTER, KeyEvent.ACTION_UP, 0);
+                return true;
+            });
         }
 
         @Override
@@ -346,8 +361,16 @@ public class LeafbooruActivity extends Activity implements SurfaceHolder.Callbac
                 nativeIme(session, 3, "", 1, 0);
                 return true;
             }
+            // Hardware keyboards reach the widget, not the InputConnection; a
+            // single-line field would otherwise swallow Enter.
+            if (code == KeyEvent.KEYCODE_ENTER) {
+                nativeKey(KeyEvent.KEYCODE_ENTER, event.getAction(), 0);
+                return true;
+            }
             return super.onKeyDown(code, event);
         }
+
+
 
         void reset(long nextSession) {
             depth++;
