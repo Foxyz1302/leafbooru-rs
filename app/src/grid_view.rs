@@ -47,6 +47,8 @@ pub enum GridEvent {
     RequestSettings,
     /// A transient message for the root toast.
     Notify(String),
+    /// The grid scrolled; positive offset is downward.
+    Scrolled { offset: f32 },
 }
 
 impl EventEmitter<GridEvent> for GridView {}
@@ -154,6 +156,9 @@ impl GridView {
                     this.request_thumb_band(*first, *last, window, cx);
                 }
                 GridWidgetEvent::NearEnd => this.request_more(cx),
+                GridWidgetEvent::Scrolled { offset } => {
+                    cx.emit(GridEvent::Scrolled { offset: *offset });
+                }
             },
         ));
 

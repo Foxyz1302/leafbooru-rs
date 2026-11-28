@@ -501,12 +501,20 @@ pub(super) fn paint_tile_overlay(
                 chips.push(chip);
                 quads.push(PendingQuad::new(chip, badge_fill, None));
                 // `alphaBlend(tag 0.12, black 0.45)` as a tint over the base.
-                quads.push(PendingQuad::new(chip, with_alpha(badge.hex, 0x1f), None));
                 quads.push(PendingQuad::new(
                     chip,
-                    Rgba::default(),
-                    Some(with_alpha(badge.hex, 0x59)),
+                    with_alpha(badge.hex, if frosted { 0x14 } else { 0x1f }),
+                    None,
                 ));
+                // Frosted badges use a neutral glass edge: a coloured border on
+                // top of the specular rim read as two fighting outlines. The
+                // tag colour stays in the text and the subtle tint.
+                let border = if frosted {
+                    Some(rgba(0xffffff26))
+                } else {
+                    Some(with_alpha(badge.hex, 0x59))
+                };
+                quads.push(PendingQuad::new(chip, Rgba::default(), border));
                 texts.push((&badge.line, point(px(x + CHIP_PAD_X), px(top + CHIP_PAD_Y)), chip));
                 x += width + BADGE_GAP;
             }
@@ -547,10 +555,10 @@ pub(super) fn paint_tile_overlay(
             ));
             window.paint_quad(fill(
                 Bounds::new(
-                    point(px(x + 1.0), px(y + h - 2.0)),
+                    point(px(x + 1.0), px(y + h - 1.0)),
                     size(px(w - 2.0), px(1.0)),
                 ),
-                rgba(0x0000004a),
+                rgba(0x00000040),
             ));
         }
     }

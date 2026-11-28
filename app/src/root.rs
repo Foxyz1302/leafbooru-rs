@@ -3,7 +3,8 @@
 //! Owned by `gpui_kit::open_window`, which already mounts `component::Root`
 //! around this view.
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::*;
@@ -30,6 +31,10 @@ struct PerfHud {
     fps: f32,
     avg_ms: f32,
     worst_ms: f32,
+    max_ms: f32,
+    p95_ms: f32,
+    /// Last ~120 frame gaps for the graph (milliseconds).
+    history: Arc<Mutex<VecDeque<f32>>>,
 }
 
 impl PerfHud {
@@ -42,6 +47,9 @@ impl PerfHud {
             fps: 0.0,
             avg_ms: 0.0,
             worst_ms: 0.0,
+            max_ms: 0.0,
+            p95_ms: 0.0,
+            history: Arc::new(Mutex::new(VecDeque::with_capacity(120))),
         }
     }
 
@@ -52,12 +60,31 @@ impl PerfHud {
         if gap_ms > self.worst_ms && gap_ms < 1000.0 {
             self.worst_ms = gap_ms;
         }
+        if gap_ms < 1000.0 {
+            let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
+            history.push_back(gap_ms);
+            while history.len() > 120 {
+                history.pop_front();
+            }
+        }
         self.frames += 1;
         let elapsed = now - self.window_start;
         if elapsed >= Duration::from_millis(500) {
             let secs = elapsed.as_secs_f32();
             self.fps = self.frames as f32 / secs;
             self.avg_ms = secs * 1000.0 / self.frames.max(1) as f32;
+            self.max_ms = self.worst_ms;
+            self.p95_ms = {
+                let mut samples: Vec<f32> = self
+                    .history
+                    .lock()
+                    .map(|history| history.iter().copied().collect())
+                    .unwrap_or_default();
+                samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let index = ((samples.len() as f32 * 0.95) as usize)
+                    .min(samples.len().saturating_sub(1));
+                samples.get(index).copied().unwrap_or(0.0)
+            };
             self.frames = 0;
             self.window_start = now;
             self.worst_ms = 0.0;
@@ -75,6 +102,9 @@ pub struct AppRoot {
     toast: Option<(String, std::time::Instant)>,
     perf: PerfHud,
     _perf_task: Task<()>,
+    /// Floating search bar visible state (hidden while scrolling down).
+    bar_visible: bool,
+    last_scroll_offset: f32,
     _subscriptions: Vec<Subscription>,
     detail_sub: Option<Subscription>,
     settings_sub: Option<Subscription>,
@@ -97,6 +127,22 @@ impl AppRoot {
                 GridEvent::OpenDetail(index) => this.open_detail(*index, window, cx),
                 GridEvent::RequestSettings => this.open_settings(window, cx),
                 GridEvent::Notify(message) => this.toast(message.clone(), cx),
+                GridEvent::Scrolled { offset } => {
+                    let show = *offset <= 8.0 || *offset < this.last_scroll_offset - 2.0;
+                    let hide = *offset > this.last_scroll_offset + 2.0;
+                    this.last_scroll_offset = *offset;
+                    let next = if hide {
+                        false
+                    } else if show {
+                        true
+                    } else {
+                        this.bar_visible
+                    };
+                    if next != this.bar_visible {
+                        this.bar_visible = next;
+                        cx.notify();
+                    }
+                }
             },
         ));
         subs.push(cx.subscribe_in(&search, window, |this, state, event: &InputEvent, _, cx| {
@@ -142,6 +188,8 @@ impl AppRoot {
             toast: None,
             perf: PerfHud::new(),
             _perf_task: perf_task,
+            bar_visible: true,
+            last_scroll_offset: 0.0,
             _subscriptions: subs,
             detail_sub: None,
             settings_sub: None,
@@ -230,6 +278,7 @@ impl AppRoot {
         self.grid.read(cx).focus_handle(cx)
     }
 
+    #[allow(dead_code)]
     fn top_bar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let background = cx.theme().background;
         let foreground = cx.theme().foreground;
@@ -342,6 +391,76 @@ impl AppRoot {
         bar.into_any_element()
     }
 
+    /// Centred floating search bar. It overlays the grid, so hiding it gives
+    /// the content its space back; it reappears on scroll-up or at the top.
+    fn search_pill(&self, cx: &mut Context<Self>) -> AnyElement {
+        let foreground = cx.theme().foreground;
+        let primary = cx.theme().primary;
+        let primary_foreground = cx.theme().primary_foreground;
+        let secondary = cx.theme().secondary;
+        let secondary_foreground = cx.theme().secondary_foreground;
+        let search = Input::new(&self.search)
+            .appearance(false)
+            .bordered(false);
+        div()
+            .absolute()
+            .top(px(10.))
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .px_3()
+            .child(
+                div()
+                    .id("search-pill")
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .w(px(620.))
+                    .max_w(relative(0.94))
+                    .h(px(46.))
+                    .px_3()
+                    .rounded_full()
+                    .bg(rgba(0x16161ce6))
+                    .border_1()
+                    .border_color(rgba(0xffffff1f))
+                    .text_color(foreground)
+                    .child(div().flex_1().min_w(px(120.)).child(search))
+                    .child(
+                        div()
+                            .id("search-button")
+                            .flex_none()
+                            .px_3()
+                            .py_1()
+                            .rounded_full()
+                            .bg(primary)
+                            .text_color(primary_foreground)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let query = this.search.read(cx).value().to_string();
+                                this.submit_search(query, cx);
+                            }))
+                            .child("Search"),
+                    )
+                    .child(
+                        div()
+                            .id("settings-button")
+                            .flex_none()
+                            .px_3()
+                            .py_1()
+                            .rounded_full()
+                            .bg(secondary)
+                            .text_color(secondary_foreground)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_settings(window, cx);
+                            }))
+                            .child("Settings"),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn toast_layer(&self) -> Option<impl IntoElement> {
         let (message, at) = self.toast.as_ref()?;
         if at.elapsed() > std::time::Duration::from_secs(3) {
@@ -378,30 +497,93 @@ impl Render for AppRoot {
             .map(|settings| settings.perf_hud)
             .unwrap_or(false);
         let hud = hud_enabled.then(|| {
+            let history = Arc::clone(&self.perf.history);
+            let graph = canvas(
+                |bounds, _window, _cx| bounds,
+                move |bounds, _state, window, _cx| {
+                    let Ok(history) = history.lock() else {
+                        return;
+                    };
+                    let width = bounds.size.width.as_f32();
+                    let height = bounds.size.height.as_f32();
+                    if width <= 0.0 || height <= 0.0 {
+                        return;
+                    }
+                    // 60 fps and 30 fps reference lines on a 40 ms scale.
+                    for (ms, color) in [(16.7f32, 0x4ade8055u32), (33.3, 0xef444455)] {
+                        let y = bounds.origin.y
+                            + px(height * (1.0 - (ms / 40.0).clamp(0.0, 1.0)));
+                        window.paint_quad(fill(
+                            Bounds::new(point(bounds.origin.x, y), size(bounds.size.width, px(1.))),
+                            rgba(color),
+                        ));
+                    }
+                    let count = history.len().max(1) as f32;
+                    let bar_width = width / count;
+                    for (index, ms) in history.iter().enumerate() {
+                        let fraction = (ms / 40.0).clamp(0.0, 1.0);
+                        let bar_height = (height * fraction).max(0.5);
+                        let x = bounds.origin.x + px(index as f32 * bar_width);
+                        let y = bounds.origin.y + bounds.size.height - px(bar_height);
+                        let color = if *ms <= 16.7 {
+                            rgba(0x4ade80cc)
+                        } else if *ms <= 33.3 {
+                            rgba(0xfacc15cc)
+                        } else {
+                            rgba(0xef4444cc)
+                        };
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(x, y),
+                                size(px((bar_width - 0.5).max(0.5)), px(bar_height)),
+                            ),
+                            color,
+                        ));
+                    }
+                },
+            )
+            .size_full();
             div()
                 .absolute()
                 .top_2()
                 .right_2()
-                .px_2()
-                .py_1()
+                .w(px(210.))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_2()
                 .rounded_md()
-                .bg(gpui::rgba(0x000000b0))
-                .text_xs()
-                .text_color(gpui::rgb(0xd8f5d0))
-                .child(format!(
-                    "{:>5.1} fps · {:>5.1} ms · worst {:>5.1} ms",
-                    self.perf.fps, self.perf.avg_ms, self.perf.worst_ms
-                ))
+                .bg(gpui::rgba(0x000000c8))
+                .border_1()
+                .border_color(gpui::rgba(0xffffff1a))
+                .child(div().h(px(56.)).w_full().child(graph))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(gpui::rgb(0xd8f5d0))
+                        .child(format!(
+                            "{:>5.1} fps   avg {:>4.1} ms",
+                            self.perf.fps, self.perf.avg_ms
+                        )),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(gpui::rgb(0xa8d8b0))
+                        .child(format!(
+                            "p95 {:>4.1}   max {:>4.1} ms",
+                            self.perf.p95_ms, self.perf.max_ms
+                        )),
+                )
         });
         let insets = window.insets().effective();
         let body: AnyElement = match (&self.page, &self.detail) {
             (Page::Detail, Some(detail)) => detail.clone().into_any_element(),
             _ => self.grid.clone().into_any_element(),
         };
-        // The detail viewer is fullscreen: its own chrome replaces the search
-        // bar. On Linux CSD a slim title row keeps the window draggable and
-        // closable; the sheet/toast hosts still overlay the viewer.
-        let top_bar: Option<AnyElement> = if self.page == Page::Detail {
+        // Linux CSD keeps its slim window-chrome strip (brand/drag/controls);
+        // the search bar floats over the content instead of taking a row.
+        let chrome: Option<AnyElement> = {
             #[cfg(target_os = "linux")]
             {
                 Some(crate::titlebar::compact_bar(window, cx))
@@ -410,16 +592,16 @@ impl Render for AppRoot {
             {
                 None
             }
-        } else {
-            Some(self.top_bar(window, cx))
         };
+        let pill: Option<AnyElement> = (self.page == Page::Grid && self.bar_visible)
+            .then(|| self.search_pill(cx));
         let settings: AnyElement = self
             .settings
             .clone()
             .map(|view| view.into_any_element())
             .unwrap_or_else(|| div().into_any_element());
-        // Desktop Linux draws its own window chrome, integrated into the app
-        // bar (see `top_bar` / `compact_bar`).
+        // Desktop Linux draws its own window chrome; the content fills the rest
+        // and the search pill overlays it.
         let root = div()
             .id("app-root")
             .size_full()
@@ -448,8 +630,15 @@ impl Render for AppRoot {
                 }
             }));
         let root = root
-            .children(top_bar)
-            .child(div().flex_1().min_h(px(0.)).child(body))
+            .children(chrome)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .child(body)
+                    .children(pill),
+            )
             .child(settings)
             .children(hud)
             .children(self.toast_layer());

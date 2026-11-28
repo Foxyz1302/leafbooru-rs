@@ -95,6 +95,9 @@ pub enum GridEvent {
     VisibleRangeChanged { first: usize, last: usize },
     /// The scroll position came within the pre-fetch margin of the end.
     NearEnd,
+    /// The visible band changed and the scroll offset is now `offset`
+    /// (positive, downward). Used by hosts to hide/reveal floating chrome.
+    Scrolled { offset: f32 },
 }
 
 impl EventEmitter<GridEvent> for WaterfallGrid {}
@@ -453,6 +456,9 @@ impl WaterfallGrid {
             self.visible = first..last;
             cx.emit(GridEvent::VisibleRangeChanged { first, last });
         }
+        // The offset can change within the same band; hosts use this to reveal
+        // or hide floating chrome while scrolling.
+        cx.emit(GridEvent::Scrolled { offset });
         let remaining = self.layout.content_height - (offset + viewport_height);
         if remaining <= self.near_end_px {
             if !self.near_end_sent { self.near_end_sent = true; cx.emit(GridEvent::NearEnd); }
@@ -496,7 +502,7 @@ impl WaterfallGrid {
         }
     }
 
-    fn on_wheel(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
+    fn on_wheel(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         if !self.smooth_scroll {
             // Let the scroller apply the wheel delta directly; just refresh.
             cx.notify();
@@ -505,6 +511,7 @@ impl WaterfallGrid {
         // The built-in handler adds the delta to the negative scroll offset;
         // stop propagation so only this eased target drives the view.
         cx.stop_propagation();
+        window.prevent_default();
         let dy = match event.delta {
             ScrollDelta::Pixels(delta) => delta.y.as_f32(),
             ScrollDelta::Lines(delta) => delta.y * 24.0,
@@ -513,6 +520,9 @@ impl WaterfallGrid {
             return;
         }
         self.inertia = 0.0;
+        // Accumulate on the pending target, not the painted offset: a fast
+        // wheel spin delivers many events per frame and each must add to the
+        // destination instead of replacing the previous one.
         let base = if self.scroll_running {
             self.scroll_target
         } else {
@@ -580,9 +590,10 @@ impl WaterfallGrid {
             cx.notify();
             return false;
         }
-        // ~40 ms time constant at the 8 ms tick: frame-rate independent enough
-        // and settles in a few frames without feeling laggy.
-        let next = current + remaining * 0.22;
+        // A ~40 ms time constant at the 8 ms tick, but allow larger steps so a
+        // fast wheel spin catches up instead of feeling overwritten.
+        let step = (remaining * 0.35).clamp(-96.0, 96.0);
+        let next = current + step;
         self.scroll.set_offset(point(px(0.), px(-next.max(0.0))));
         cx.notify();
         true
@@ -807,8 +818,8 @@ impl Render for WaterfallGrid {
                 .size_full()
                 .overflow_y_scroll()
                 .track_scroll(&self.scroll)
-                .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
-                    this.on_wheel(event, cx);
+                .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                    this.on_wheel(event, window, cx);
                 }))
                 .on_mouse_down(
                     MouseButton::Left,
