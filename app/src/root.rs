@@ -388,7 +388,20 @@ impl Render for AppRoot {
         };
         // The app bar floats over the content: title, status, search, settings
         // and (on a client-decorated window) the titlebar buttons in one row.
-        let top_bar = self.top_bar(window, cx);
+        // On the detail page it follows the viewer's chrome, so hiding the
+        // chrome gives the artwork the whole window.
+        let bar_visible = match (&self.page, &self.detail) {
+            (Page::Detail, Some(detail)) => detail.read(cx).chrome_visible(),
+            _ => true,
+        };
+        if !bar_visible {
+            // Release the frost while the bar is away.
+            if let Some(previous) = self.bar_backdrop.take() {
+                let _ = window.drop_image(previous);
+            }
+            self.bar_backdrop_key = None;
+        }
+        let top_bar = bar_visible.then(|| self.top_bar(window, cx));
         // Modal layer. Deferred in the dialogs' priority band so it stays above
         // the app bar, which is deferred at the default priority.
         let settings: Option<AnyElement> = self.settings.clone().map(|view| {
@@ -445,7 +458,7 @@ impl Render for AppRoot {
             .children(hud)
             .children(self.toast_layer())
             // Deferred so no grid paint can land on the glass.
-            .child(deferred(top_bar));
+            .children(top_bar.map(deferred));
         // Invisible resize strips are the last overlay so they win hit-testing;
         // they leave the HUD/toast/controls above them untouched.
         #[cfg(target_os = "linux")]

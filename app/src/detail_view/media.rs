@@ -224,24 +224,51 @@ impl DetailView {
             }
         }
         let blurred = self.ambients.get(&post_id).cloned()?;
+        let image_size = blurred.size(0);
+        let (iw, ih) = (
+            image_size.width.0 as f32,
+            image_size.height.0 as f32,
+        );
         Some(
-            canvas(
-                |bounds, _window, _cx| bounds,
-                move |bounds, _state, window, _cx| {
-                    let _ = window.paint_image(
-                        bounds,
-                        bounds,
-                        Corners::default(),
-                        blurred.clone(),
-                        0,
-                        false,
-                    );
-                },
-            )
-            .absolute()
-            .inset_0()
-            .opacity(0.5)
-            .into_any_element(),
+            div()
+                .absolute()
+                .inset_0()
+                .child(
+                    // Cover, never stretch: a squeezed copy of the artwork reads
+                    // as a rendering mistake, a cover crop reads as ambience.
+                    canvas(
+                        |bounds, _window, _cx| bounds,
+                        move |bounds, _state, window, _cx| {
+                            let bw = bounds.size.width.as_f32();
+                            let bh = bounds.size.height.as_f32();
+                            if iw <= 0.0 || ih <= 0.0 || bw <= 0.0 || bh <= 0.0 {
+                                return;
+                            }
+                            let scale = (bw / iw).max(bh / ih);
+                            let (w, h) = (iw * scale, ih * scale);
+                            let rect = Bounds::new(
+                                point(
+                                    bounds.origin.x + px((bw - w) * 0.5),
+                                    bounds.origin.y + px((bh - h) * 0.5),
+                                ),
+                                size(px(w), px(h)),
+                            );
+                            let _ = window.paint_image(
+                                bounds.intersect(&rect),
+                                rect,
+                                Corners::default(),
+                                blurred.clone(),
+                                0,
+                                false,
+                            );
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+                // Dim it below the media: colour, not a second picture.
+                .child(div().absolute().inset_0().bg(rgba(0x07070a8c)))
+                .into_any_element(),
         )
     }
 

@@ -476,7 +476,7 @@ impl WaterfallGrid {
         if bytes.len() < (w as usize * h as usize * 4) {
             return None;
         }
-        let long = 48u32;
+        let long = 40u32;
         let (ow, oh) = if w >= h {
             (long, ((h * long) / w).max(1))
         } else {
@@ -508,8 +508,9 @@ impl WaterfallGrid {
                 out[i + 3] = (a / n) as u8;
             }
         }
-        overlay::box_blur_rgba(&mut out, ow, oh, 4);
-        overlay::box_blur_rgba(&mut out, ow, oh, 4);
+        overlay::box_blur_rgba(&mut out, ow, oh, 5);
+        overlay::box_blur_rgba(&mut out, ow, oh, 5);
+        overlay::box_blur_rgba(&mut out, ow, oh, 3);
         let buffer = image::RgbaImage::from_raw(ow, oh, out)?;
         Some(Arc::new(RenderImage::new(smallvec::SmallVec::from_vec(
             vec![image::Frame::new(buffer)],
