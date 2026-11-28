@@ -67,8 +67,6 @@ pub struct GridView {
     _subscriptions: Vec<Subscription>,
     pill_backdrop: Option<Arc<RenderImage>>,
     pill_backdrop_key: Option<(u64, i32, usize, u32)>,
-    /// Scroll offset the current backdrop strip was sampled at.
-    pill_backdrop_base: f32,
 
     status: String,
     query: String,
@@ -197,7 +195,6 @@ impl GridView {
             _subscriptions: subscriptions,
             pill_backdrop: None,
             pill_backdrop_key: None,
-            pill_backdrop_base: 0.0,
             status: String::new(),
             query,
             current_gen: 0,
@@ -569,16 +566,6 @@ impl GridView {
         }
     }
 
-    /// Key that changes when the content behind a fixed overlay changes.
-    pub fn backdrop_key(&self, cx: &App) -> (u64, i32, usize) {
-        let grid = self.grid.read(cx);
-        (
-            self.model.search_gen(),
-            (grid.scroll_offset() / 8.0).round() as i32,
-            self.model.post_count(),
-        )
-    }
-
     /// Composite the tile images behind `rect` (grid-viewport coordinates)
     /// into a small blurred RGBA strip for the floating search pill.
     pub fn sample_backdrop(
@@ -586,13 +573,14 @@ impl GridView {
         rect: Bounds<Pixels>,
         width: u32,
         height: u32,
+        blur_radius: u32,
         cx: &App,
     ) -> Option<Vec<u8>> {
         let mut out = Vec::new();
         let sampled = self
             .grid
             .read(cx)
-            .sample_backdrop(rect, width, height, &mut out);
+            .sample_backdrop(rect, width, height, blur_radius, &mut out);
         sampled.then_some(out)
     }
 

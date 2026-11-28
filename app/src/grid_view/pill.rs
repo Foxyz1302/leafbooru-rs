@@ -12,11 +12,16 @@ use super::{GridEvent, GridView};
 
 const PILL_HEIGHT: f32 = 46.0;
 const PILL_TOP: f32 = 10.0;
-/// Vertical padding sampled above/below the pill so small scroll deltas can be
-/// followed by shifting the texture instead of resampling it every frame.
-const BACKDROP_PAD: f32 = 16.0;
-const OUT_W: u32 = 256;
-const OUT_H: u32 = 32;
+/// Blurred sample size. Small on purpose: the pill is a frosted bar, so the
+/// backdrop may be coarse — and a coarse sample is cheaper to re-composite on
+/// every scrolled frame than a high-resolution one.
+const OUT_W: u32 = 128;
+const OUT_H: u32 = 20;
+/// Box-blur radius in output texels, applied twice. With 128×20 for a ~620×46
+/// bar each texel covers ~5×2.3 CSS px, so the two triangular passes smear over
+/// ~±30 px horizontally and ~±14 px vertically — a Flutter `BackdropFilter`
+/// frost rather than a slightly soft copy of the artwork.
+const BLUR_RADIUS: u32 = 3;
 
 impl GridView {
     /// Centred floating search bar with a live, content-owned frosted backdrop.
@@ -37,28 +42,32 @@ impl GridView {
 
         let scroll_offset = self.grid.read(cx).scroll_offset();
         {
-            // Composite the tile images under the pill into a padded strip.
-            // Resample only every 32 px of scroll; between samples the texture
-            // is shifted by the exact delta in the paint below, so the frost
-            // follows scrolling 1:1 instead of stepping.
+            // Composite the tile images under the pill. The rect is sampled
+            // exactly — `paint_image` crops a larger image by rounding to whole
+            // texels, which made the frost move in ~2 px steps instead of
+            // following the scroll 1:1. Re-compositing 128×16 texels per
+            // scrolled frame is cheap; the key only keeps idle frames free.
             let key = (
                 self.model.search_gen(),
-                (scroll_offset / 32.0).round() as i32,
+                (scroll_offset * 2.0).round() as i32,
                 self.model.post_count(),
                 (pill_width / 4.0) as u32,
             );
             if self.pill_backdrop_key != Some(key) {
                 self.pill_backdrop_key = Some(key);
-                self.pill_backdrop_base = scroll_offset;
+                // The canvas covers the pill's padding box (inside the border).
                 let rect = Bounds::new(
-                    point(px(pill_x), px(PILL_TOP - BACKDROP_PAD)),
-                    size(px(pill_width), px(PILL_HEIGHT + BACKDROP_PAD * 2.0)),
+                    point(px(pill_x + 1.0), px(PILL_TOP + 1.0)),
+                    size(px(pill_width - 2.0), px(PILL_HEIGHT - 2.0)),
                 );
                 let mut rgba = Vec::new();
-                let sampled = self
-                    .grid
-                    .read(cx)
-                    .sample_backdrop(rect, OUT_W, OUT_H, &mut rgba);
+                let sampled = self.grid.read(cx).sample_backdrop(
+                    rect,
+                    OUT_W,
+                    OUT_H,
+                    BLUR_RADIUS,
+                    &mut rgba,
+                );
                 let next = sampled
                     .then(|| image::RgbaImage::from_raw(OUT_W, OUT_H, rgba))
                     .flatten()
@@ -73,7 +82,6 @@ impl GridView {
                 self.pill_backdrop = next;
             }
         }
-        let backdrop_shift = scroll_offset - self.pill_backdrop_base;
 
         let search = Input::new(&self.search)
             .appearance(false)
@@ -85,25 +93,17 @@ impl GridView {
             canvas(
                 |bounds, _window, _cx| bounds,
                 move |bounds, _state, window, _cx| {
-                    // Padded strip shifted by the exact scroll delta: the top
-                    // pad sits above the pill, so shifting by `delta` samples
-                    // the content now under the pill without resampling.
-                    let image_bounds = Bounds::new(
-                        point(
-                            bounds.origin.x,
-                            bounds.origin.y - px(BACKDROP_PAD + backdrop_shift),
-                        ),
-                        size(bounds.size.width, bounds.size.height + px(BACKDROP_PAD * 2.0)),
-                    );
                     let corners = Corners {
                         top_left: radius,
                         top_right: radius,
                         bottom_right: radius,
                         bottom_left: radius,
                     };
+                    // The image is the pill rect itself, so it is drawn whole:
+                    // no sub-rect crop, no texel-rounded offset.
                     let _ = window.paint_image(
                         bounds,
-                        image_bounds,
+                        bounds,
                         corners,
                         image.clone(),
                         0,

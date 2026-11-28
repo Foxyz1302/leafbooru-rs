@@ -342,6 +342,7 @@ impl WaterfallGrid {
         rect: Bounds<Pixels>,
         width: u32,
         height: u32,
+        blur_radius: u32,
         out: &mut Vec<u8>,
     ) -> bool {
         out.clear();
@@ -440,8 +441,11 @@ impl WaterfallGrid {
             }
         }
 
-        if sampled {
-            overlay::box_blur_rgba(out, width, height, 2);
+        if sampled && blur_radius > 0 {
+            // Two box passes convolve to a triangular kernel, which reads far
+            // smoother than one box at the same radius.
+            overlay::box_blur_rgba(out, width, height, blur_radius as i32);
+            overlay::box_blur_rgba(out, width, height, blur_radius as i32);
         }
         sampled
     }
