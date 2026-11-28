@@ -39,8 +39,9 @@ const BADGE_RUN_GAP: f32 = 4.0;
 const INFO_FILL: u32 = 0x1e1e1e7b;
 /// `Colors.black.withValues(alpha: 0.45)`, the base of every tag badge.
 const BADGE_BASE_FILL: u32 = 0x00000073;
-/// `Colors.white70`.
-const INFO_TEXT_COLOR: u32 = 0xffffffb3;
+/// `Colors.white70` — slightly brighter because the frosted surface is busier
+/// than the original solid fill.
+const INFO_TEXT_COLOR: u32 = 0xffffffee;
 /// Tag colours (`getTagColor` in the Flutter app).
 const ARTIST_COLOR: u32 = 0xffb4ab;
 const COPYRIGHT_COLOR: u32 = 0x8e24aa;
@@ -138,6 +139,17 @@ fn tag_max_width(kind: TileTagKind) -> f32 {
 
 fn with_alpha(hex: u32, alpha: u8) -> Rgba {
     rgba((hex << 8) | alpha as u32)
+}
+
+/// Mix a tag colour toward white for text on the frosted surface. The raw tag
+/// colours (purple, green, amber) sit too close to the blurred thumbnail's
+/// luminance to stay readable; the tag identity is still carried by the tint.
+fn lightened_tag_rgba(hex: u32) -> Rgba {
+    let mix = |channel: u32| {
+        let value = (hex >> channel) & 0xff;
+        (value as f32 + (0xff - value) as f32 * 0.55).round() as u32
+    };
+    rgba((mix(16) << 24) | (mix(8) << 16) | (mix(0) << 8) | 0xff)
 }
 
 /// Shapes one chip label once, so scroll frames only paint the cached line.
@@ -347,10 +359,15 @@ pub(super) fn tile_overlay_data(
         .map(|badge| {
             let hex = tag_color_hex(badge.kind);
             let max_width = tag_max_width(badge.kind);
+            let text_color = if frosted {
+                lightened_tag_rgba(hex)
+            } else {
+                with_alpha(hex, 0xff)
+            };
             TileBadgePaint {
                 line: shape_tile_badge_line(
                     &badge.label,
-                    with_alpha(hex, 0xff),
+                    text_color,
                     max_width,
                     &font,
                     window,
@@ -551,27 +568,6 @@ pub(super) fn paint_tile_overlay(
             paint = paint.border_widths(px(1.0)).border_color(border);
         }
         window.paint_quad(paint);
-    }
-    // Specular top rim + opposing dark bottom rim, inside the rounded chip.
-    if frosted {
-        for chip in &chips {
-            let (x, y) = (chip.origin.x.as_f32(), chip.origin.y.as_f32());
-            let (w, h) = (chip.size.width.as_f32(), chip.size.height.as_f32());
-            if w <= 2.0 || h <= 3.0 {
-                continue;
-            }
-            window.paint_quad(fill(
-                Bounds::new(point(px(x + 1.0), px(y + 1.0)), size(px(w - 2.0), px(1.0))),
-                rgba(0xffffff5c),
-            ));
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(px(x + 1.0), px(y + h - 1.0)),
-                    size(px(w - 2.0), px(1.0)),
-                ),
-                rgba(0x00000040),
-            ));
-        }
     }
     for (line, origin, clip) in texts {
         paint_tile_line(line, origin, clip, window, cx);
