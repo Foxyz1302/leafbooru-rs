@@ -166,3 +166,23 @@ tree, below dialogs (deferred at 10) and tooltips/popups.
 - The window is an alpha surface on Linux CSD with a 12 px rounded root clip
   (gpui-fast clips the rounded padding edge, so children are shaped too).
 - Bottom gutter under the last row; tiles no longer sit flush on the window edge.
+
+### Blur quality pass (2026-11-28)
+
+"Gives up at the edges" had one shared cause: `box_blur_rgba` clamped at the
+border, so every blurred surface flattened towards one colour at its edges —
+chips, the app bar's frost and the detail's ambient fill. It now uses reflected
+indices (`reflect`), so the blur behaves as if the image continued.
+
+Sample densities were too low for the sizes they were stretched over:
+
+- bar frost: 128 texels across a 1976 px bar = 15 px blocks. Width now follows
+  the bar (`width / 4`, 96..320) and the radius follows the texel size, so the
+  apparent blur stays ~26 px.
+- tile chips: 32 px source stretched ~9x read as faceted; 48 px with 3 x radius 3
+  keeps the same strength at ~6x upscale.
+- detail ambient: 64 px source, 3 x radius 6, cover-cropped and scrimmed.
+
+And the detail page no longer draws the app bar at all: the viewer owns its top
+strip (nav left, facts + window controls right, drag strip between), because a
+full-width shell bar over artwork was mostly empty and read as out of place.

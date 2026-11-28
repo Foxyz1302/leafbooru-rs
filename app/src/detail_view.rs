@@ -419,7 +419,7 @@ impl Render for DetailView {
         }
 
         if self.chrome {
-            root = root.child(self.chrome_layer(cx));
+            root = root.child(self.chrome_layer(window, cx));
             if self.video_is_active() {
                 root = root.child(self.video_chrome_layer(view.clone(), cx));
             }

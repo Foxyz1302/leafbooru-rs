@@ -26,7 +26,7 @@ impl DetailView {
         }
     }
 
-    pub(super) fn chrome_layer(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn chrome_layer(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let (current, count) = self.nav_state();
         let mut nav = div()
             .flex()
@@ -80,10 +80,19 @@ impl DetailView {
             cx,
             |this, _, cx| this.toggle_facts(cx),
         );
+        // The viewer owns the window's top strip: navigation on the left, facts
+        // and the window controls on the right, and a drag strip between them.
+        // No full-width surface and no bar — the artwork keeps the edges.
+        let mut right = div().flex().items_center().gap_2().flex_none().child(facts);
+        if !gpui_kit::is_mobile() && crate::titlebar::is_client(window) {
+            right = right.child(crate::titlebar::window_controls(
+                window,
+                window.is_maximized(),
+            ));
+        }
         let top = div()
             .absolute()
-            // Below the floating app bar, which owns the window's top strip.
-            .top(px(crate::top_bar::BAR_SPACE))
+            .top(px(crate::top_bar::BAR_MARGIN))
             .left_0()
             .right_0()
             .occlude()
@@ -91,11 +100,15 @@ impl DetailView {
             .items_center()
             .gap_3()
             .px_3()
-            // No full-width scrim: each control carries its own surface, so the
-            // artwork is not darkened by a band across the top.
             .child(nav)
-            .child(div().flex_1())
-            .child(facts);
+            .child(crate::titlebar::drag_area(
+                cx,
+                "detail-drag",
+                true,
+                32.0,
+                div().into_any_element(),
+            ))
+            .child(right);
 
         let bottom = (!self.sheet_open && !self.video_is_active()).then(|| {
             div()

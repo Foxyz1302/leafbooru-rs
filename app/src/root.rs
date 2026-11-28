@@ -390,10 +390,9 @@ impl Render for AppRoot {
         // and (on a client-decorated window) the titlebar buttons in one row.
         // On the detail page it follows the viewer's chrome, so hiding the
         // chrome gives the artwork the whole window.
-        let bar_visible = match (&self.page, &self.detail) {
-            (Page::Detail, Some(detail)) => detail.read(cx).chrome_visible(),
-            _ => true,
-        };
+        // The detail viewer is not the app shell: it carries its own row, so a
+        // full-width bar over artwork would be chrome for chrome's sake.
+        let bar_visible = self.page != Page::Detail;
         if !bar_visible {
             // Release the frost while the bar is away.
             if let Some(previous) = self.bar_backdrop.take() {

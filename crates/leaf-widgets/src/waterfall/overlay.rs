@@ -17,9 +17,10 @@ use gpui::*;
 
 use super::{TileItem, TileTagKind};
 
-/// Longest side of the pre-blurred tile thumbnail. 32 px plus a 16x upscale is
-/// a much stronger blur than Flutter's sigma 8 while staying ~4 KB per tile.
-const BLUR_MAX_SIDE: u32 = 32;
+/// Longest side of the pre-blurred tile thumbnail. 48 px keeps the upscale to
+/// ~6x (a 32 px source made the chip fill visibly faceted), still near Flutter's
+/// sigma 8 after the blur below, at ~9 KB per tile.
+const BLUR_MAX_SIDE: u32 = 48;
 
 const TILE_OVERLAY_FONT_SIZE: f32 = 10.0;
 const TILE_OVERLAY_LINE_HEIGHT: f32 = 14.0;
@@ -217,7 +218,24 @@ fn shape_tile_badge_line(
     )
 }
 
-/// In-place separable box blur (RGBA8, edge-clamped), used on the tiny
+/// Reflected index: the blur treats the image as if it continued past its
+/// edges. Clamping (the obvious implementation) drags every border pixel
+/// towards one colour, which reads as "the blur gives up at the edges" —
+/// visible on the frosted chips, the app bar and the detail's ambient fill.
+#[inline]
+fn reflect(index: i32, length: i32) -> i32 {
+    if length <= 1 {
+        return 0;
+    }
+    let period = 2 * (length - 1);
+    let mut index = index.rem_euclid(period);
+    if index >= length {
+        index = period - index;
+    }
+    index
+}
+
+/// In-place separable box blur (RGBA8, reflected edges), used on the tiny
 /// thumbnail copy. Two passes at radius 1 are enough at 48 px; bilinear
 /// upscaling supplies the rest of the softness.
 pub(super) fn box_blur_rgba(bytes: &mut [u8], width: u32, height: u32, radius: i32) {
@@ -232,7 +250,7 @@ pub(super) fn box_blur_rgba(bytes: &mut [u8], width: u32, height: u32, radius: i
         for x in 0..w {
             let (mut r, mut g, mut b, mut a, mut n) = (0u32, 0u32, 0u32, 0u32, 0u32);
             for dx in -radius..=radius {
-                let sx = (x + dx).clamp(0, w - 1);
+                let sx = reflect(x + dx, w);
                 let i = ((y * w + sx) * 4) as usize;
                 r += bytes[i] as u32;
                 g += bytes[i + 1] as u32;
@@ -252,7 +270,7 @@ pub(super) fn box_blur_rgba(bytes: &mut [u8], width: u32, height: u32, radius: i
         for x in 0..w {
             let (mut r, mut g, mut b, mut a, mut n) = (0u32, 0u32, 0u32, 0u32, 0u32);
             for dy in -radius..=radius {
-                let sy = (y + dy).clamp(0, h - 1);
+                let sy = reflect(y + dy, h);
                 let i = ((sy * w + x) * 4) as usize;
                 r += scratch[i] as u32;
                 g += scratch[i + 1] as u32;
@@ -315,10 +333,9 @@ fn blurred_thumbnail(source: &RenderImage) -> Option<(Arc<RenderImage>, f32)> {
         }
     }
 
-    box_blur_rgba(&mut out, width, height, 2);
-    box_blur_rgba(&mut out, width, height, 2);
-    box_blur_rgba(&mut out, width, height, 2);
-    box_blur_rgba(&mut out, width, height, 2);
+    for _ in 0..3 {
+        box_blur_rgba(&mut out, width, height, 3);
+    }
 
     let mut luminance = 0.0f32;
     for pixel in out.chunks_exact(4) {

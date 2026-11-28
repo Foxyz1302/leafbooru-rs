@@ -12,12 +12,6 @@ impl DetailView {
         (current + 1, count)
     }
 
-    /// Whether the viewer's chrome is showing. The app bar follows it, so the
-    /// immersive view has no chrome at all.
-    pub(crate) fn chrome_visible(&self) -> bool {
-        self.chrome
-    }
-
     /// Toggle the facts sheet (the app bar and the bottom pill share it).
     pub(crate) fn toggle_facts(&mut self, cx: &mut Context<Self>) {
         self.sheet_open = !self.sheet_open;

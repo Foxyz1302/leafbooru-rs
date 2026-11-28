@@ -33,7 +33,6 @@ use std::cell::Cell;
 
 use gpui::*;
 
-use crate::root::AppRoot;
 
 /// True when the window uses client-side decorations (we own the chrome).
 pub fn is_client(window: &Window) -> bool {
@@ -60,8 +59,8 @@ thread_local! {
 /// the window titlebar: the brand block and the spacer before the window
 /// controls are drag handles, while the search field and buttons stay
 /// interactive.
-pub fn drag_area(
-    cx: &mut Context<AppRoot>,
+pub fn drag_area<T: 'static>(
+    cx: &mut Context<T>,
     id: &'static str,
     flex: bool,
     height: f32,

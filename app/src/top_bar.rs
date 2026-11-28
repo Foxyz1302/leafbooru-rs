@@ -29,11 +29,12 @@ pub const BAR_HEIGHT: f32 = 44.0;
 pub const BAR_MARGIN: f32 = 12.0;
 /// Vertical space the bar claims from the scroll content.
 pub const BAR_SPACE: f32 = BAR_MARGIN + BAR_HEIGHT + 8.0;
-/// Frost sample size and blur radius; coarse on purpose — see the comment in
-/// `GridView::sample_backdrop` and the pill's history in `docs/24-FROSTED-GLASS.md`.
-const OUT_W: u32 = 128;
+/// Frost sample height, in texels. The width follows the bar so a wide window
+/// does not stretch a 128-texel sample into 15 px blocks (which is what made
+/// the frost look flat at the edges).
 const OUT_H: u32 = 20;
-const BLUR_RADIUS: u32 = 2;
+/// Apparent blur, in CSS px; converted to texels for the sample width.
+const BLUR_SPAN: f32 = 26.0;
 
 impl AppRoot {
     /// The floating top bar: brand · status · search · settings · window
@@ -219,8 +220,13 @@ impl AppRoot {
             // made the bar look like an inert dark slab.
             .child(div().absolute().inset_0().rounded_full().bg(rgba(0x0a0a11_3d)))
             .child(left)
-            .child(field)
-            .child(settings);
+            .child(field);
+        if !mobile {
+            // Symmetric slack: the search lands in the optical centre instead of
+            // being pushed right by the status, which read as a gap.
+            bar = bar.child(div().flex_1());
+        }
+        bar = bar.child(settings);
         if client && !mobile {
             bar = bar
                 .child(div().flex_none().w(px(1.)).h(px(18.)).bg(rgba(0xffffff1f)))
@@ -260,12 +266,15 @@ impl AppRoot {
             point(px(bar_x + 1.0), px(BAR_MARGIN + 1.0)),
             size(px(width - 2.0), px(BAR_HEIGHT - 2.0)),
         );
+        let out_w = ((width / 4.0) as u32).clamp(96, 320);
+        let texel = (width / out_w as f32).max(1.0);
+        let radius = ((BLUR_SPAN / texel).round() as u32).clamp(2, 6);
         let sampled = self
             .grid
             .read(cx)
-            .sample_backdrop(rect, OUT_W, OUT_H, BLUR_RADIUS, cx);
+            .sample_backdrop(rect, out_w, OUT_H, radius, cx);
         let next = sampled
-            .and_then(|rgba| image::RgbaImage::from_raw(OUT_W, OUT_H, rgba))
+            .and_then(|rgba| image::RgbaImage::from_raw(out_w, OUT_H, rgba))
             .map(|buffer| {
                 Arc::new(RenderImage::new(smallvec::SmallVec::from_vec(vec![
                     image::Frame::new(buffer),
