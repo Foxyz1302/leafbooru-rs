@@ -141,11 +141,21 @@ fn window_button(
         .cursor_pointer()
         .hover(move |style| style.bg(hover_bg))
         .active(|style| style.opacity(0.8))
+        // Each glyph sits under its own id: gpui keys stateless components by
+        // *type* + parent path, and three sibling `Icon`s otherwise share one
+        // identity (which dropped the third glyph).
         .child(
-            gpui_kit::component::Icon::new(icon)
-                .w(px(14.))
-                .h(px(14.))
-                .text_color(glyph),
+            div()
+                .id(ElementId::Name(format!("{id}-glyph").into()))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    gpui_kit::component::Icon::new(icon)
+                        .w(px(14.))
+                        .h(px(14.))
+                        .text_color(glyph),
+                ),
         )
         .on_click(move |_, window, _| action(window))
         .into_any_element()

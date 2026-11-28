@@ -53,10 +53,14 @@ impl AppRoot {
             - insets.left
             - insets.right)
             .as_f32();
-        let width = (available - BAR_MARGIN * 2.0)
-            .min(BAR_MAX_WIDTH)
-            .max(240.0);
-        let bar_x = ((available - width) * 0.5).max(0.0);
+        let width = (available - BAR_MARGIN * 2.0).min(BAR_MAX_WIDTH);
+        // Below the cap the bar is edge-pinned; above it, the inset centres it.
+        let bar_x = if width >= BAR_MAX_WIDTH {
+            ((available - BAR_MAX_WIDTH) * 0.5).max(BAR_MARGIN)
+        } else {
+            BAR_MARGIN
+        };
+        let width = width.max(240.0);
 
         self.sync_bar_backdrop(bar_x, width, window, cx);
         let backdrop = self.bar_backdrop.clone();
@@ -125,7 +129,17 @@ impl AppRoot {
         } else {
             Some((width * 0.42).clamp(200.0, 460.0))
         };
-        let mut field = div().flex().items_center().min_w(px(0.)).overflow_hidden();
+        // The field is its own faint capsule inside the bar: it gives the
+        // middle of the bar an object to sit on instead of bare glass.
+        let mut field = div()
+            .flex()
+            .items_center()
+            .min_w(px(0.))
+            .overflow_hidden()
+            .h(px(32.))
+            .px_2()
+            .rounded_full()
+            .bg(rgba(0xffffff10));
         field = match field_width {
             Some(w) => field.flex_none().w(px(w)),
             None => field.flex_1(),
@@ -161,8 +175,11 @@ impl AppRoot {
             .occlude()
             .absolute()
             .top(px(BAR_MARGIN))
+            // Pinned to both edges rather than given a width: the layout engine
+            // then sizes it from the real parent width, so a stale viewport
+            // size cannot push the controls off the window.
             .left(px(bar_x))
-            .w(px(width))
+            .right(px(bar_x))
             .h(px(BAR_HEIGHT))
             .flex()
             .items_center()
@@ -175,16 +192,21 @@ impl AppRoot {
             .border_1()
             .border_color(rgba(0xffffff14))
             .shadow_lg()
-            // Base fill under the frost: a frame without a sample (and the 1 px
-            // border rim) still read as a surface rather than the raw grid.
-            .bg(rgba(0x15151bcc))
             .text_color(foreground);
+        let has_frost = self.bar_backdrop.is_some();
+        bar = if has_frost {
+            // Almost no fill: the blurred grid is the surface.
+            bar.bg(rgba(0x0a0a0f2e))
+        } else {
+            // Without a sample (detail page) the bar is its own surface.
+            bar.bg(rgba(0x15151be6))
+        };
         bar = bar.children(backdrop_canvas);
         bar = bar
             // Light tint only: the blurred grid colours should read through the
             // glass. The old full-strength tint plus a sheen gradient is what
             // made the bar look like an inert dark slab.
-            .child(div().absolute().inset_0().rounded_full().bg(rgba(0x0b0b12_66)))
+            .child(div().absolute().inset_0().rounded_full().bg(rgba(0x0b0b12_4d)))
             .child(left)
             .child(field)
             .child(settings);
