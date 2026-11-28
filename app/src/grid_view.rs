@@ -65,9 +65,6 @@ pub struct GridView {
     /// Kept for the root's contract; the widget owns the real scroll state.
     scroll: ScrollHandle,
     _subscriptions: Vec<Subscription>,
-    /// Floating search pill state.
-    bar_visible: bool,
-    last_scroll_offset: f32,
     pill_backdrop: Option<Arc<RenderImage>>,
     pill_backdrop_key: Option<(u64, i32, usize, u32)>,
 
@@ -160,6 +157,11 @@ impl GridView {
 
         let focus = cx.focus_handle();
         let mut subscriptions = Vec::new();
+        subscriptions.push(cx.observe(&grid, |_this, _grid, cx| {
+            // Re-render the grid view whenever the widget notifies so the
+            // floating pill's backdrop follows smooth scrolling per frame.
+            cx.notify();
+        }));
         subscriptions.push(cx.subscribe_in(
             &grid,
             window,
@@ -171,24 +173,9 @@ impl GridView {
                     this.request_thumb_band(*first, *last, window, cx);
                 }
                 GridWidgetEvent::NearEnd => this.request_more(cx),
-                GridWidgetEvent::Scrolled { offset } => {
-                    // Own the floating pill's visibility here: it lives inside
-                    // this view so it paints above the grid content.
-                    let near_top = *offset < 64.0;
-                    let scrolled_down = *offset > this.last_scroll_offset + 4.0;
-                    let scrolled_up = *offset < this.last_scroll_offset - 4.0;
-                    this.last_scroll_offset = *offset;
-                    let next = if near_top || scrolled_up {
-                        true
-                    } else if scrolled_down {
-                        false
-                    } else {
-                        this.bar_visible
-                    };
-                    if next != this.bar_visible {
-                        this.bar_visible = next;
-                    }
-                    // Refresh the pill's live backdrop while it scrolls.
+                GridWidgetEvent::Scrolled { .. } => {
+                    // Keep the pill's live backdrop in step with every step of
+                    // smooth scrolling (the grid notifies per animation frame).
                     cx.notify();
                 }
             },
@@ -206,8 +193,6 @@ impl GridView {
             focus,
             scroll: ScrollHandle::new(),
             _subscriptions: subscriptions,
-            bar_visible: true,
-            last_scroll_offset: 0.0,
             pill_backdrop: None,
             pill_backdrop_key: None,
             status: String::new(),

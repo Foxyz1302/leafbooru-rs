@@ -16,14 +16,6 @@ const OUT_W: u32 = 256;
 const OUT_H: u32 = 20;
 
 impl GridView {
-    /// Release the blurred pill backdrop when the pill is hidden.
-    pub(super) fn clear_pill_backdrop(&mut self, window: &mut Window) {
-        if let Some(previous) = self.pill_backdrop.take() {
-            let _ = window.drop_image(previous);
-        }
-        self.pill_backdrop_key = None;
-    }
-
     /// Centred floating search bar with a live, content-owned frosted backdrop.
     pub(super) fn search_pill(
         &mut self,
@@ -40,7 +32,7 @@ impl GridView {
         let pill_width = (body_width * 0.94).min(620.0).max(240.0);
         let pill_x = ((body_width - pill_width) * 0.5).max(0.0);
 
-        if self.bar_visible {
+        {
             // Composite the tile images under the pill into a small strip and
             // blur it. Recompute only when the generation, post count or ~8 px
             // of scroll changed.
@@ -74,9 +66,6 @@ impl GridView {
                 }
                 self.pill_backdrop = next;
             }
-        } else if let Some(previous) = self.pill_backdrop.take() {
-            let _ = window.drop_image(previous);
-            self.pill_backdrop_key = None;
         }
 
         let search = Input::new(&self.search)

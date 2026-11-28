@@ -153,26 +153,7 @@ impl Render for GridView {
             .child(right)
             .into_any_element();
 
-        let pill_visible = self.bar_visible || count == 0;
-        if !pill_visible {
-            self.clear_pill_backdrop(window);
-        }
-        let pill: Option<AnyElement> = pill_visible
-            .then(|| self.search_pill(window, cx));
-        let reveal: Option<AnyElement> = (!pill_visible).then(|| {
-            div()
-                .id("bar-reveal")
-                .absolute()
-                .top_0()
-                .left_0()
-                .right_0()
-                .h(px(6.))
-                .on_mouse_move(cx.listener(|this, _, _, cx| {
-                    this.bar_visible = true;
-                    cx.notify();
-                }))
-                .into_any_element()
-        });
+        let pill = self.search_pill(window, cx);
 
         v_flex()
             .relative()
@@ -181,7 +162,6 @@ impl Render for GridView {
             .text_color(theme.foreground)
             .child(div().flex_1().min_h(px(0.)).child(body))
             .child(footer)
-            .children(pill)
-            .children(reveal)
+            .child(pill)
     }
 }

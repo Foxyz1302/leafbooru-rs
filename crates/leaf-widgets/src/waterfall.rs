@@ -914,14 +914,32 @@ impl Render for WaterfallGrid {
             }
         }
 
-        // Shape each visible overlay once; scroll frames only paint.
+        // Shape each visible overlay once per tile width; scroll frames only
+        // paint. A relayout/resize reshapes so chips ellipsize to fit.
         let visible = self.visible.clone();
         for index in visible.clone() {
-            let Some(item) = self.items.get(index) else { continue };
-            if !self.overlays.contains_key(&item.id) {
-                let data = Arc::new(tile_overlay_data(item, self.frosted, window));
-                self.overlays.insert(item.id, data);
+            let Some(tile) = self.layout.tiles.get(index) else {
+                continue;
+            };
+            let Some(item) = self.items.get(tile.index) else {
+                continue;
+            };
+            let width = tile.width;
+            let needs = match self.overlays.get(&item.id) {
+                Some(data) => (data.tile_width - width).abs() > 1.0,
+                None => true,
+            };
+            if !needs {
+                continue;
             }
+            let id = item.id;
+            if let Some(old) = self.overlays.remove(&id) {
+                if let Some(blur) = old.blurred.clone() {
+                    let _ = window.drop_image(blur);
+                }
+            }
+            let data = Arc::new(tile_overlay_data(item, self.frosted, width, window));
+            self.overlays.insert(id, data);
         }
         let content_height = self.layout.content_height.max(0.0);
         let measured = self.measured.clone();

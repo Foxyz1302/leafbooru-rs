@@ -72,6 +72,9 @@ pub(super) struct TileOverlayData {
     pub(super) blurred: Option<Arc<RenderImage>>,
     /// Average luminance (0..1) of the blurred copy; drives the tint alpha.
     pub(super) luminance: f32,
+    /// Tile width this overlay was shaped for; a resize reshapes it so chips
+    /// ellipsize to the available width instead of being cut mid-glyph.
+    pub(super) tile_width: f32,
 }
 
 /// `_formatBytes` from Flutter: `B`, then `KB`/`MB` with one decimal, `GB`
@@ -171,14 +174,15 @@ fn shape_tile_line(
 /// Shapes a badge label, trimming with an ellipsis until the chip (label plus
 /// horizontal padding) fits in `max_width` — Flutter's `TextOverflow.ellipsis`
 /// inside a max-width `Container`.
-fn shape_tile_badge_line(
+fn shape_tile_line_fitted(
     text: &str,
     color: Rgba,
+    weight: FontWeight,
     max_width: f32,
     font: &Font,
     window: &Window,
 ) -> ShapedLine {
-    let mut line = shape_tile_line(text, color, FontWeight::SEMIBOLD, font, window);
+    let mut line = shape_tile_line(text, color, weight, font, window);
     if line.width().as_f32() + CHIP_PAD_X * 2.0 <= max_width {
         return line;
     }
@@ -187,12 +191,30 @@ fn shape_tile_badge_line(
         chars.pop();
         let mut candidate: String = chars.iter().collect();
         candidate.push('…');
-        line = shape_tile_line(&candidate, color, FontWeight::SEMIBOLD, font, window);
+        line = shape_tile_line(&candidate, color, weight, font, window);
         if line.width().as_f32() + CHIP_PAD_X * 2.0 <= max_width {
             return line;
         }
     }
     line
+}
+
+/// Badge labels use the semibold weight used by Flutter's tile badges.
+fn shape_tile_badge_line(
+    text: &str,
+    color: Rgba,
+    max_width: f32,
+    font: &Font,
+    window: &Window,
+) -> ShapedLine {
+    shape_tile_line_fitted(
+        text,
+        color,
+        FontWeight::SEMIBOLD,
+        max_width,
+        font,
+        window,
+    )
 }
 
 /// In-place separable box blur (RGBA8, edge-clamped), used on the tiny
@@ -317,27 +339,41 @@ fn blurred_thumbnail(source: &RenderImage) -> Option<(Arc<RenderImage>, f32)> {
 pub(super) fn tile_overlay_data(
     item: &TileItem,
     frosted: bool,
+    tile_width: f32,
     window: &Window,
 ) -> TileOverlayData {
     let font = window.text_style().font();
     let info_color = rgba(INFO_TEXT_COLOR);
     let body = FontWeight::default();
+    let content_width = (tile_width - EDGE * 2.0).max(0.0);
 
     let mut info = Vec::with_capacity(3);
+    let mut texts: Vec<String> = Vec::with_capacity(3);
     if let Some(file_size) = item.file_size {
-        let text = format_bytes(file_size);
-        info.push(shape_tile_line(&text, info_color, body, &font, window));
+        texts.push(format_bytes(file_size));
     }
     if let Some((width, height)) = item.pixel_size {
-        let text = human_readable_resolution(width, height);
-        info.push(shape_tile_line(&text, info_color, body, &font, window));
+        texts.push(human_readable_resolution(width, height));
     }
     if let Some(extension) = item.extension.as_ref() {
         let extension = extension.trim();
         if !extension.is_empty() {
-            let text = extension.to_uppercase();
-            info.push(shape_tile_line(&text, info_color, body, &font, window));
+            texts.push(extension.to_uppercase());
         }
+    }
+    let mut used = 0.0f32;
+    for text in texts {
+        let remaining = content_width - used;
+        if remaining <= CHIP_PAD_X * 2.0 {
+            break;
+        }
+        let line = shape_tile_line_fitted(&text, info_color, body, remaining, &font, window);
+        let natural = line.width().as_f32() + CHIP_PAD_X * 2.0;
+        if natural <= CHIP_PAD_X * 2.0 {
+            break;
+        }
+        info.push(line);
+        used += natural + INFO_GAP;
     }
 
     let duration = item.duration_ms.map(|duration| {
@@ -349,22 +385,25 @@ pub(super) fn tile_overlay_data(
             ""
         };
         let text = format!("{marker}{}", compact_duration(duration));
-        shape_tile_line(&text, info_color, body, &font, window)
+        shape_tile_line_fitted(&text, info_color, body, content_width, &font, window)
     });
 
     let badges = item
         .tags
         .iter()
         .filter(|badge| !badge.label.is_empty())
-        .map(|badge| {
+        .filter_map(|badge| {
             let hex = tag_color_hex(badge.kind);
-            let max_width = tag_max_width(badge.kind);
+            let max_width = tag_max_width(badge.kind).min(content_width);
+            if max_width < 24.0 {
+                return None;
+            }
             let text_color = if frosted {
                 lightened_tag_rgba(hex)
             } else {
                 with_alpha(hex, 0xff)
             };
-            TileBadgePaint {
+            Some(TileBadgePaint {
                 line: shape_tile_badge_line(
                     &badge.label,
                     text_color,
@@ -374,7 +413,7 @@ pub(super) fn tile_overlay_data(
                 ),
                 hex,
                 max_width,
-            }
+            })
         })
         .collect();
 
@@ -397,6 +436,7 @@ pub(super) fn tile_overlay_data(
         badges,
         blurred,
         luminance,
+        tile_width,
     }
 }
 
