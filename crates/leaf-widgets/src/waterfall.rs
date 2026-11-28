@@ -70,13 +70,18 @@ pub struct TileItem {
     pub file_size: Option<u64>,
     /// Tag badges painted bottom-left (AI / copyright / artist).
     pub tags: Vec<TileTagBadge>,
+    /// The decoded image's aspect differs from `aspect` (e.g. the API omitted
+    /// width/height and the metadata fallback is square). Render with
+    /// `ObjectFit::Contain` so the tile letterboxes instead of cropping the
+    /// subject. Set once the thumbnail is decoded; does not affect layout.
+    pub contain: bool,
 }
 
 impl TileItem {
     pub fn loading(id: u64, aspect: f32) -> Self {
         Self { id, aspect, source: None, state: TileState::Loading, video: false, animated: false,
             duration_ms: None, extension: None, score: None, rating: None, pixel_size: None,
-            file_size: None, tags: Vec::new() }
+            file_size: None, tags: Vec::new(), contain: false }
     }
 }
 
@@ -286,6 +291,13 @@ impl WaterfallGrid {
     fn store_loaded(&mut self, id: u64, arc: Arc<RenderImage>, window: &mut Window) {
         if let Some(index) = self.by_id.get(&id).copied() {
             if let Some(item) = self.items.get_mut(index) {
+                let decoded = arc.size(0);
+                let dw = decoded.width.0 as f32;
+                let dh = decoded.height.0 as f32;
+                if dw > 0.0 && dh > 0.0 && item.aspect.is_finite() && item.aspect > 0.0 {
+                    let ratio = (dw / dh) / item.aspect;
+                    item.contain = (ratio - 1.0).abs() > 0.04;
+                }
                 item.source = Some(ImageSource::Render(arc.clone()));
                 item.state = TileState::Ready;
             }
@@ -450,7 +462,11 @@ impl Render for WaterfallGrid {
                 img(source)
                     .id(("tile-image", id))
                     .size_full()
-                    .object_fit(ObjectFit::Cover)
+                    .object_fit(if item.contain {
+                        ObjectFit::Contain
+                    } else {
+                        ObjectFit::Cover
+                    })
                     .into_any_element()
             } else {
                 let label: SharedString = match item.state {

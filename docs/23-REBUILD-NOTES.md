@@ -111,6 +111,13 @@ Fixed after the first desktop test pass:
 - **Justified trailing row** stays at the target height instead of being
   pre-stretched, so appending a page cannot resize the row the user is
   looking at.
+- **Restored layout mode** is applied to the grid in `GridView::new`; before,
+  `sync_layout` only reacted to changes, so a stored "justified" looked
+  waterfall after restart until toggled twice.
+- **Aspect mismatch**: when a decoded thumbnail's aspect differs from the API
+  metadata by >4% (usually posts with missing `width`/`height`, where the
+  fallback cell is square), the tile uses `ObjectFit::Contain` and letterboxes
+  instead of cropping the subject.
 
 Known limits after this round:
 

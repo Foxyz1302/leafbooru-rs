@@ -163,6 +163,12 @@ impl GridView {
             startup_query: None,
         };
         view.current_gen = view.model.search_gen();
+        // Apply the stored layout to the widget now. `sync_layout` only reacts
+        // to *changes*, so without this a restored "justified" setting stayed
+        // waterfall until the user toggled the switch twice.
+        let startup_layout = view.layout;
+        view.grid
+            .update(cx, |grid, cx| grid.set_layout_mode(startup_layout, cx));
 
         let remembered = view.model.query();
         match choice {
