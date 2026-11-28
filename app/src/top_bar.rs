@@ -217,11 +217,12 @@ impl AppRoot {
             .text_color(foreground);
         let has_frost = self.bar_backdrop.is_some();
         bar = if has_frost {
-            // Almost no fill: the blurred grid is the surface.
-            bar.bg(rgba(0x0a0a11_8c))
+            // Opaque under the frost. The frost is inset by the border and cut by
+            // the capsule's radius, and a translucent base let the raw grid show
+            // through that rim as a bright sliver at each end.
+            bar.bg(rgb(0x0b0b12))
         } else {
-            // Without a sample (detail page) the bar is its own surface.
-            bar.bg(rgba(0x15151be6))
+            bar.bg(rgb(0x15151b))
         };
         bar = bar.children(backdrop_canvas);
         bar = bar

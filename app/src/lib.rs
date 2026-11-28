@@ -25,6 +25,9 @@ pub fn open_shell(cx: &mut App) {
     // Dark by default: the app is a media browser and the dark palette is the
     // intended look (the old shell was dark-only too).
     gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
+    // gpui-component paints (and clips) the window surface with this radius;
+    // at 0 the window is square whatever the app paints on top of it.
+    gpui_kit::component::Theme::global_mut(cx).window_radius = px(crate::top_bar::WINDOW_RADIUS);
     let model = Arc::new(AppModel::new().expect("initialise leafbooru (settings/media cache dirs)"));
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(

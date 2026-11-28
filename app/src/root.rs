@@ -456,10 +456,15 @@ impl Render for AppRoot {
             .children(self.toast_layer())
             // Deferred so no grid paint can land on the glass.
             .children(top_bar.map(deferred));
-        // Invisible resize strips are the last overlay so they win hit-testing;
-        // they leave the HUD/toast/controls above them untouched.
-        #[cfg(target_os = "linux")]
-        let root = root.child(crate::titlebar::resize_edge_zones(window));
-        root
+        // The component's window frame: shadow, rounded clip and the resize
+        // band, plus `set_client_corner_radii` so the compositor treats the
+        // corners as transparent. It passes through unchanged on server
+        // decorations.
+        gpui_kit::component::window_border()
+            // The default 20 px shadow gutter is a lot of dead edge; 12 leaves
+            // room for the shadow while keeping the app close to the window edge.
+            .shadow_size(px(12.))
+            .child(root)
+            .into_any_element()
     }
 }
