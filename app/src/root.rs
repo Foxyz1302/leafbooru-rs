@@ -131,13 +131,16 @@ impl AppRoot {
                 GridEvent::RequestSettings => this.open_settings(window, cx),
                 GridEvent::Notify(message) => this.toast(message.clone(), cx),
                 GridEvent::Scrolled { offset } => {
-                    let show = *offset <= 8.0 || *offset < this.last_scroll_offset - 2.0;
-                    let hide = *offset > this.last_scroll_offset + 2.0;
+                    // Only hide after real downward travel; a startup/layout
+                    // event near the top must never remove the search UI.
+                    let near_top = *offset < 64.0;
+                    let scrolled_down = *offset > this.last_scroll_offset + 4.0;
+                    let scrolled_up = *offset < this.last_scroll_offset - 4.0;
                     this.last_scroll_offset = *offset;
-                    let next = if hide {
-                        false
-                    } else if show {
+                    let next = if near_top || scrolled_up {
                         true
+                    } else if scrolled_down {
+                        false
                     } else {
                         this.bar_visible
                     };
@@ -145,7 +148,6 @@ impl AppRoot {
                         this.bar_visible = next;
                         cx.notify();
                     } else if next {
-                        // Keep the pill's backdrop strip in step with scrolling.
                         cx.notify();
                     }
                 }
@@ -647,7 +649,8 @@ impl Render for AppRoot {
             - (insets.left.as_f32() + insets.right.as_f32());
         let pill_width = (body_width * 0.94).min(620.0).max(240.0);
         let pill_height = 46.0;
-        let pill_visible = self.page == Page::Grid && self.bar_visible;
+        let pill_visible = self.page == Page::Grid
+            && (self.bar_visible || self.model.post_count() == 0);
         if pill_visible {
             // A content-owned backdrop: composite the tile images under the
             // pill into a small strip and blur it. Recompute only when the
@@ -686,6 +689,22 @@ impl Render for AppRoot {
         }
         let pill: Option<AnyElement> = pill_visible
             .then(|| self.search_pill(pill_width, pill_height, cx));
+        let bar_reveal: Option<AnyElement> = (!self.bar_visible
+            && self.page == Page::Grid)
+            .then(|| {
+                div()
+                    .id("bar-reveal")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(6.))
+                    .on_mouse_move(cx.listener(|this, _, _, cx| {
+                        this.bar_visible = true;
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            });
         let settings: AnyElement = self
             .settings
             .clone()
@@ -728,7 +747,8 @@ impl Render for AppRoot {
                     .flex_1()
                     .min_h(px(0.))
                     .child(body)
-                    .children(pill),
+                    .children(pill)
+                    .children(bar_reveal),
             )
             .child(settings)
             .children(hud)
