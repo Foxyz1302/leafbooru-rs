@@ -461,9 +461,9 @@ impl Render for AppRoot {
         // corners as transparent. It passes through unchanged on server
         // decorations.
         gpui_kit::component::window_border()
-            // The default 20 px shadow gutter is a lot of dead edge; 12 leaves
-            // room for the shadow while keeping the app close to the window edge.
-            .shadow_size(px(12.))
+            // No shadow gutter: the surface is the window. A gutter only shows
+            // the desktop through the shadow, which reads as a fat frame.
+            .shadow_size(px(0.))
             .child(root)
             .into_any_element()
     }
