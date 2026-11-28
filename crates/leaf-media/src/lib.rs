@@ -1,0 +1,40 @@
+//! Video playback for the leaf GPUI stack.
+//!
+//! libmpv decodes and renders in software; this crate bridges the frames into
+//! a GPUI [`DynamicTexture`] that the application paints in its scene.
+//!
+//! ```no_run
+//! use leaf_media::{VideoPlayer, VideoSource};
+//! # fn demo(window: &mut gpui::Window) -> anyhow::Result<()> {
+//! let mut player = VideoPlayer::new(
+//!     VideoSource::Path("clip.mp4".into()),
+//!     false,
+//!     80,
+//!     true,
+//! )?;
+//! // Once per application timer:
+//! if player.poll(window) {
+//!     // schedule a repaint
+//! }
+//! # Ok(()) }
+//! ```
+//!
+//! ## Platform notes
+//!
+//! * Desktop builds enable mpv-engine's `export`/`wgpu` features so the
+//!   crate's API is available, but the zero-copy DMA-BUF import path is not
+//!   reachable through GPUI's public API yet. See the `TODO(gpu-handle)` in
+//!   the crate source; the shipped path is the software upload.
+//! * Android builds mpv-engine with `default-features = false`: no
+//!   `export`/`wgpu` code is compiled. Link against an LGPL arm64
+//!   `libmpv.so` (16 KB-page aligned) packaged in `jniLibs`; see
+//!   `docs/21-MPV-ANDROID-EXPERIMENT.md`.
+
+mod player;
+mod swizzle;
+
+pub use player::{VideoPlayer, VideoSource};
+
+// The size math is internal, but keeping it exported for tests and future
+// callers (e.g. an Android surface path) costs nothing.
+pub use swizzle::{fit_render_size, rgba_to_bgra};

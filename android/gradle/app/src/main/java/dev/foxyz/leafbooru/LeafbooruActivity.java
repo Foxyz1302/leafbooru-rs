@@ -193,7 +193,18 @@ public class LeafbooruActivity extends Activity implements SurfaceHolder.Callbac
     public boolean onTouchEvent(MotionEvent event) {
         int action = event.getActionMasked();
         int index = event.getActionIndex();
-        nativeTouch(action, index, event.getX(index), event.getY(index));
+        // Pass every active pointer: the native side derives two-finger pinch
+        // samples from them, and single-pointer pans from the first one.
+        int count = event.getPointerCount();
+        int[] ids = new int[count];
+        float[] xs = new float[count];
+        float[] ys = new float[count];
+        for (int i = 0; i < count; i++) {
+            ids[i] = event.getPointerId(i);
+            xs[i] = event.getX(i);
+            ys[i] = event.getY(i);
+        }
+        nativeTouch(action, index, ids, xs, ys);
         return true;
     }
 
@@ -472,7 +483,7 @@ public class LeafbooruActivity extends Activity implements SurfaceHolder.Callbac
     private static native void nativeResumed(long hostId);
     private static native void nativePaused(long hostId);
     private static native void nativeDestroyed(long hostId);
-    private static native void nativeTouch(int action, int index, float x, float y);
+    private static native void nativeTouch(int action, int index, int[] ids, float[] xs, float[] ys);
     private static native void nativeKey(int keyCode, int action, int metaState);
     private static native void nativeConfigurationChanged(int uiMode);
     /** IME update from {@link InputProxy}; queued for the render thread. */

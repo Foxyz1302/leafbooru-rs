@@ -94,6 +94,13 @@ impl AppState {
         &self.query
     }
 
+    /// Set the query without performing a request. Search shells render the
+    /// query and page immediately, then fetch the first page on a worker; the
+    /// worker's `next_page_query` must already carry this query.
+    pub fn set_query(&mut self, query: impl Into<String>) {
+        self.query = query.into();
+    }
+
     pub fn page(&self) -> u32 {
         self.page
     }

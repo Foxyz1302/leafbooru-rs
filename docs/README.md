@@ -26,6 +26,7 @@ Start here. These files compress the full context, decisions and research so a n
 22. `20-ZOOM-RESEARCH.md` — zoom behaviour spec from leaf_widgets and gpui-ce implementation plan.
 23. `21-MPV-ANDROID-EXPERIMENT.md` — libmpv arm64 builds/licenses, render_sw probe, mpv-engine Android status, AHB plan.
 24. `22-MEMORY-AND-CACHE.md` — the tmpfs media cache that became 5.5 GiB of zram, the swap-accounting explanation, and the cache-dir/eviction fix.
+25. `23-REBUILD-NOTES.md` — the 2026-11-28 rebuild on gpui-kit/gpui-fast, module layout, deviations from `MASTER PLAN.md`, and the verification log.
 
 ## One-paragraph summary
 

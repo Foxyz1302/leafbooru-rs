@@ -1,36 +1,80 @@
 # leafbooru-rs — project facts
 
-Experimental Rust port of **leafbooru** in pursuit of better performance. **Goal: port leafbooru off Flutter and beat it on measured performance.** The UI stack is not settled before the probe: egui/eframe is the existing baseline; GPUI (gpui-kit, gpui-ce, wgpui, NSH embedding) is the main candidate family. **Starsync is not being remade and is out of scope.** The anchor is `docs/GOAL.md`; read it and `docs/README.md` first.
+Experimental Rust port of **leafbooru** in pursuit of better performance. **Goal: port leafbooru off Flutter and beat it on measured performance.**
+
+## Current architecture (2026-11-28 rebuild — read this before the legacy notes below)
+
+The workspace was rebuilt on **gpui-kit 0.11.0 + gpui-fast 0.1.19 + wgpu 30.0.1**
+(see `docs/MASTER PLAN.md` and `docs/23-REBUILD-NOTES.md`):
+
+- `core/` — `leafbooru-core` (sources, cache, settings, waterfall layout). Unchanged.
+- `crates/leaf-widgets/` — `waterfall`, `pager`, `zoomable`, `video_controls`;
+  each module is feature-gated so it can be built alone.
+- `crates/leaf-media/` — `VideoPlayer` over vendored `mpv-engine`; frames go into
+  GPUI's BGRA8 `DynamicTexture` via `Window::{create,update,paint}_dynamic_texture`.
+- `app/` — `leafbooru-app`: `model.rs` (shared state/generations), `root.rs`,
+  `grid_view.rs` (+ `grid_view/`), `detail_view.rs` (+ `detail_view/`),
+  `settings.rs` (+ `settings/`). `open_shell(cx)` is the entry point.
+- `android/` — JNI host over `vendor/gpui-mobile`; Gradle packages `libmpv.so`.
+- Retired but kept on disk for reference: `gpui/`, `desktop/`, `renderer/`,
+  `gpui-kit-probe/`, and the old `vendor/{gpui-ce,gpui_ce_mobile,gpui_ce_wgpu,wgpu-hal,wgpu-external-frame}`.
+
+Engine facts that are easy to get wrong:
+
+- **gpui-kit is configured with the `gpui-fast` feature** (workspace
+  `[workspace.dependencies]`). That is what makes `gpui` = `gpui-fast` and
+  `gpui_wgpu` = `gpui-fast-wgpu`; both pin `wgpu =30.0.1`. `gpui-pre-wgpu 0.3.14`
+  has no public external-texture path, so video would be impossible without
+  `gpui-fast`.
+- `gpui_kit::open_window` already wraps the built view in
+  `component::Root` (sheets/dialogs/notifications). Do not mount a second Root.
+- Desktop startup must use
+  `gpui_kit::application().with_assets(gpui_kit::assets::Assets)` or icons render
+  blank. `gpui_kit::init(cx)` only initialises layers.
+- Android must **not** call `gpui_kit::application()`; the JNI host calls
+  `host::start_with_assets(...)`, then `gpui_kit::init`, then
+  `leafbooru_app::open_shell`.
+- `DynamicTexture` is BGRA8 and is **not** accepted by `img()`; paint it with
+  `Window::paint_dynamic_texture`. mpv's `render_sw` emits RGBA, so `leaf-media`
+  swizzles. There is no public window GPU handle, so the DMA-BUF path is
+  `TODO(gpu-handle)`.
+- `Window::use_asset` asserts paint/prepaint; call it from render only
+  (`get_asset` is the safe one from event handlers).
+- GPU image eviction must call `Window::drop_image(arc)` before
+  `AppState::remove_asset`; `remove_asset` alone only frees the CPU cache.
+
+The legacy notes below (egui baseline, gpui-ce/wgpu 29, egui/GPUI comparison,
+Xvfb caveats) describe the retired shells unless a section says otherwise.
 
 ## Commands
 
-- Always: `CARGO_TARGET_DIR=/home/foxyz/opencode-probe-target`. Never build into `/mnt/torrents` (disk was full; ~13 GB free).
+- Always: `CARGO_TARGET_DIR=/home/foxyz/opencode-probe-target`. Never build into `/mnt/torrents` (disk was full; ~12 GB free there).
 - Cap build memory **and forbid build swap**; this is the real fix for the slowly-filling zram (a `--scope` does NOT enforce limits on this system, a transient *service* does):
-  `systemd-run --user --pipe --wait -p MemoryHigh=8G -p MemoryMax=12G -p MemorySwapMax=0 -- env CARGO_TARGET_DIR=/home/foxyz/opencode-probe-target cargo build --release -p leafbooru-gpui -j 6`
-  Gradle: `systemd-run --user --pipe --wait -p MemoryHigh=3G -p MemoryMax=5G -p MemorySwapMax=0 -- env JAVA_HOME=/usr/lib/jvm/java-21-openjdk ANDROID_HOME=/opt/android-sdk ./gradlew assembleDebug --no-daemon -Dorg.gradle.workers.max=2`
-  Verified: capped `cargo check` leaves zram unchanged (peak tracked by systemd, swap 0). Children (Gradle daemons) die with the unit, so no lingering daemons. If a build is OOM-killed inside the cap, lower `-j`/workers rather than raising the limit. Run the emulator under its own cap too and stop it when idle. One `sudo sh -c 'swapoff /dev/zram0 && swapon /dev/zram0'` reclaims pages already swapped before this rule; after the rule, builds should not add any.
+  - Desktop check: `systemd-run --user --pipe --wait -p MemoryHigh=8G -p MemoryMax=12G -p MemorySwapMax=0 -- env PATH="$HOME/.cargo/bin:$PATH" CARGO_TARGET_DIR=/home/foxyz/opencode-probe-target cargo check -p leafbooru-app`
+  - Desktop run (release only for perf/feel): `... cargo run --release -p leafbooru-app`
+  - Tests: `... cargo test -p leafbooru-core -p leaf-widgets -p leaf-media`
+  - Android library: `... env ANDROID_NDK_HOME=/opt/android-sdk/ndk/28.2.13676358 MPV_LIBRARY_DIR=/home/foxyz/.claude/jobs/f0465b75/tmp/mpv-android/lib/arm64-v8a cargo ndk --platform 26 -t arm64-v8a -o android/gradle/app/src/main/jniLibs build --release -p leafbooru-android -j 6` (`--platform 26` is required: `libnativewindow.so` exists only from API 26)
+  - Gradle: `systemd-run --user --pipe --wait -p MemoryHigh=3G -p MemoryMax=5G -p MemorySwapMax=0 -- env JAVA_HOME=/usr/lib/jvm/java-21-openjdk ANDROID_HOME=/opt/android-sdk ./gradlew assembleDebug --no-daemon -Dorg.gradle.workers.max=2` (run from `android/gradle`).
+- Verified: capped `cargo check` leaves zram unchanged (peak tracked by systemd, swap 0). Children (Gradle daemons) die with the unit, so no lingering daemons. If a build is OOM-killed inside the cap, lower `-j`/workers rather than raising the limit. One `sudo sh -c 'swapoff /dev/zram0 && swapon /dev/zram0'` reclaims pages already swapped before this rule.
 - `cargo check --workspace`
-- `cargo test -p leafbooru-core` (36 tests, offline/synthetic)
-- `cargo check -p leafbooru-renderer --features mpv,color-chain`
-- `cargo run -p leafbooru-desktop` (egui baseline/reference)
-- `cargo run -p leafbooru-gpui` (fast iteration only; debug gpui/wgpu is much slower)
-- `cargo run --release -p leafbooru-gpui` (perf/feel checks; release binary ~53 MB, fresh build ~3.5 min)
-- `cargo run -p leafbooru-gpui-kit-probe --bin input_check` (gpui-kit 0.11 headless probe)
-- Android (as of 2026-11-27): rustup is installed in user space (`~/.cargo/bin`, stable 1.100.0), `aarch64-linux-android` target and `cargo-ndk 4.1.2` are present; NDK at `/opt/android-sdk/ndk/28.2.13676358`; use `JAVA_HOME=/usr/lib/jvm/java-21-openjdk`; the phone is attached over wireless ADB (arm64-v8a, Android 16). Non-interactive shells do not inherit `~/.cargo/bin` — prefix with `export PATH="$HOME/.cargo/bin:$PATH"`. Details and the exact spike plan: `docs/13-ANDROID-SPIKE-START.md`.
-- `cargo test -p leafbooru-gpui-kit-probe` currently crashes rustc (test-harness stack overflow); do not use it as a green gate until fixed.
+- `cargo test -p leafbooru-core` (offline/synthetic).
+- Android (as of 2026-11-27): rustup is installed in user space (`~/.cargo/bin`, stable 1.100.0), `aarch64-linux-android` target and `cargo-ndk 4.1.2` are present; NDK at `/opt/android-sdk/ndk/28.2.13676358`; use `JAVA_HOME=/usr/lib/jvm/java-21-openjdk`; the phone is attached over wireless ADB (arm64-v8a, Android 16). Non-interactive shells do not inherit `~/.cargo/bin` — prefix with `export PATH="$HOME/.cargo/bin:$PATH"`. The LGPL arm64 `libmpv.so` lives at `/home/foxyz/.claude/jobs/f0465b75/tmp/mpv-android/lib/arm64-v8a/` and is already packaged in `android/gradle/app/src/main/jniLibs/arm64-v8a/`.
 
 ## Structure
 
-- `core/` — models, state, cache, fixtures, waterfall replay, HTTP parsers/tests. Strongest part.
-- `renderer/` — wgpu 30 context, texture upload, blit, mpv import/software fallback. Desktop only.
-- `desktop/` — egui/eframe 0.37 + wgpu 30 baseline/reference shell.
-- `gpui/` — gpui-ce 0.3 candidate shell (wgpu 29; text/scroll/video defects; not yet accepted).
-- `gpui-kit-probe/` — gpui-kit 0.11 feasibility probe (not integrated; candidate evaluation).
-- `android/` — host stub + README only; no Android code.
-- `docs/` — context, decisions, stack landscape, Rust plan, audit, agent handoff.
+- `core/` — models, state, cache, fixtures, waterfall layout, HTTP parsers/tests. Strongest part; UI-agnostic.
+- `crates/leaf-widgets/` — reusable GPUI widgets: `waterfall` (retained grid + GPU atlas eviction), `pager` (`PagerState`, Flutter PageView physics), `zoomable` (`ZoomState`), `video_controls` (chrome). Feature-gated modules; no dependency on `core`.
+- `crates/leaf-media/` — `VideoPlayer` (mpv-engine software render → BGRA `DynamicTexture`), `swizzle` math. Desktop compiles mpv's export/wgpu features; Android uses `default-features = false`.
+- `app/` — `leafbooru-app`: `model.rs`, `root.rs`, `grid_view.rs`, `detail_view.rs`, `settings.rs`. Thin wiring; separate retained `Entity` per screen.
+- `android/` — JNI host (`host.rs`) + Gradle app; vendors `gpui-mobile` from `vendor/gpui-mobile`.
+- `vendor/` — `mpv-engine` (tiled DMA-BUF patch) and `gpui-mobile` (ported to gpui-fast; see its `PATCHES.md`).
+- Retired shells kept for reference: `gpui/` (7090-line gpui-ce/wgpu-29 monolith), `desktop/` (egui), `renderer/`, `gpui-kit-probe/`, old `vendor/{gpui-ce,gpui_ce_mobile,gpui_ce_wgpu,wgpu-hal,wgpu-external-frame}`.
+- `docs/` — context, decisions, research, `MASTER PLAN.md`, `23-REBUILD-NOTES.md`.
 
 ## Gotchas
 
+- gpui-fast/gpui-kit specifics: `DynamicTexture` is BGRA8 and only paintable with `Window::paint_dynamic_texture`; `img()` cannot take it. `Window::use_asset` asserts paint/prepaint (use `get_asset` from handlers). Evict images with `Window::drop_image(arc)` **and** `AppState::remove_asset`, never `remove_asset` alone. `gpui_kit::open_window` already wraps `component::Root`; desktop needs `.with_assets(gpui_kit::assets::Assets)`.
+- Android host: the JNI layer must pass **all** motion-event pointers (`nativeTouch(int[], float[], float[])`); the vendored backend derives pinch from the first two and cancels the pan. `nativeInsets` now updates safe areas (IME folded into bottom). The backend asks for 120 Hz itself; `nativeRefreshRate` only logs.
 - Content: default to synthetic fixtures. The user explicitly permits real Sankaku testing with `rating:s` (safe) only. Never open, describe or screenshot adult media; do not log credentials. Keep real-media inspection to the minimum needed for the bug.
 - `leafbooru-rs` is not a git repo; initialize one before substantial work. Audit hashes are in `docs/AGENT-WORK-REVIEW.md`.
 - Xvfb is not a visual gate: `khronos-egl` panics at `lib.rs:1779`; mpv GBM export fails (`gbm_bo_create ... AR24/XR24`). Use the real display.

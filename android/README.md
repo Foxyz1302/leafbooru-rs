@@ -1,69 +1,55 @@
-# Android path (documented, deferred)
+# Android
 
-The shared `core` crate is target-agnostic and already builds for any host;
-`renderer` is wgpu-only and never imports egui. Only an Android *entry* is
-missing. This crate is the stub for that entry.
+The Android app is a plain Java `Activity` owning a `SurfaceView`; a thin JNI
+layer (`src/host.rs`) drives the vendored `gpui-mobile` backend, which runs GPUI
+on a process-lived render thread. Activity recreation re-attaches the surface
+without rebuilding the app.
 
-## Verified on this machine
+```
+android/gradle/app/src/main/java/dev/foxyz/leafbooru/LeafbooruActivity.java
+  nativeStart(hostId, activity, filesDir)     -> gpui_mobile::android::host
+  nativeSurfaceCreated/Destroyed, Resumed/Paused/Destroyed
+  nativeTouch(action, index, ids[], xs[], ys[])   (all pointers; pinch support)
+  nativeKey, nativeIme, nativeInsets, nativeRefreshRate, nativeConfigurationChanged
+android/src/host.rs                           -> leafbooru_app::open_shell
+app/src/lib.rs
+```
 
-- NDK **28.2.13676358** is installed at
-  `/opt/android-sdk/ndk/28.2.13676358` (its `clang` is present).
-- `adb devices` reports no attached device.
-- The Android Rust standard library is **not** installed:
-  `/usr/lib/rustlib/aarch64-linux-android` does not exist, and there is no
-  `rustup` binary to add it. `cargo check --target aarch64-linux-android`
-  therefore fails before reaching our code, so no Android artifact can be
-  produced or run here. The host check/test of this stub is green.
+The Java side points `LEAFBOORU_CONFIG_DIR`/`LEAFBOORU_CACHE_DIR` at app-private
+storage before the render thread starts.
 
-## What has to be installed elsewhere
+## Building
 
-1. Install `rustup`, then `rustup target add aarch64-linux-android`.
-2. Export `ANDROID_NDK_HOME=/opt/android-sdk/ndk/28.2.13676358` (or the
-   equivalent NDK on that machine).
-3. Use `cargo-ndk` or set
-   `CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER` to the NDK `clang`, with the
-   matching `CC`/`AR`, and install API 33+ platform packages.
-4. Cross-check first:
-   `cargo check -p leafbooru-android-stub --target aarch64-linux-android`.
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+export ANDROID_NDK_HOME=/opt/android-sdk/ndk/28.2.13676358
+# LGPL arm64 libmpv (media_kit v1.1.7 build); see docs/21.
+export MPV_LIBRARY_DIR=/home/foxyz/.claude/jobs/f0465b75/tmp/mpv-android/lib/arm64-v8a
 
-## Entry crate shape
+cargo ndk -t arm64-v8a -o android/gradle/app/src/main/jniLibs \
+  build --release -p leafbooru-android -j 6
 
-- eframe 0.37 has `android-native-activity` / `android-game-activity`
-  features; a thin binary crate can enable one and reuse the same
-  `eframe::App` implementation as `desktop`, with `core` state unchanged.
-  A GameActivity shell additionally needs a Java/Kotlin host, which is out
-  of scope for this slice.
-- The desktop UI code must stay in `desktop/`; only the entry crate is
-  platform-specific. `core` must never gain egui/eframe dependencies.
+cd android/gradle
+JAVA_HOME=/usr/lib/jvm/java-21-openjdk ANDROID_HOME=/opt/android-sdk \
+  ./gradlew assembleDebug --no-daemon -Dorg.gradle.workers.max=2
+```
 
-## Media path (deferred, but the seam is already in place)
+`jniLibs` is gitignored; copy `libmpv.so` into
+`android/gradle/app/src/main/jniLibs/arm64-v8a/` (already done on this machine).
+Only `arm64-v8a` is built: there is no x86_64 libmpv, so the emulator ABI is
+disabled in `build.gradle.kts`.
 
-- Desktop mpv-engine's exported frames depend on Linux DMA-BUF/GBM and are
-  not available on Android. Video is therefore deferred rather than
-  emulated.
-- An Android decoder (`MediaCodec` via a Kotlin/Java bridge, or
-  `AImageReader` with hardware usage) hands out `AHardwareBuffer`s.
-- `wgpu_external_frame::ahardware_buffer` imports them zero-copy on a
-  **Vulkan** device. Open the device with
-  `ahardware_buffer::request_device(adapter, descriptor)`: it enables
-  `DEVICE_EXTENSIONS` and `samplerYcbcrConversion`. If the renderer opens
-  its own device through `wgpu-hal`, use
-  `DeviceRequirements::new(hal_adapter)` + `add_to(...)` in the
-  `open_with_callback` hook instead.
-- Wrap frames as `HardwareBufferFrame::new(&buffer, acquire_fence)` with a
-  `HardwareBufferLease`, then
-  `HardwareBufferImporter::new(&device, &queue).import(frame)`. The result is
-  either one `Rgba8Unorm` texture or YCbCr `R8Unorm`/`Rg8Unorm` planes,
-  which can be fed through the same `renderer::FrameSource`/`BlitPipeline`
-  path as desktop frames (YCbCr colour conversion can reuse the optional
-  `color-chain` feature).
-- Still to design on Android: fence/lease lifetime tied to egui repaints,
-  surface lifecycle on activity pause/resume, and audio focus.
+## Video
 
-## Sources
+mpv decodes and renders in software on Android (`mpv-engine` is compiled with
+`default-features = false`, no export/wgpu). `leaf-media` swizzles RGBA→BGRA and
+uploads each frame into a GPUI `DynamicTexture` painted inside the scene.
+Zero-copy `AHardwareBuffer` import is not implemented: `wgpu-external-frame`
+can import AHB, but mpv-engine has no Android exporter.
 
-- docs.rs `wgpu-external-frame` 0.4.0, `ahardware_buffer` module
-  documentation and `src/ahardware_buffer/{mod,device,frame}.rs`.
-- docs.rs `eframe` 0.37.0 feature list (`android-native-activity`,
-  `android-game-activity`).
-- Local toolchain checks recorded above.
+## Verified / pending
+
+- Verified: `cargo check --target aarch64-linux-android` for the vendored backend
+  and for the full `leafbooru-android` crate (with the NDK clang env above).
+- Pending (device): APK install, 120 Hz scroll/pager numbers, pinch on glass,
+  safe-area/IME insets on the Xiaomi 2312DRA50G.

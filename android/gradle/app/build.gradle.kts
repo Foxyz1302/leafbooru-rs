@@ -14,8 +14,10 @@ android {
         versionName = "0.1.0"
 
         ndk {
-            // arm64 for devices; x86_64 for the emulator.
-            abiFilters += listOf("arm64-v8a", "x86_64")
+            // arm64 for the test device. The vendored mpv-engine links against
+            // the packaged arm64 libmpv.so; add an x86_64 libmpv build before
+            // enabling the emulator ABI again.
+            abiFilters += listOf("arm64-v8a")
         }
     }
 

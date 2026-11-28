@@ -1,0 +1,394 @@
+//! Search + thumbnail grid view. Owns the retained `WaterfallGrid`, the
+//! thumbnail worker pool, keyset auto-paging and the Sankaku guest cap.
+//!
+//! All network/disk work happens on workers; the view generation-guards every
+//! async result against `AppModel::search_gen()` and only touches the grid
+//! from a 50 ms poll tick (never from `render`).
+
+mod items;
+mod thumbs;
+mod ui;
+mod workers;
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui::*;
+use leaf_widgets::{GridEvent as GridWidgetEvent, WaterfallGrid};
+
+use leafbooru_core::models::SearchQuery;
+
+use crate::model::{AppModel, SourceChoice};
+
+use workers::{
+    friendly_more_error, spawn_thumbnail_pool, MoreJob, SearchJob, ThumbRequest, ThumbResult,
+};
+
+/// Largest tile side, matching the retired shell's waterfall layout.
+const MAX_TILE_EXTENT: f32 = 280.0;
+const SPACING: f32 = 4.0;
+const THUMB_WORKERS: usize = 4;
+const TICK_MS: u64 = 50;
+/// Extra tiles requested on each side of the visible band.
+const BAND_PREFETCH: usize = 8;
+/// How many tiles at the top to start fetching right after a search.
+const INITIAL_BAND: usize = 40;
+/// Cap on per-tick channel draining so one busy channel cannot stall a frame.
+const MAX_DRAIN: usize = 64;
+
+#[derive(Clone, Debug)]
+pub enum GridEvent {
+    /// Open the fullscreen detail viewer at this post index.
+    OpenDetail(usize),
+    /// The user asked for the settings panel.
+    RequestSettings,
+    /// A transient message for the root toast.
+    Notify(String),
+}
+
+impl EventEmitter<GridEvent> for GridView {}
+
+pub struct GridView {
+    model: Arc<AppModel>,
+    grid: Entity<WaterfallGrid>,
+    focus: FocusHandle,
+    /// Kept for the root's contract; the widget owns the real scroll state.
+    scroll: ScrollHandle,
+    _subscriptions: Vec<Subscription>,
+
+    status: String,
+    query: String,
+    current_gen: u64,
+    search_error: Option<String>,
+    searching: bool,
+
+    more_loading: bool,
+    more_error: Option<String>,
+    guest_capped: bool,
+
+    search_job: Option<SearchJob>,
+    more_job: Option<MoreJob>,
+
+    thumb_tx: Sender<ThumbRequest>,
+    thumb_rx: Receiver<ThumbResult>,
+    thumb_pending: HashSet<u64>,
+    thumb_paths: HashMap<u64, PathBuf>,
+    thumb_failed: HashSet<u64>,
+    last_thumb_error: Option<String>,
+
+    poll_task: Option<Task<()>>,
+    poll_running: bool,
+}
+
+impl GridView {
+    pub fn new(model: Arc<AppModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let grid = cx.new(|cx| WaterfallGrid::new(MAX_TILE_EXTENT, SPACING, cx));
+        let (thumb_tx, thumb_rx) = spawn_thumbnail_pool(Arc::clone(&model));
+
+        let focus = cx.focus_handle();
+        let mut subscriptions = Vec::new();
+        subscriptions.push(cx.subscribe_in(
+            &grid,
+            window,
+            |this, _grid, event: &GridWidgetEvent, _window, cx| match event {
+                GridWidgetEvent::TileClicked(index) => {
+                    cx.emit(GridEvent::OpenDetail(*index));
+                }
+                GridWidgetEvent::VisibleRangeChanged { first, last } => {
+                    this.request_thumb_band(*first, *last, cx);
+                }
+                GridWidgetEvent::NearEnd => this.request_more(cx),
+            },
+        ));
+
+        let choice = model.choice();
+        let query = model.query();
+        let mut view = Self {
+            model,
+            grid,
+            focus,
+            scroll: ScrollHandle::new(),
+            _subscriptions: subscriptions,
+            status: String::new(),
+            query,
+            current_gen: 0,
+            search_error: None,
+            searching: false,
+            more_loading: false,
+            more_error: None,
+            guest_capped: false,
+            search_job: None,
+            more_job: None,
+            thumb_tx,
+            thumb_rx,
+            thumb_pending: HashSet::new(),
+            thumb_paths: HashMap::new(),
+            thumb_failed: HashSet::new(),
+            last_thumb_error: None,
+            poll_task: None,
+            poll_running: false,
+        };
+        view.current_gen = view.model.search_gen();
+
+        match choice {
+            SourceChoice::Fixture => {
+                // Fixtures are local; seed the grid like the retired shell.
+                view.status = "synthetic fixtures · offline".to_owned();
+                let query = view.model.query();
+                view.search(query, cx);
+            }
+            _ => {
+                view.status = format!("{} selected · sign in, then search", choice.label());
+            }
+        }
+        view
+    }
+
+    // ----------------------------------------------------------------- search
+
+    pub fn search(&mut self, query: String, cx: &mut Context<Self>) {
+        let query = query.trim().to_owned();
+        let choice = self.model.choice();
+        let initial = match choice {
+            SourceChoice::Sankaku => 1,
+            _ => 0,
+        };
+        let limit = self.model.page_size();
+
+        let generation = self.model.begin_search(&query);
+        self.current_gen = generation;
+        self.query = query.clone();
+        self.searching = true;
+        self.search_error = None;
+        self.more_loading = false;
+        self.more_error = None;
+        self.guest_capped = false;
+        self.search_job = None;
+        self.more_job = None;
+        self.thumb_pending.clear();
+        self.thumb_paths.clear();
+        self.thumb_failed.clear();
+        self.last_thumb_error = None;
+        self.scroll.set_offset(point(px(0.), px(0.)));
+        self.status = format!("Searching {} for “{query}”…", choice.label());
+
+        self.grid.update(cx, |grid, cx| grid.clear(cx));
+
+        let source = self.model.source();
+        let (tx, rx) = mpsc::channel();
+        self.search_job = Some(SearchJob { rx });
+        let worker_query = query.clone();
+        std::thread::spawn(move || {
+            let q = SearchQuery::new(worker_query.clone())
+                .with_page(initial)
+                .with_limit(limit);
+            let result = source.search(&q).map_err(|err| err.to_string());
+            let _ = tx.send((generation, worker_query, result));
+        });
+
+        self.ensure_poll(cx);
+        cx.notify();
+    }
+
+    fn poll_search(&mut self, cx: &mut Context<Self>) {
+        let Some(job) = self.search_job.take() else {
+            return;
+        };
+        match job.rx.try_recv() {
+            Ok((generation, query, result)) => {
+                // A newer search owns `searching`/`status`; drop stale work.
+                if generation != self.model.search_gen() || generation != self.current_gen {
+                    return;
+                }
+                self.searching = false;
+                let source = self.model.choice().label();
+                match result {
+                    Ok(page) => {
+                        let count = page.posts.len();
+                        let page_no = page.page;
+                        if !self.model.apply_page(generation, query.clone(), page) {
+                            return;
+                        }
+                        self.sync_items(cx);
+                        self.status = if count == 0 {
+                            format!("No safe posts · {source} · “{query}”")
+                        } else {
+                            format!(
+                                "{count} posts · {source} · page {} · “{query}”",
+                                page_no + 1
+                            )
+                        };
+                        let now = self.model.post_count();
+                        if now > 0 {
+                            self.grid.update(cx, |grid, cx| grid.scroll_to_index(0, cx));
+                            let last = now.min(INITIAL_BAND).saturating_sub(1);
+                            self.request_thumb_band(0, last, cx);
+                        }
+                    }
+                    Err(err) => {
+                        let message = format!("Search failed · {source}: {err}");
+                        self.status = message.clone();
+                        self.search_error = Some(message);
+                    }
+                }
+                cx.notify();
+            }
+            Err(TryRecvError::Empty) => {
+                self.search_job = Some(job);
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.searching = false;
+                let message = "Search failed · the request worker stopped".to_owned();
+                self.status = message.clone();
+                self.search_error = Some(message);
+                cx.notify();
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ auto-paging
+
+    fn request_more(&mut self, cx: &mut Context<Self>) {
+        if self.more_loading || self.searching || self.more_error.is_some() {
+            return;
+        }
+        if self.guest_capped || self.model.at_guest_limit() {
+            let newly_capped = !self.guest_capped;
+            self.guest_capped = true;
+            if newly_capped {
+                self.status =
+                    "Guest browsing limit reached · sign in to keep browsing".to_owned();
+                cx.emit(GridEvent::Notify(
+                    "Guest limit reached · sign in to keep browsing".to_owned(),
+                ));
+                cx.notify();
+            }
+            return;
+        }
+        let Some(query) = self.model.next_page_query() else {
+            return;
+        };
+        let generation = self.model.search_gen();
+        if generation != self.current_gen {
+            return;
+        }
+        let source = self.model.source();
+        let (tx, rx) = mpsc::channel();
+        self.more_job = Some(MoreJob { rx });
+        self.more_loading = true;
+        self.status = format!(
+            "Loading more · {} · “{}”",
+            self.model.choice().label(),
+            self.query
+        );
+        std::thread::spawn(move || {
+            let result = source.search(&query).map_err(|err| err.to_string());
+            let _ = tx.send((generation, result));
+        });
+        self.ensure_poll(cx);
+        cx.notify();
+    }
+
+    fn poll_more(&mut self, cx: &mut Context<Self>) {
+        let Some(job) = self.more_job.take() else {
+            return;
+        };
+        match job.rx.try_recv() {
+            Ok((generation, result)) => {
+                if generation != self.model.search_gen() || generation != self.current_gen {
+                    return;
+                }
+                self.more_loading = false;
+                match result {
+                    Ok(page) => {
+                        self.more_error = None;
+                        let page_no = page.page;
+                        let Some(appended) = self.model.apply_more(generation, page) else {
+                            return;
+                        };
+                        self.sync_items(cx);
+                        let count = self.model.post_count();
+                        self.status = format!(
+                            "{count} posts · {} · page {} · “{}”",
+                            self.model.choice().label(),
+                            page_no + 1,
+                            self.query
+                        );
+                        if appended > 0 {
+                            let first = count.saturating_sub(appended + BAND_PREFETCH);
+                            let last = count.saturating_sub(1);
+                            self.request_thumb_band(first, last, cx);
+                        }
+                        if self.model.at_guest_limit() {
+                            self.guest_capped = true;
+                            self.status =
+                                "Guest browsing limit reached · sign in to keep browsing"
+                                    .to_owned();
+                        }
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        let message = friendly_more_error(&err);
+                        self.more_error = Some(message.clone());
+                        self.status = message;
+                        cx.notify();
+                    }
+                }
+            }
+            Err(TryRecvError::Empty) => {
+                self.more_job = Some(job);
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.more_loading = false;
+            }
+        }
+    }
+
+    // ----------------------------------------------------------- poll plumbing
+
+    /// Start the 50 ms poll loop if it is not already running. Every worker
+    /// result (search, paging, thumbnails) is delivered through this tick, so
+    /// `render` never does more than build elements.
+    fn ensure_poll(&mut self, cx: &mut Context<Self>) {
+        if self.poll_running {
+            return;
+        }
+        self.poll_running = true;
+        self.poll_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(TICK_MS))
+                    .await;
+                let keep = this
+                    .update_in(cx, |this, window, cx| this.tick(window, cx))
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+            let _ = this.update(cx, |this, _cx| this.poll_running = false);
+        }));
+    }
+
+    fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.poll_search(cx);
+        self.poll_more(cx);
+        self.poll_thumbs(window, cx);
+        self.search_job.is_some() || self.more_job.is_some() || !self.thumb_pending.is_empty()
+    }
+
+    // ------------------------------------------------------------- contract
+
+    pub fn scroll_handle(&self) -> ScrollHandle {
+        self.scroll.clone()
+    }
+
+    /// Root passes its own `Context<AppRoot>` here; `&App` accepts both that
+    /// (via `Deref`) and the literal `Context<GridView>`.
+    pub fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}

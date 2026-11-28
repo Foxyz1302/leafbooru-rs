@@ -1,5 +1,5 @@
-//! JNI glue between `LeafbooruActivity.java` and
-//! `gpui_ce_mobile::android::host`.
+//! JNI glue between `LeafbooruActivity.java` and the vendored
+//! `gpui_mobile::android::host` backend.
 //!
 //! The Java side calls these from the UI thread; `host` queues everything for
 //! the render thread. `set_activity` must run before `start`.
@@ -7,11 +7,11 @@
 //! jni 0.22 native methods take `EnvUnowned` and upgrade it with `with_env`;
 //! the JVM has already attached the calling thread.
 
-use gpui::{App, AppContext};
+use gpui::App;
 use gpui_mobile::android::{host, init_logger, jni as platform_jni};
 use jni::{
     EnvUnowned, Outcome,
-    objects::{JClass, JObject, JString},
+    objects::{JClass, JFloatArray, JIntArray, JObject, JString},
     sys::{jfloat, jint, jlong},
 };
 
@@ -42,9 +42,7 @@ pub extern "system" fn Java_dev_foxyz_leafbooru_LeafbooruActivity_nativeStart<'c
             .and_then(|value| value.l())
         {
             Ok(context) => {
-                if let Err(err) =
-                    rustls_platform_verifier::android::init_with_env(env, context)
-                {
+                if let Err(err) = rustls_platform_verifier::android::init_with_env(env, context) {
                     log::error!("rustls platform verifier init failed: {err}");
                 }
             }
@@ -78,26 +76,16 @@ pub extern "system" fn Java_dev_foxyz_leafbooru_LeafbooruActivity_nativeStart<'c
         Outcome::Panic(_) => log::error!("nativeStart panicked"),
     }
 
-    host::start(|_app: &mut App| {
-        host::on_open_window(|_host, app: &mut App| {
-            let options = gpui::WindowOptions {
-                titlebar: None,
-                ..Default::default()
-            };
-            if let Err(err) =
-                app.open_window(options, |_window, cx| leafbooru_gpui::open_shell(cx))
-            {
-                log::error!("open_window failed: {err:#}");
-            }
+    host::start_with_assets(gpui_kit::assets::Assets, |app: &mut App| {
+        // gpui-kit layers first: component Root hosts sheets/dialogs/toasts.
+        gpui_kit::init(app);
+        // Text inputs use the platform's selection handles and edit menu.
+        gpui_kit::component::input::set_native_touch_selection(true, app);
 
-            // docs/16 E2: set this to true (and rebuild) to clear the
-            // swapchain to a solid colour every frame instead of drawing the
-            // scene, which measures the full-size present/GPU floor.
-            const SKIP_SCENE_FOR_PRESENT_FLOOR: bool = false;
-            if SKIP_SCENE_FOR_PRESENT_FLOOR {
-                gpui_ce_wgpu::set_skip_scene(true);
-                log::info!("present-floor measurement: scene drawing disabled");
-            }
+        host::on_open_window(|_host, app: &mut App| {
+            // `open_shell` opens the window itself; `gpui_kit::open_window`
+            // mounts the component Root around the app view.
+            leafbooru_app::open_shell(app);
         });
     });
 }
@@ -156,18 +144,47 @@ pub extern "system" fn Java_dev_foxyz_leafbooru_LeafbooruActivity_nativeDestroye
     host::host_destroyed(host_id as u64);
 }
 
-/// Single-pointer touch. `action` is `MotionEvent.getActionMasked()`.
+/// Touch input. `action` is `MotionEvent.getActionMasked()`, `index` is
+/// `getActionIndex()`, and the arrays list every pointer in index order
+/// (`getPointerId(i)`, `getX(i)`, `getY(i)`) so two-finger pinches reach the
+/// backend intact.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_foxyz_leafbooru_LeafbooruActivity_nativeTouch<'caller>(
-    _env: EnvUnowned<'caller>,
+    mut unowned_env: EnvUnowned<'caller>,
     _class: JClass<'caller>,
     action: jint,
     index: jint,
-    x: jfloat,
-    y: jfloat,
+    ids: JIntArray<'caller>,
+    xs: JFloatArray<'caller>,
+    ys: JFloatArray<'caller>,
 ) {
-    let pointers = [host::Pointer { id: 0, x, y }];
-    host::motion_event(action as u32, index.max(0) as usize, &pointers);
+    let pointers = unowned_env.with_env(|env| -> jni::errors::Result<Vec<host::Pointer>> {
+        let count = ids.len(env)?;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut id_buf = vec![0i32; count];
+        let mut x_buf = vec![0f32; count];
+        let mut y_buf = vec![0f32; count];
+        ids.get_region(env, 0, &mut id_buf)?;
+        xs.get_region(env, 0, &mut x_buf)?;
+        ys.get_region(env, 0, &mut y_buf)?;
+        Ok((0..count)
+            .map(|i| host::Pointer {
+                id: id_buf[i],
+                x: x_buf[i],
+                y: y_buf[i],
+            })
+            .collect())
+    });
+    match pointers.into_outcome() {
+        Outcome::Ok(pointers) if !pointers.is_empty() => {
+            host::motion_event(action as u32, index.max(0) as usize, &pointers);
+        }
+        Outcome::Ok(_) => {}
+        Outcome::Err(err) => log::error!("nativeTouch JNI error: {err}"),
+        Outcome::Panic(_) => log::error!("nativeTouch panicked"),
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -178,20 +195,16 @@ pub extern "system" fn Java_dev_foxyz_leafbooru_LeafbooruActivity_nativeKey<'cal
     action: jint,
     meta_state: jint,
 ) {
-    log::info!("nativeKey code={key_code} action={action}");
     host::key(key_code, action, meta_state);
 }
 
 /// IME update from `LeafbooruActivity.InputProxy`, called on the Java UI thread.
 ///
 /// The event is queued for the render thread; nothing touches GPUI here. `kind`
-/// follows `gpui_ce_mobile`'s contract: 0 composing, 1 commit, 2
-/// delete-surrounding, 3 delete-in-code-points, 4 done/dismiss, 5 back/close,
-/// 6 selection. `start`/`end` are UTF-16 offsets, except for kinds 2/3 where
-/// they are the before/after deletion counts.
-///
-/// The Java declaration has no generation argument; host-level IME events are
-/// generation 0 (the crate's `host::ime_event`).
+/// follows the backend's contract: 0 composing, 1 commit, 2 delete-surrounding,
+/// 3 delete-in-code-points, 4 done/dismiss, 5 back/close, 6 selection.
+/// `start`/`end` are UTF-16 offsets, except for kinds 2/3 where they are the
+/// before/after deletion counts.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_foxyz_leafbooru_LeafbooruActivity_nativeIme<'caller>(
     _env: EnvUnowned<'caller>,
@@ -217,15 +230,20 @@ pub extern "system" fn Java_dev_foxyz_leafbooru_LeafbooruActivity_nativeIme<'cal
 }
 
 /// Panel refresh rate reported from Java before the render thread starts.
+///
+/// The vendored backend requests the peak refresh rate itself through
+/// `ANativeWindow_setFrameRate`; this entry point is kept for the Java host
+/// contract and only records the value.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_foxyz_leafbooru_LeafbooruActivity_nativeRefreshRate<'caller>(
     _env: EnvUnowned<'caller>,
     _class: JClass<'caller>,
     hz: jfloat,
 ) {
-    gpui_mobile::set_refresh_rate(hz);
+    log::info!("display refresh rate reported: {hz} Hz");
 }
 
+/// Safe-area insets reported from Java (physical pixels).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_foxyz_leafbooru_LeafbooruActivity_nativeInsets<'caller>(
     _env: EnvUnowned<'caller>,
@@ -246,7 +264,7 @@ pub extern "system" fn Java_dev_foxyz_leafbooru_LeafbooruActivity_nativeInsets<'
         bottom: ime_bottom.max(0) as f32,
         ..Default::default()
     };
-    gpui_mobile::android::host::update_insets(safe, ime);
+    host::update_insets(safe, ime);
 }
 
 #[unsafe(no_mangle)]

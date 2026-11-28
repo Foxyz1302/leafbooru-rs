@@ -1,20 +1,23 @@
 [workspace]
 resolver = "2"
-members = ["core", "renderer", "desktop", "android", "gpui", "gpui-kit-probe"]
-# Vendored, patched dependencies. They are path dependencies, not members.
-# - mpv-engine: tiled DMA-BUF export for NVIDIA (see vendor/mpv-engine/PATCHES.md)
-# - wgpu-hal: backports VK_EXT_image_drm_format_modifier from wgpu-hal 30
-exclude = ["vendor/mpv-engine", "vendor/wgpu-hal", "vendor/wgpu-external-frame", "vendor/gpui_ce_mobile", "vendor/gpui_ce_wgpu", "vendor/gpui-ce"]
-
-[patch.crates-io]
-wgpu-hal = { path = "vendor/wgpu-hal" }
-wgpu-external-frame = { path = "vendor/wgpu-external-frame" }
-# Host-reported refresh rate + refresh-interval pacing (docs/14).
-gpui_ce_mobile = { path = "vendor/gpui_ce_mobile" }
-# Disable 4x MSAA for path edges on Android (fill-rate experiment).
-gpui_ce_wgpu = { path = "vendor/gpui_ce_wgpu" }
-# Texture SurfaceSource variant enabled for Android (software video).
-gpui-ce = { path = "vendor/gpui-ce" }
+members = ["core", "crates/leaf-widgets", "crates/leaf-media", "app", "android"]
+# Retired from the workspace (kept on disk for reference until the rebuild is
+# verified): the old gpui-ce/wgpu-29 shell, the egui baseline, the wgpu-29
+# renderer, the gpui-kit probe, and the old Android host.
+exclude = [
+    "desktop",
+    "renderer",
+    "gpui",
+    "gpui-kit-probe",
+    "android",
+    "vendor/gpui-ce",
+    "vendor/gpui_ce_mobile",
+    "vendor/gpui_ce_wgpu",
+    "vendor/wgpu-hal",
+    "vendor/wgpu-external-frame",
+    "vendor/mpv-engine",
+    "vendor/gpui-mobile",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -26,13 +29,14 @@ publish = false
 [workspace.dependencies]
 anyhow = "1"
 thiserror = "2"
-image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif", "avif", "avif-native"] }
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "query", "rustls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-wgpu = "=30.0.1"
-pollster = "0.4"
-egui = "0.37.0"
-eframe = "0.37.0"
-mpv-engine = { path = "vendor/mpv-engine", version = "0.2.1", features = ["export", "wgpu"] }
-mpv-wgpu = "0.1.0"
+log = "0.4"
+
+# GPUI stack. `gpui-kit` is the application-facing facade; the `gpui-fast`
+# feature selects gpui-fast 0.1.19 over gpui-pre so the renderer exposes
+# DynamicTexture (video) and the fast layout/renderer path. Both crates are
+# the same GPUI engine, so the types unify.
+gpui = { package = "gpui-fast", version = "0.1.19" }
+gpui-kit = { version = "0.11.0", features = ["gpui-fast"] }

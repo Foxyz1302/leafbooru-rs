@@ -1,0 +1,22 @@
+[package]
+name = "leaf-media"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+gpui.workspace = true
+log.workspace = true
+anyhow.workspace = true
+
+# Desktop: the export/wgpu backends are compiled so the seam is available for
+# a future zero-copy import; see the TODO(gpu-handle) in src/player.rs. The
+# shipped path is `render_sw` on every platform.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+mpv-engine = { path = "../../vendor/mpv-engine", features = ["export", "wgpu"] }
+
+# Android: no export/wgpu code (desktop-only per mpv-engine's build.rs).
+[target.'cfg(target_os = "android")'.dependencies]
+mpv-engine = { path = "../../vendor/mpv-engine", default-features = false }

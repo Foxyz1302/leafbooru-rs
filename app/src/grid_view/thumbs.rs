@@ -1,0 +1,104 @@
+//! Visible-band thumbnail scheduling and result polling.
+
+use std::sync::mpsc::TryRecvError;
+
+use gpui::*;
+use leaf_widgets::TileState;
+
+use super::workers::ThumbRequest;
+use super::{GridView, BAND_PREFETCH, MAX_DRAIN};
+
+impl GridView {
+    /// Ask the worker pool for thumbnails covering the visible band.
+    pub(super) fn request_thumb_band(&mut self, first: usize, last: usize, cx: &mut Context<Self>) {
+        if first > last {
+            return;
+        }
+        let count = self.model.post_count();
+        if count == 0 {
+            return;
+        }
+        let first = first.saturating_sub(BAND_PREFETCH);
+        let last = last.saturating_add(BAND_PREFETCH).min(count - 1);
+        let mut needed = Vec::new();
+        for index in first..=last {
+            let Some(post) = self.model.post_at(index) else {
+                continue;
+            };
+            let id = post.id;
+            if self.thumb_paths.contains_key(&id)
+                || self.thumb_pending.contains(&id)
+                || self.thumb_failed.contains(&id)
+            {
+                continue;
+            }
+            // Posts without any media URL are marked NoPreview in sync_items.
+            if !post.has_media_urls() {
+                continue;
+            }
+            self.thumb_pending.insert(id);
+            needed.push((id, post.is_video()));
+        }
+        if needed.is_empty() {
+            return;
+        }
+        let generation = self.current_gen;
+        for (id, is_video) in needed {
+            let _ = self
+                .thumb_tx
+                .send(ThumbRequest { generation, id, is_video });
+        }
+        self.ensure_poll(cx);
+    }
+
+    pub(super) fn poll_thumbs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let generation = self.current_gen;
+        let current_gen = self.model.search_gen();
+        let mut changed = false;
+        for _ in 0..MAX_DRAIN {
+            match self.thumb_rx.try_recv() {
+                Ok(result) => {
+                    if result.generation != generation || result.generation != current_gen {
+                        continue;
+                    }
+                    self.thumb_pending.remove(&result.id);
+                    match result.path {
+                        Ok(path) => {
+                            self.thumb_paths.insert(result.id, path.clone());
+                            self.grid.update(cx, |grid, cx| {
+                                grid.set_item_image(result.id, &path, window, cx)
+                            });
+                        }
+                        Err(err) => {
+                            self.thumb_failed.insert(result.id);
+                            self.grid.update(cx, |grid, cx| {
+                                grid.update_item(
+                                    result.id,
+                                    |item| item.state = TileState::Failed,
+                                    cx,
+                                )
+                            });
+                            if self.last_thumb_error.as_deref() != Some(err.as_str()) {
+                                self.last_thumb_error = Some(err.clone());
+                                cx.emit(super::GridEvent::Notify(format!(
+                                    "Thumbnail failed: {err}"
+                                )));
+                            }
+                        }
+                    }
+                    changed = true;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    // Workers are gone (panicked or the view is dropping); stop
+                    // the poll loop from spinning on a permanently empty queue.
+                    self.thumb_pending.clear();
+                    break;
+                }
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+}

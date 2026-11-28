@@ -1,0 +1,460 @@
+//! Retained waterfall grid.
+//!
+//! Layout is a private copy of `core::layout::waterfall_layout`. Rendering
+//! builds only the prefetched visible band; overlay chips are pre-shaped once
+//! per tile and painted with a canvas, so scroll frames do no text layout.
+
+use std::cell::Cell;
+use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
+use std::rc::Rc;
+use std::sync::Arc;
+use gpui::*;
+
+mod overlay;
+use overlay::{paint_tile_overlay, tile_overlay_data, TileOverlayData};
+
+/// How a tile's media is currently doing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TileState {
+    /// Nothing requested yet (or evicted and due to be re-requested).
+    Loading,
+    /// A thumbnail is decoded and `TileItem::source` is `Some`.
+    Ready,
+    /// The source reported a failure; show a retry-able error label.
+    Failed,
+    /// The post has no preview URL at all.
+    NoPreview,
+}
+
+/// One tile's display model, supplied by the app.
+#[derive(Clone)]
+pub struct TileItem {
+    /// Stable app-side identifier (leafbooru uses `Post::id`).
+    pub id: u64,
+    /// width / height of the media; invalid values are treated as 1.0.
+    pub aspect: f32,
+    /// Decoded source once ready; `None` while loading or failed.
+    pub source: Option<ImageSource>,
+    pub state: TileState,
+    pub video: bool,
+    pub animated: bool,
+    pub duration_ms: Option<u64>,
+    /// Upper-case extension shown in the file-type chip (e.g. `WEBP`).
+    pub extension: Option<SharedString>,
+    pub score: Option<i64>,
+    /// `S` / `Q` / `E` rating chip, if the source reports one.
+    pub rating: Option<SharedString>,
+    pub pixel_size: Option<(u32, u32)>,
+}
+
+impl TileItem {
+    pub fn loading(id: u64, aspect: f32) -> Self {
+        Self { id, aspect, source: None, state: TileState::Loading, video: false, animated: false,
+            duration_ms: None, extension: None, score: None, rating: None, pixel_size: None }
+    }
+}
+
+/// Events emitted by the grid.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GridEvent {
+    /// A tile was clicked/tapped. The index is into the item list.
+    TileClicked(usize),
+    /// The visible band (including prefetch) changed. `last` is exclusive.
+    VisibleRangeChanged { first: usize, last: usize },
+    /// The scroll position came within the pre-fetch margin of the end.
+    NearEnd,
+}
+
+impl EventEmitter<GridEvent> for WaterfallGrid {}
+
+#[derive(Clone, Copy)]
+struct TileLayout { index: usize, column: usize, y: f32, height: f32 }
+
+struct Layout {
+    /// Asserted by the layout tests; placement only needs `tile_width`.
+    #[allow(dead_code)]
+    columns: usize,
+    tile_width: f32,
+    tiles: Vec<TileLayout>,
+    content_height: f32,
+}
+
+impl Layout {
+    fn empty() -> Self { Self { columns: 1, tile_width: 0.0, tiles: Vec::new(), content_height: 0.0 } }
+}
+
+/// First row left-to-right, then the shortest column, lowest index on ties.
+/// Only `spacing` separates tiles; no other vertical or horizontal gaps.
+fn waterfall_layout(aspects: &[f32], cross_axis_extent: f32, max_tile_extent: f32, spacing: f32) -> Layout {
+    let extent = cross_axis_extent.max(0.0);
+    let max_tile = if max_tile_extent.is_finite() && max_tile_extent > 0.0 { max_tile_extent } else { 1.0 };
+    let columns = ((extent / (max_tile + spacing)).ceil() as usize).max(1);
+    let tile_width = (extent - spacing * (columns as f32 - 1.0)).max(0.0) / columns as f32;
+    let mut trailing = vec![0.0f32; columns];
+    let mut tiles = Vec::with_capacity(aspects.len());
+    for (index, &aspect) in aspects.iter().enumerate() {
+        let aspect = if aspect.is_finite() && aspect > 0.0 { aspect } else { 1.0 };
+        let (column, y) = if index < columns {
+            (index, 0.0)
+        } else {
+            let mut best = 0;
+            for c in 1..columns {
+                if trailing[c] < trailing[best] - 0.001 { best = c; }
+            }
+            (best, trailing[best] + spacing)
+        };
+        let height = tile_width / aspect;
+        trailing[column] = y + height;
+        tiles.push(TileLayout { index, column, y, height });
+    }
+    Layout { columns, tile_width, tiles, content_height: trailing.iter().copied().fold(0.0f32, f32::max) }
+}
+
+pub struct WaterfallGrid {
+    items: Vec<TileItem>,
+    by_id: HashMap<u64, usize>,
+    layout: Layout,
+    scroll: ScrollHandle,
+    viewport: Size<Pixels>,
+    content_width: f32,
+    visible: Range<usize>,
+    last_offset: f32,
+    layout_dirty: bool,
+    band_dirty: bool,
+    near_end_sent: bool,
+    max_tile_extent: f32,
+    spacing: f32,
+    prefetch_px: f32,
+    near_end_px: f32,
+    /// Scroller size measured during prepaint, consumed by the next render.
+    measured: Rc<Cell<(f32, f32)>>,
+    loaded: HashMap<u64, Arc<RenderImage>>,
+    lru: VecDeque<u64>,
+    image_limit: usize,
+    pending_images: HashMap<u64, Resource>,
+    overlays: HashMap<u64, Arc<TileOverlayData>>,
+}
+
+impl WaterfallGrid {
+    pub fn new(max_tile_extent: f32, spacing: f32, cx: &mut Context<Self>) -> Self {
+        let _ = cx;
+        Self { items: Vec::new(), by_id: HashMap::new(), layout: Layout::empty(), scroll: ScrollHandle::new(),
+            viewport: size(px(0.), px(0.)), content_width: 0.0, visible: 0..0, last_offset: 0.0,
+            layout_dirty: false, band_dirty: false, near_end_sent: false, max_tile_extent, spacing,
+            prefetch_px: 200.0, near_end_px: 800.0, measured: Rc::new(Cell::new((0.0, 0.0))),
+            loaded: HashMap::new(), lru: VecDeque::new(), image_limit: 80,
+            pending_images: HashMap::new(), overlays: HashMap::new() }
+    }
+
+    /// Replace the whole item list (new search/page). Recomputes layout and
+    /// clears the visible band.
+    pub fn set_items(&mut self, items: Vec<TileItem>, cx: &mut Context<Self>) {
+        self.items = items;
+        self.by_id = self.items.iter().enumerate().map(|(i, item)| (item.id, i)).collect();
+        for resource in self.pending_images.values() {
+            cx.remove_asset::<ImgResourceLoader>(resource);
+        }
+        self.overlays.clear();
+        self.pending_images.clear();
+        self.layout = Layout::empty();
+        self.layout_dirty = true;
+        self.band_dirty = true;
+        self.visible = 0..0;
+        self.last_offset = 0.0;
+        self.near_end_sent = false;
+        self.scroll.set_offset(point(px(0.), px(0.)));
+        cx.notify();
+    }
+
+    /// Remove everything (source switch, new search).
+    pub fn clear(&mut self, cx: &mut Context<Self>) { self.set_items(Vec::new(), cx); }
+    pub fn item_count(&self) -> usize { self.items.len() }
+    pub fn items(&self) -> &[TileItem] { &self.items }
+    pub fn scroll_offset(&self) -> f32 { (-self.scroll.offset().y.as_f32()).max(0.0) }
+    pub fn viewport_height(&self) -> f32 { f32::from(self.viewport.height) }
+    pub fn content_height(&self) -> f32 { self.layout.content_height }
+    pub fn visible_range(&self) -> Range<usize> { self.visible.clone() }
+
+    /// Patch a tile's non-image fields (state, score, duration, …) by id.
+    pub fn update_item(&mut self, id: u64, f: impl FnOnce(&mut TileItem), cx: &mut Context<Self>) {
+        let Some(&index) = self.by_id.get(&id) else { return };
+        let before = self.items[index].aspect;
+        f(&mut self.items[index]);
+        self.overlays.remove(&id);
+        if self.items[index].aspect != before { self.layout_dirty = true; self.band_dirty = true; }
+        cx.notify();
+    }
+
+    /// Attach a decoded thumbnail by path. Loads the `Arc<RenderImage>` through
+    /// the window, so eviction can call `Window::drop_image` later.
+    pub fn set_item_image(&mut self, id: u64, path: &std::path::Path, window: &mut Window, cx: &mut Context<Self>) {
+        let ImageSource::Resource(resource) = ImageSource::from(path) else { return };
+        self.pending_images.remove(&id);
+        // `use_asset` asserts a paint/prepaint frame and subscribes
+        // `current_view`; this is callable from event handlers, so start the
+        // load without a subscription. `retry_pending` re-checks it in render.
+        match window.get_asset::<ImgResourceLoader>(&resource, cx) {
+            Some(Ok(arc)) => {
+                // The stored `Render(Arc)` keeps the pixels alive; drop the
+                // path-keyed cache entry so it holds no second copy.
+                cx.remove_asset::<ImgResourceLoader>(&resource);
+                self.store_loaded(id, arc, window);
+                self.enforce_image_limit(window);
+                cx.notify();
+            }
+            Some(Err(_)) => {
+                cx.remove_asset::<ImgResourceLoader>(&resource);
+                self.set_failed(id);
+                cx.notify();
+            }
+            None => {
+                // Still decoding: `retry_pending` picks it up from render,
+                // where it also subscribes the grid to the completion notify.
+                self.pending_images.insert(id, resource);
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn scroll_to_index(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(tile) = self.layout.tiles.get(index) else { return };
+        let y = tile.y.max(0.0);
+        self.scroll.set_offset(point(px(0.), px(-y)));
+        self.last_offset = y;
+        self.band_dirty = true;
+        cx.notify();
+    }
+
+    fn store_loaded(&mut self, id: u64, arc: Arc<RenderImage>, window: &mut Window) {
+        if let Some(index) = self.by_id.get(&id).copied() {
+            if let Some(item) = self.items.get_mut(index) {
+                item.source = Some(ImageSource::Render(arc.clone()));
+                item.state = TileState::Ready;
+            }
+        }
+        if let Some(position) = self.lru.iter().position(|&entry| entry == id) { self.lru.remove(position); }
+        self.lru.push_back(id);
+        if let Some(previous) = self.loaded.insert(id, arc.clone()) {
+            // A re-request of the same id replaces the old atlas image.
+            if !Arc::ptr_eq(&previous, &arc) { let _ = window.drop_image(previous); }
+        }
+        self.band_dirty = true;
+    }
+
+    fn set_failed(&mut self, id: u64) {
+        if let Some(index) = self.by_id.get(&id).copied() {
+            if let Some(item) = self.items.get_mut(index) { item.source = None; item.state = TileState::Failed; }
+        }
+        self.band_dirty = true;
+    }
+
+    /// LRU-bounded GPU atlas: evicted tiles go back to `Loading` so the app can
+    /// re-request them. Only call with a `Window`, so the atlas is freed.
+    fn enforce_image_limit(&mut self, window: &mut Window) {
+        while self.loaded.len() > self.image_limit {
+            let Some(id) = self.lru.pop_front() else { break };
+            if let Some(arc) = self.loaded.remove(&id) {
+                if let Some(index) = self.by_id.get(&id).copied() {
+                    if let Some(item) = self.items.get_mut(index) { item.source = None; item.state = TileState::Loading; }
+                }
+                let _ = window.drop_image(arc);
+            }
+        }
+    }
+
+    fn retry_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_images.is_empty() { return; }
+        for index in self.visible.clone() {
+            let Some(id) = self.items.get(index).map(|item| item.id) else { continue };
+            let Some(resource) = self.pending_images.get(&id).cloned() else { continue };
+            match window.use_asset::<ImgResourceLoader>(&resource, cx) {
+                Some(Ok(arc)) => {
+                    self.pending_images.remove(&id);
+                    cx.remove_asset::<ImgResourceLoader>(&resource);
+                    self.store_loaded(id, arc, window);
+                }
+                Some(Err(_)) => {
+                    self.pending_images.remove(&id);
+                    cx.remove_asset::<ImgResourceLoader>(&resource);
+                    self.set_failed(id);
+                }
+                None => {}
+            }
+        }
+    }
+
+    fn refresh_visible(&mut self, offset: f32, cx: &mut Context<Self>) {
+        self.last_offset = offset;
+        let viewport_height = f32::from(self.viewport.height).max(0.0);
+        let tiles = &self.layout.tiles;
+        let (first, last) = if tiles.is_empty() || viewport_height <= 0.0 {
+            (0, 0)
+        } else {
+            // Tiles are in index order and their y is non-decreasing.
+            let top = (offset - self.prefetch_px).max(0.0);
+            let bottom = offset + viewport_height + self.prefetch_px;
+            let mut first = 0;
+            while first < tiles.len() && tiles[first].y + tiles[first].height < top { first += 1; }
+            let mut last = first;
+            while last < tiles.len() && tiles[last].y <= bottom { last += 1; }
+            (first, last)
+        };
+        if self.visible.start != first || self.visible.end != last {
+            self.visible = first..last;
+            cx.emit(GridEvent::VisibleRangeChanged { first, last });
+        }
+        let remaining = self.layout.content_height - (offset + viewport_height);
+        if remaining <= self.near_end_px {
+            if !self.near_end_sent { self.near_end_sent = true; cx.emit(GridEvent::NearEnd); }
+        } else if remaining > self.near_end_px * 2.0 {
+            self.near_end_sent = false;
+        }
+    }
+}
+
+impl Render for WaterfallGrid {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Consume the size measured during the previous prepaint; a change
+        // forces one relayout, and the prepaint listener requests that frame.
+        let (measured_width, measured_height) = self.measured.get();
+        if measured_width > 0.0 && (measured_width - self.content_width).abs() > 0.5 {
+            self.content_width = measured_width;
+            self.viewport.width = px(measured_width);
+            self.layout_dirty = true;
+            self.band_dirty = true;
+        }
+        if measured_height > 0.0 && (measured_height - f32::from(self.viewport.height)).abs() > 0.5 {
+            self.viewport.height = px(measured_height);
+            self.band_dirty = true;
+        }
+        let layout_recomputed = if self.layout_dirty && self.content_width > 0.0 {
+            let aspects: Vec<f32> = self.items.iter().map(|item| item.aspect).collect();
+            self.layout = waterfall_layout(&aspects, self.content_width, self.max_tile_extent, self.spacing);
+            self.layout_dirty = false;
+            self.band_dirty = true;
+            true
+        } else {
+            false
+        };
+        let offset = (-self.scroll.offset().y.as_f32()).max(0.0);
+        if layout_recomputed || self.band_dirty || (offset - self.last_offset).abs() > 16.0 {
+            self.band_dirty = false;
+            self.refresh_visible(offset, cx);
+        }
+        self.retry_pending(window, cx);
+        if self.loaded.len() > self.image_limit { self.enforce_image_limit(window); }
+
+        // Shape each visible overlay once; scroll frames only paint.
+        let visible = self.visible.clone();
+        for index in visible.clone() {
+            let Some(item) = self.items.get(index) else { continue };
+            if !self.overlays.contains_key(&item.id) {
+                let data = Arc::new(tile_overlay_data(item, window));
+                self.overlays.insert(item.id, data);
+            }
+        }
+        let content_height = self.layout.content_height.max(0.0);
+        let tile_width = self.layout.tile_width;
+        let spacing = self.spacing;
+        let measured = self.measured.clone();
+        let tiles = visible.filter_map(|index| {
+            let tile = self.layout.tiles.get(index)?;
+            let index = tile.index;
+            let item = self.items.get(index)?;
+            let id = item.id;
+            let x = tile.column as f32 * (tile_width + spacing);
+            let body: AnyElement = if let Some(source) = item.source.clone() {
+                // No element id: grid previews stay static even for animated
+                // sources (an animated Img would request a frame forever).
+                img(source).size_full().object_fit(ObjectFit::Cover).into_any_element()
+            } else {
+                let label: SharedString = match item.state {
+                    TileState::Failed => format!("Image unavailable · post {id}").into(),
+                    TileState::NoPreview => "No preview".into(),
+                    _ => "Loading…".into(),
+                };
+                div().size_full().flex().items_center().justify_center().text_sm()
+                    .text_color(rgb(0x888888)).child(label).into_any_element()
+            };
+            let overlay = self.overlays.get(&id).cloned().map(|data| {
+                canvas(
+                    |_bounds, _window, _cx| (),
+                    move |bounds, (), window, cx| paint_tile_overlay(&data, bounds, window, cx),
+                ).absolute().inset_0().into_any_element()
+            });
+            #[allow(unused_mut)]
+            let mut tile_element = div().id(format!("tile-{id}")).absolute()
+                .left(px(x)).top(px(tile.y)).w(px(tile_width)).h(px(tile.height))
+                .overflow_hidden().rounded_sm();
+            #[cfg(not(target_os = "android"))]
+            {
+                tile_element = tile_element.bg(rgb(0x2b2b2b));
+            }
+            Some(tile_element
+                .child(body)
+                .children(overlay)
+                .child(div().id(format!("tile-hit-{id}")).absolute().inset_0().cursor_pointer()
+                    .on_click(cx.listener(move |_this, _event, _window, cx| {
+                        cx.emit(GridEvent::TileClicked(index));
+                    })))
+                .into_any_element())
+        });
+        div()
+            .size_full()
+            .on_children_prepainted(move |bounds, window, _cx| {
+                let Some(bounds) = bounds.first() else { return };
+                let size = (bounds.size.width.as_f32(), bounds.size.height.as_f32());
+                let previous = measured.get();
+                if (size.0 - previous.0).abs() > 0.5 || (size.1 - previous.1).abs() > 0.5 {
+                    measured.set(size);
+                    window.request_animation_frame();
+                }
+            })
+            .child(div()
+                .id("waterfall-scroll")
+                .size_full()
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .on_scroll(cx.listener(|_this, _event, _window, cx| cx.notify()))
+                .child(div().relative().w_full().h(px(content_height)).children(tiles)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::waterfall_layout;
+
+    #[test]
+    fn columns_and_width_follow_extent() {
+        let layout = waterfall_layout(&[1.0; 4], 1000.0, 280.0, 4.0);
+        assert_eq!(layout.columns, 4);
+        assert!((layout.tile_width - (1000.0 - 12.0) / 4.0).abs() < 0.01);
+        assert_eq!(layout.tiles[0].column, 0);
+        assert_eq!(layout.tiles[0].y, 0.0);
+        assert!((layout.tiles[0].height - layout.tile_width).abs() < 0.01);
+    }
+
+    #[test]
+    fn invalid_aspects_fall_back_to_one() {
+        let layout = waterfall_layout(&[0.0, -1.0, f32::NAN], 600.0, 280.0, 4.0);
+        for tile in &layout.tiles { assert!((tile.height - layout.tile_width).abs() < 0.01); }
+    }
+
+    #[test]
+    fn shortest_column_wins_and_ties_use_lowest_index() {
+        let layout = waterfall_layout(&[0.5, 2.0, 2.0], 500.0, 280.0, 4.0);
+        assert_eq!(layout.columns, 2);
+        assert_eq!(layout.tiles[2].column, 1);
+        let layout = waterfall_layout(&[1.0, 1.0, 1.0], 500.0, 280.0, 4.0);
+        assert_eq!(layout.tiles[2].column, 0);
+    }
+
+    #[test]
+    fn narrow_extent_uses_one_column() {
+        let layout = waterfall_layout(&[1.0, 2.0], 100.0, 280.0, 4.0);
+        assert_eq!(layout.columns, 1);
+        assert_eq!(layout.tiles[1].column, 0);
+        assert!(layout.content_height > layout.tiles[0].height);
+    }
+}
