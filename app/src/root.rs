@@ -419,14 +419,8 @@ impl Render for AppRoot {
         let root = div()
             .id("app-root")
             .size_full()
-            .flex()
-            .flex_col()
             .rounded(window_radius)
             .bg(cx.theme().background)
-            .pt(insets.top)
-            .pb(insets.bottom)
-            .pl(insets.left)
-            .pr(insets.right)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 // Fallback for Back/Escape when the focused view did not consume
                 // it (Android Back arrives as Escape through the JNI host).
@@ -444,18 +438,32 @@ impl Render for AppRoot {
                     cx.notify();
                 }
             }));
-        let root = root
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .child(body),
-            )
-            .children(settings)
-            .children(hud)
-            .children(self.toast_layer())
-            // Deferred so no grid paint can land on the glass.
-            .children(top_bar.map(deferred));
+        // The safe area is an inset *box*, not padding: absolute children (the
+        // app bar, the HUD, the toast) are laid out from the padding-box edge and
+        // would ignore padding — which put the search field under the status bar
+        // on Android.
+        let root = root.child(
+            div()
+                .id("app-content")
+                .absolute()
+                .top(insets.top)
+                .bottom(insets.bottom)
+                .left(insets.left)
+                .right(insets.right)
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .child(body),
+                )
+                .children(settings)
+                .children(hud)
+                .children(self.toast_layer())
+                // Deferred so no grid paint can land on the glass.
+                .children(top_bar.map(deferred)),
+        );
         // The component's window frame: shadow, rounded clip and the resize
         // band, plus `set_client_corner_radii` so the compositor treats the
         // corners as transparent. It passes through unchanged on server
