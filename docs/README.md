@@ -27,6 +27,7 @@ Start here. These files compress the full context, decisions and research so a n
 23. `21-MPV-ANDROID-EXPERIMENT.md` — libmpv arm64 builds/licenses, render_sw probe, mpv-engine Android status, AHB plan.
 24. `22-MEMORY-AND-CACHE.md` — the tmpfs media cache that became 5.5 GiB of zram, the swap-accounting explanation, and the cache-dir/eviction fix.
 25. `23-REBUILD-NOTES.md` — the 2026-11-28 rebuild on gpui-kit/gpui-fast, module layout, deviations from `MASTER PLAN.md`, and the verification log.
+26. `24-FROSTED-GLASS.md` — frosted/Liquid Glass feasibility: pre-blurred chips vs. porting the gpui-ce backdrop pipeline, native macOS glass, costs and licensing; research notes in `docs/research/`.
 
 ## One-paragraph summary
 

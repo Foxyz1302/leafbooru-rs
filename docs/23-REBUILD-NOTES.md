@@ -142,9 +142,11 @@ Fixed after the first desktop test pass:
 
 Known limits after this round:
 
-- **No per-element backdrop blur in gpui.** True frosted glass (Flutter's
-  `BackdropFilter`) cannot be reproduced; chips use Flutter's non-blur
-  composition. This needs an upstream renderer feature.
+- **No per-element backdrop blur in `gpui-fast`.** True frosted glass (Flutter's
+  `BackdropFilter`) is not available in the active engine; chips use Flutter's
+  non-blur composition. The retired `gpui-ce 0.3.0` did implement backdrop
+  filters, and `docs/24-FROSTED-GLASS.md` records the port plan and cheaper
+  pre-blurred-thumbnail option.
 - Keyboard paging still snaps (`PagerState` has no animated `snap_to`).
 - Drag-to-scroll for the desktop grid is not implemented (use the wheel).
 - Native zoom tier remains the 1600 px `Full` image.
