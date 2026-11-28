@@ -1,49 +1,17 @@
-//! Grid rendering: status bar, tile surface, and the paging footer. This file
-//! only builds elements; all state changes happen in the poll tick.
+//! Grid rendering: the tile surface and its empty/error states. This file only
+//! builds elements; all state changes happen in the poll tick.
+//!
+//! Status and paging live in the floating app bar (`crate::top_bar`), so the
+//! grid gets the whole body height — the old footer row is gone.
 
 use gpui::*;
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, v_flex};
 
-use super::{GridEvent, GridView};
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FooterAction {
-    None,
-    Settings,
-    Retry,
-}
-
-impl GridView {
-    fn footer(&self) -> (String, FooterAction, bool) {
-        if self.more_loading {
-            ("Loading more…".to_owned(), FooterAction::None, false)
-        } else if self.guest_capped {
-            (
-                "Guest limit · 200 posts · Sign in".to_owned(),
-                FooterAction::Settings,
-                true,
-            )
-        } else if self.more_error.is_some() {
-            (
-                "Could not load more · Retry".to_owned(),
-                FooterAction::Retry,
-                true,
-            )
-        } else if self.model.has_more() {
-            ("Scroll for more".to_owned(), FooterAction::None, false)
-        } else {
-            (
-                format!("End of results · {} posts", self.model.post_count()),
-                FooterAction::None,
-                false,
-            )
-        }
-    }
-}
+use super::GridView;
 
 impl Render for GridView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_layout(cx);
         self.sync_scroll(cx);
         self.sync_grid_sizing(cx);
@@ -98,76 +66,11 @@ impl Render for GridView {
                 .into_any_element()
         };
 
-        let (footer_text, footer_action, footer_danger) = self.footer();
-        // Status and paging state share the footer: the top row is now the
-        // floating search pill's space, so a second bar there would overlap it.
-        let status = self.status.clone();
-        let mut right = h_flex()
-            .flex_none()
-            .items_center()
-            .gap_2()
-            .text_color(if footer_danger { theme.danger } else { muted });
-        if self.more_loading {
-            right = right.child(Spinner::new());
-        }
-        if footer_action != FooterAction::None {
-            let label = footer_text.clone();
-            right = right.child(
-                h_flex()
-                    .id("grid-footer-action")
-                    .cursor_pointer()
-                    .on_click(cx.listener(
-                        move |this, _, _, cx| match footer_action {
-                            FooterAction::Settings => cx.emit(GridEvent::RequestSettings),
-                            FooterAction::Retry => {
-                                this.more_error = None;
-                                this.request_more(cx);
-                            }
-                            FooterAction::None => {}
-                        },
-                    ))
-                    .child(label),
-            );
-        } else if !footer_text.is_empty() {
-            right = right.child(footer_text);
-        }
-        let footer = h_flex()
-            .id("grid-footer")
-            .flex_none()
-            .px_3()
-            .py_1()
-            .gap_3()
-            .justify_between()
-            .bg(theme.background)
-            .border_t_1()
-            .border_color(theme.border)
-            .text_xs()
-            .text_color(muted)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .overflow_hidden()
-                    .child(status),
-            )
-            .child(right)
-            .into_any_element();
-
-        let pill = self.search_pill(window, cx);
-
-        // The grid paints its tile chips through a canvas element, which
-        // gpui-fast draws after the tile image it belongs to — over a pill that
-        // is a plain sibling of the grid entity, chips showed up sharp on top of
-        // the frost. Deferring the pill paints it after the whole tree (below
-        // dialogs, which are deferred at 10+), so nothing from the grid can
-        // land on it.
-        v_flex()
+        div()
             .relative()
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .child(div().flex_1().min_h(px(0.)).child(body))
-            .child(footer)
-            .child(deferred(pill))
+            .child(body)
     }
 }

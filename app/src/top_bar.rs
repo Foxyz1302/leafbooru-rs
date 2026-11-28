@@ -1,0 +1,315 @@
+//! Floating frosted app bar.
+//!
+//! One overlay does what three rows used to: the brand, the live status (the old
+//! paging footer), the search field (the old pill), settings, and — on a
+//! client-decorated window — the titlebar buttons. It is deferred, so it paints
+//! over the grid; content scrolls under it and the tile surface gets the full
+//! body height back.
+//!
+//! The backdrop is content-owned: the grid composites the tile images behind
+//! the bar into a small blurred strip, so the frost shows real grid content
+//! without a framebuffer capture (see `GridView::sample_backdrop`).
+
+use std::sync::Arc;
+
+use gpui::*;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::input::Input;
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::{ActiveTheme, Icon, Sizable};
+
+use crate::grid_view::{BarAction, BarStatus};
+use crate::root::{AppRoot, Page};
+use crate::titlebar;
+
+/// Bar height and its distance from the window edges.
+pub const BAR_HEIGHT: f32 = 44.0;
+pub const BAR_MARGIN: f32 = 8.0;
+/// Frost sample size and blur radius; coarse on purpose — see the comment in
+/// `GridView::sample_backdrop` and the pill's history in `docs/24-FROSTED-GLASS.md`.
+const OUT_W: u32 = 128;
+const OUT_H: u32 = 20;
+const BLUR_RADIUS: u32 = 3;
+
+impl AppRoot {
+    /// The floating top bar: brand · status · search · settings · window
+    /// controls.
+    pub(crate) fn top_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let foreground = theme.foreground;
+        let muted = theme.muted_foreground;
+        let danger = theme.danger;
+
+        let mobile = gpui_kit::is_mobile();
+        // Only desktops can own their chrome; mobile's backend need not answer.
+        let client = !mobile && titlebar::is_client(window);
+        let width = (window.viewport_size().width.as_f32() - BAR_MARGIN * 2.0).max(240.0);
+
+        self.sync_bar_backdrop(width, window, cx);
+        let backdrop = self.bar_backdrop.clone();
+        let corners = px(BAR_HEIGHT * 0.5);
+        let backdrop_canvas = backdrop.map(|image| {
+            canvas(
+                |bounds, _window, _cx| bounds,
+                move |bounds, _state, window, _cx| {
+                    let radii = Corners {
+                        top_left: corners,
+                        top_right: corners,
+                        bottom_right: corners,
+                        bottom_left: corners,
+                    };
+                    let _ = window.paint_image(bounds, bounds, radii, image.clone(), 0, false);
+                },
+            )
+            .absolute()
+            .inset_0()
+            .into_any_element()
+        });
+
+        let status = if self.page == Page::Grid {
+            Some(self.grid.read(cx).bar_status())
+        } else {
+            None
+        };
+
+        // ---- sections -----------------------------------------------------
+        let mut left = div().flex().items_center().gap_2().min_w(px(0.)).overflow_hidden();
+        left = left.child(
+            div()
+                .flex_none()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::BOLD)
+                .text_color(foreground)
+                .child("leafbooru"),
+        );
+        if !mobile {
+            left = left
+                .child(div().flex_none().w(px(1.)).h(px(14.)).bg(rgba(0xffffff1f)))
+                .child(status_block(
+                    status.clone(),
+                    muted,
+                    danger,
+                    cx,
+                ));
+        } else if let Some(status) = status.as_ref() {
+            if let Some((label, action)) = status.action.clone() {
+                left = left.child(action_chip(label, action, cx));
+            } else if status.busy {
+                left = left.child(Spinner::new().xsmall().color(muted));
+            }
+        }
+        let left: AnyElement = if client {
+            // The brand and status double as the way to move the window.
+            titlebar::drag_area(cx, "bar-drag", true, BAR_HEIGHT, left.into_any_element())
+        } else if mobile {
+            left.flex_none().into_any_element()
+        } else {
+            left.flex_1().into_any_element()
+        };
+
+        let field_width = if mobile {
+            None
+        } else {
+            Some((width * 0.42).clamp(200.0, 460.0))
+        };
+        let mut field = div().flex().items_center().min_w(px(0.)).overflow_hidden();
+        field = match field_width {
+            Some(w) => field.flex_none().w(px(w)),
+            None => field.flex_1(),
+        };
+        field = field.child(
+            Input::new(&self.search)
+                .appearance(false)
+                .bordered(false)
+                .cleanable(true)
+                .text_color(foreground)
+                .prefix(
+                    Icon::new(IconName::Search)
+                        .w(px(14.))
+                        .h(px(14.))
+                        .text_color(muted),
+                )
+                .flex_1(),
+        );
+
+        let settings = icon_button("bar-settings", cx, |this, window, cx| {
+            this.open_settings(window, cx)
+        })
+        .child(
+            Icon::new(IconName::Settings)
+                .w(px(15.))
+                .h(px(15.))
+                .text_color(muted),
+        )
+        .into_any_element();
+
+        let mut bar = div()
+            .id("top-bar")
+            .occlude()
+            .absolute()
+            .top(px(BAR_MARGIN))
+            .left(px(BAR_MARGIN))
+            .w(px(width))
+            .h(px(BAR_HEIGHT))
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .rounded_full()
+            .border_1()
+            .border_color(rgba(0xffffff26))
+            // Base fill under the frost: a frame without a sample, and the 1 px
+            // border rim, still read as glass rather than the raw grid.
+            .bg(rgba(0x12121acc))
+            .text_color(foreground);
+        bar = bar.children(backdrop_canvas);
+        bar = bar
+            .child(div().absolute().inset_0().rounded_full().bg(rgba(0x0b0b12a0)))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded_full()
+                    .bg(linear_gradient(
+                        180.0,
+                        linear_color_stop(rgba(0xffffff1c), 0.0),
+                        linear_color_stop(rgba(0xffffff00), 0.55),
+                    )),
+            )
+            .child(left)
+            .child(field)
+            .child(settings);
+        if client && !mobile {
+            bar = bar
+                .child(div().flex_none().w(px(1.)).h(px(18.)).bg(rgba(0xffffff1f)))
+                .child(titlebar::window_controls(window, window.is_maximized()));
+        }
+        bar.into_any_element()
+    }
+
+    /// Re-composite the frost whenever the content behind the bar moved.
+    fn sync_bar_backdrop(&mut self, width: f32, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page != Page::Grid {
+            if let Some(previous) = self.bar_backdrop.take() {
+                let _ = window.drop_image(previous);
+                self.bar_backdrop_key = None;
+            }
+            return;
+        }
+        let key = (
+            self.model.search_gen(),
+            (self.grid.read(cx).scroll_offset(cx) * 2.0).round() as i32,
+            self.model.post_count(),
+            (width / 4.0) as u32,
+        );
+        if self.bar_backdrop_key == Some(key) {
+            return;
+        }
+        self.bar_backdrop_key = Some(key);
+        // The grid spans the window content box, so the bar's window rect is
+        // also its rect in grid-viewport coordinates.
+        let rect = Bounds::new(
+            point(px(BAR_MARGIN + 1.0), px(BAR_MARGIN + 1.0)),
+            size(px(width - 2.0), px(BAR_HEIGHT - 2.0)),
+        );
+        let sampled = self
+            .grid
+            .read(cx)
+            .sample_backdrop(rect, OUT_W, OUT_H, BLUR_RADIUS, cx);
+        let next = sampled
+            .and_then(|rgba| image::RgbaImage::from_raw(OUT_W, OUT_H, rgba))
+            .map(|buffer| {
+                Arc::new(RenderImage::new(smallvec::SmallVec::from_vec(vec![
+                    image::Frame::new(buffer),
+                ])))
+            });
+        if let Some(previous) = self.bar_backdrop.take() {
+            let _ = window.drop_image(previous);
+        }
+        self.bar_backdrop = next;
+    }
+}
+
+/// Status text with a spinner while a request is running.
+fn status_block(
+    status: Option<BarStatus>,
+    muted: Hsla,
+    danger: Hsla,
+    cx: &mut Context<AppRoot>,
+) -> AnyElement {
+    let Some(status) = status else {
+        return div().flex_1().into_any_element();
+    };
+    let mut row = div()
+        .flex()
+        .flex_1()
+        .min_w(px(0.))
+        .items_center()
+        .gap_2()
+        .overflow_hidden();
+    if status.busy {
+        row = row.child(Spinner::new().xsmall().color(muted));
+    }
+    row = row.child(
+        div()
+            .flex_1()
+            .min_w(px(0.))
+            .overflow_hidden()
+            .text_ellipsis()
+            .text_xs()
+            .text_color(if status.danger { danger } else { muted })
+            .child(status.text),
+    );
+    if let Some((label, action)) = status.action {
+        row = row.child(action_chip(label, action, cx));
+    }
+    row.into_any_element()
+}
+
+/// Small translucent pill for "Retry" / "Sign in".
+fn action_chip(label: String, action: BarAction, cx: &mut Context<AppRoot>) -> AnyElement {
+    div()
+        .id("bar-action")
+        .flex_none()
+        .flex()
+        .items_center()
+        .h(px(22.))
+        .px_2()
+        .rounded_full()
+        .bg(rgba(0xffffff1f))
+        .text_size(px(11.))
+        .cursor_pointer()
+        .hover(|style| style.bg(rgba(0xffffff2e)))
+        .active(|style| style.opacity(0.8))
+        .on_click(cx.listener(move |this, _, window, cx| match action {
+            BarAction::Settings => this.open_settings(window, cx),
+            BarAction::Retry => {
+                this.grid.update(cx, |grid, cx| grid.bar_action(action, cx));
+                cx.notify();
+            }
+        }))
+        .child(label)
+        .into_any_element()
+}
+
+/// A borderless icon button sized for the bar's glass. Returns the styled div so
+/// the caller can add the icon it wants.
+fn icon_button(
+    id: &'static str,
+    cx: &mut Context<AppRoot>,
+    on_click: impl Fn(&mut AppRoot, &mut Window, &mut Context<AppRoot>) + 'static,
+ ) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_none()
+        .w(px(28.))
+        .h(px(28.))
+        .rounded_full()
+        .cursor_pointer()
+        .hover(|style| style.bg(rgba(0xffffff16)))
+        .active(|style| style.opacity(0.8))
+        .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
+}

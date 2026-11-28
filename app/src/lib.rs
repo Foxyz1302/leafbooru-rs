@@ -10,8 +10,8 @@ pub mod grid_view;
 pub mod model;
 pub mod root;
 pub mod settings;
-#[cfg(target_os = "linux")]
 pub mod titlebar;
+pub mod top_bar;
 
 pub use model::{AppModel, SourceChoice};
 pub use root::AppRoot;

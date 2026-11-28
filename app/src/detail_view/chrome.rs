@@ -97,7 +97,8 @@ impl DetailView {
 
         let top = div()
             .absolute()
-            .top_0()
+            // Below the floating app bar, which owns the window's top strip.
+            .top(px(crate::top_bar::BAR_HEIGHT + crate::top_bar::BAR_MARGIN))
             .left_0()
             .right_0()
             .occlude()

@@ -93,12 +93,15 @@ impl PerfHud {
 }
 
 pub struct AppRoot {
-    model: Arc<AppModel>,
-    search: Entity<InputState>,
-    grid: Entity<GridView>,
+    pub(crate) model: Arc<AppModel>,
+    pub(crate) search: Entity<InputState>,
+    pub(crate) grid: Entity<GridView>,
     detail: Option<Entity<DetailView>>,
     settings: Option<Entity<SettingsView>>,
-    page: Page,
+    pub(crate) page: Page,
+    /// Frosted strip behind the app bar, sampled from the grid's tile images.
+    pub(crate) bar_backdrop: Option<Arc<gpui::RenderImage>>,
+    pub(crate) bar_backdrop_key: Option<(u64, i32, usize, u32)>,
     toast: Option<(String, std::time::Instant)>,
     perf: PerfHud,
     _perf_task: Task<()>,
@@ -114,7 +117,7 @@ impl AppRoot {
                 .placeholder("Search tags…")
                 .default_value(model.query())
         });
-        let grid = cx.new(|cx| GridView::new(Arc::clone(&model), search.clone(), window, cx));
+        let grid = cx.new(|cx| GridView::new(Arc::clone(&model), window, cx));
 
         let mut subs = Vec::new();
         subs.push(cx.subscribe_in(
@@ -127,6 +130,9 @@ impl AppRoot {
                 GridEvent::Search(query) => this.submit_search(query.clone(), cx),
             },
         ));
+        // The app bar samples the grid for its frost, so it must repaint on
+        // every grid notification — smooth scrolling notifies per frame.
+        subs.push(cx.observe(&grid, |_this, _grid, cx| cx.notify()));
         subs.push(cx.subscribe_in(&search, window, |this, state, event: &InputEvent, _, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 let query = state.read(cx).value().to_string();
@@ -167,6 +173,8 @@ impl AppRoot {
             detail: None,
             settings: None,
             page: Page::Grid,
+            bar_backdrop: None,
+            bar_backdrop_key: None,
             toast: None,
             perf: PerfHud::new(),
             _perf_task: perf_task,
@@ -176,7 +184,7 @@ impl AppRoot {
         }
     }
 
-    fn submit_search(&mut self, query: String, cx: &mut Context<Self>) {
+    pub(crate) fn submit_search(&mut self, query: String, cx: &mut Context<Self>) {
         let query = query.trim().to_owned();
         self.grid.update(cx, |grid, cx| grid.search(query, cx));
         cx.notify();
@@ -213,7 +221,7 @@ impl AppRoot {
         cx.notify();
     }
 
-    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings.is_some() {
             return;
         }
@@ -342,7 +350,7 @@ impl Render for AppRoot {
             .size_full();
             div()
                 .absolute()
-                .top_2()
+                .top(px(crate::top_bar::BAR_HEIGHT + crate::top_bar::BAR_MARGIN + 8.0))
                 .right_2()
                 .w(px(210.))
                 .flex()
@@ -378,27 +386,16 @@ impl Render for AppRoot {
             (Page::Detail, Some(detail)) => detail.clone().into_any_element(),
             _ => self.grid.clone().into_any_element(),
         };
-        // Linux CSD keeps its slim window-chrome strip (brand/drag/controls);
-        // the search bar floats over the content instead of taking a row.
-        let chrome: Option<AnyElement> = {
-            #[cfg(target_os = "linux")]
-            {
-                Some(crate::titlebar::compact_bar(window, cx))
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                None
-            }
-        };
+        // The app bar floats over the content: title, status, search, settings
+        // and (on a client-decorated window) the titlebar buttons in one row.
+        let top_bar = self.top_bar(window, cx);
         // Modal layer. Deferred in the dialogs' priority band so it stays above
-        // the search pill, which the grid defers at the default priority.
+        // the app bar, which is deferred at the default priority.
         let settings: Option<AnyElement> = self.settings.clone().map(|view| {
             deferred(view.into_any_element())
                 .with_priority(10)
                 .into_any_element()
         });
-        // Desktop Linux draws its own window chrome; the content fills the rest
-        // and the search pill overlays it.
         let root = div()
             .id("app-root")
             .size_full()
@@ -427,7 +424,6 @@ impl Render for AppRoot {
                 }
             }));
         let root = root
-            .children(chrome)
             .child(
                 div()
                     .flex_1()
@@ -436,7 +432,9 @@ impl Render for AppRoot {
             )
             .children(settings)
             .children(hud)
-            .children(self.toast_layer());
+            .children(self.toast_layer())
+            // Deferred so no grid paint can land on the glass.
+            .child(deferred(top_bar));
         // Invisible resize strips are the last overlay so they win hit-testing;
         // they leave the HUD/toast/controls above them untouched.
         #[cfg(target_os = "linux")]

@@ -6,7 +6,6 @@
 //! from a 50 ms poll tick (never from `render`).
 
 mod items;
-mod pill;
 mod thumbs;
 mod ui;
 mod workers;
@@ -18,7 +17,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::*;
-use gpui_kit::component::input::InputState;
 use leaf_widgets::{GridEvent as GridWidgetEvent, GridLayoutMode, WaterfallGrid};
 
 use leafbooru_core::models::SearchQuery;
@@ -55,18 +53,32 @@ pub enum GridEvent {
 
 impl EventEmitter<GridEvent> for GridView {}
 
+/// One-click action offered next to the app bar's status text.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BarAction {
+    /// Open the settings panel (also the sign-in flow).
+    Settings,
+    /// Retry the failed "load more" request.
+    Retry,
+}
+
+/// What the floating app bar shows about the grid: a short status string, an
+/// optional action, and whether a request is in flight.
+#[derive(Clone, Debug)]
+pub struct BarStatus {
+    pub text: String,
+    pub action: Option<(String, BarAction)>,
+    pub danger: bool,
+    pub busy: bool,
+}
+
 pub struct GridView {
     model: Arc<AppModel>,
     grid: Entity<WaterfallGrid>,
-    /// Root's search field; the floating pill renders it inside the grid so it
-    /// paints above the grid content (a sibling overlay did not).
-    search: Entity<InputState>,
     focus: FocusHandle,
     /// Kept for the root's contract; the widget owns the real scroll state.
     scroll: ScrollHandle,
     _subscriptions: Vec<Subscription>,
-    pill_backdrop: Option<Arc<RenderImage>>,
-    pill_backdrop_key: Option<(u64, i32, usize, u32)>,
 
     status: String,
     query: String,
@@ -145,12 +157,7 @@ fn grid_sizing_preference(model: &AppModel) -> (f32, f32, f32) {
 }
 
 impl GridView {
-    pub fn new(
-        model: Arc<AppModel>,
-        search: Entity<InputState>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(model: Arc<AppModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let grid = cx.new(|cx| WaterfallGrid::new(MAX_TILE_EXTENT, SPACING, cx));
         let thumb_queue = ThumbQueue::new();
         let thumb_rx = spawn_thumbnail_pool(Arc::clone(&model), Arc::clone(&thumb_queue));
@@ -189,12 +196,9 @@ impl GridView {
         let mut view = Self {
             model,
             grid,
-            search,
             focus,
             scroll: ScrollHandle::new(),
             _subscriptions: subscriptions,
-            pill_backdrop: None,
-            pill_backdrop_key: None,
             status: String::new(),
             query,
             current_gen: 0,
@@ -566,8 +570,14 @@ impl GridView {
         }
     }
 
+    /// Scroll offset of the tile surface, in px from the content top. The app
+    /// bar keys its frosted backdrop on this.
+    pub fn scroll_offset(&self, cx: &App) -> f32 {
+        self.grid.read(cx).scroll_offset()
+    }
+
     /// Composite the tile images behind `rect` (grid-viewport coordinates)
-    /// into a small blurred RGBA strip for the floating search pill.
+    /// into a small blurred RGBA strip for the floating app bar.
     pub fn sample_backdrop(
         &self,
         rect: Bounds<Pixels>,
@@ -582,6 +592,62 @@ impl GridView {
             .read(cx)
             .sample_backdrop(rect, width, height, blur_radius, &mut out);
         sampled.then_some(out)
+    }
+
+    /// Short, single-line summary for the app bar — the paging footer this
+    /// replaced had a whole row; the bar only gets a section.
+    pub fn bar_status(&self) -> BarStatus {
+        if let Some(error) = self.more_error.as_deref() {
+            return BarStatus {
+                text: error.to_owned(),
+                action: Some(("Retry".to_owned(), BarAction::Retry)),
+                danger: true,
+                busy: false,
+            };
+        }
+        if self.guest_capped {
+            return BarStatus {
+                text: format!("Guest limit · {} posts", self.model.post_count()),
+                action: Some(("Sign in".to_owned(), BarAction::Settings)),
+                danger: true,
+                busy: false,
+            };
+        }
+        if self.searching {
+            return BarStatus {
+                text: "Searching…".to_owned(),
+                action: None,
+                danger: false,
+                busy: true,
+            };
+        }
+        let mut text = format!(
+            "{} · {} posts",
+            self.model.choice().label(),
+            self.model.post_count()
+        );
+        if !self.query.is_empty() {
+            text.push_str(" · “");
+            text.push_str(&self.query);
+            text.push('”');
+        }
+        BarStatus {
+            text,
+            action: None,
+            danger: false,
+            busy: self.more_loading,
+        }
+    }
+
+    /// Perform the app bar's status action.
+    pub fn bar_action(&mut self, action: BarAction, cx: &mut Context<Self>) {
+        match action {
+            BarAction::Settings => cx.emit(GridEvent::RequestSettings),
+            BarAction::Retry => {
+                self.more_error = None;
+                self.request_more(cx);
+            }
+        }
     }
 
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {

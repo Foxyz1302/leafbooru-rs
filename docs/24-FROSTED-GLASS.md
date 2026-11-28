@@ -116,3 +116,26 @@ with no main-pass breaks.
 - `docs/research/frosted-prior-art.md` (gpui-ce/sonorahq, Flutter costs).
 - Open shader references: liquid-glass-studio (MIT), AndroidLiquidGlass (Apache),
   egui-glass (MIT), liquid_glass_widgets (MIT), haze (Apache).
+
+## As built: the floating app bar (2026-11-28)
+
+The pill grew into the whole top chrome — brand · status · search · settings ·
+window controls — and paints as a `deferred()` element, i.e. after the frame's
+tree, below dialogs (deferred at 10) and tooltips/popups.
+
+- **Why deferred:** the tile chips are a `canvas` child of each tile; gpui-fast
+  painted them over a sibling pill, so chip labels showed sharp through the
+  frost. Deferring the bar removes every grid primitive from its z-range.
+- **Why re-sample every 0.5 px of scroll:** `Window::paint_image` crops a larger
+  image by *rounding the crop to whole texels*, so the old padded-strip +
+  shift trick stepped in ~2 px and refreshed only every 32 px. Sampling the
+  exact bar rect and painting it whole (`image_bounds == bounds`) is 1:1 by
+  construction.
+- **Sample size:** 128×20 texels with two box passes at radius 3 (triangular
+  kernel). For a ~620×44 bar that is ~±30 px horizontal and ~±14 px vertical —
+  Flutter `BackdropFilter` class frost at 2,560 texels + one ~10 KB upload per
+  scrolled frame.
+- **Tint:** `0b0b12a0` over the frost, plus a top sheen; the base fill
+  `12121acc` covers the 1 px border rim on frames without a sample.
+- Status/`Retry`/`Sign in` moved out of the old paging footer into the bar, so
+  the grid gets the whole body height; the paging footer no longer exists.

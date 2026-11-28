@@ -40,19 +40,13 @@ pub fn is_client(window: &Window) -> bool {
     matches!(window.window_decorations(), Decorations::Client { .. })
 }
 
-/// The app bar height when it doubles as the window titlebar.
-pub const BAR_HEIGHT: f32 = 44.0;
-/// Slim bar used over the fullscreen detail viewer.
-pub const SLIM_HEIGHT: f32 = 30.0;
 /// Drag slop: below this (squared) distance a press stays a click so a
 /// double-click can still maximize; above it the compositor takes the move.
 const DRAG_SLOP_SQ: f32 = 16.0;
 
-const BAR_BG: u32 = 0x1c1c22;
-const BAR_BORDER: u32 = 0x2a2a30;
-const TITLE_FG: u32 = 0xdddddd;
-const BUTTON_BG: u32 = 0x26262d;
-const BUTTON_HOVER: u32 = 0x3a3a44;
+/// Glyph colour on the app bar's glass.
+const BUTTON_FG: u32 = 0xd8d8de;
+const BUTTON_HOVER: u32 = 0xffffff1f;
 const CLOSE_HOVER: u32 = 0xc42b1c;
 
 // Press origin of the titlebar drag gesture. The window is single and the
@@ -126,88 +120,13 @@ pub fn drag_area(
     area.into_any_element()
 }
 
-/// Slim titlebar for the fullscreen detail viewer: brand, drag area, controls.
-pub fn compact_bar(window: &Window, cx: &mut Context<AppRoot>) -> AnyElement {
-    if !is_client(window) {
-        return div().into_any_element();
-    }
-    let brand = div()
-        .pl_1()
-        .pr_3()
-        .text_size(px(12.5))
-        .font_weight(FontWeight::BOLD)
-        .text_color(rgb(TITLE_FG))
-        .child("leafbooru")
-        .into_any_element();
-    div()
-        .flex()
-        .items_center()
-        .flex_none()
-        .w_full()
-        .h(px(SLIM_HEIGHT))
-        .px_2()
-        .bg(rgb(BAR_BG))
-        .border_b_1()
-        .border_color(rgb(BAR_BORDER))
-        .child(drag_area(cx, "slim-brand", false, SLIM_HEIGHT, brand))
-        .child(drag_area(
-            cx,
-            "slim-drag",
-            true,
-            SLIM_HEIGHT,
-            div().into_any_element(),
-        ))
-        .child(window_controls(window, window.is_maximized()))
-        .into_any_element()
-}
-
-/// The client-side titlebar row: title on the left, a full-width draggable
-/// strip in the middle, window controls on the right.
-///
-/// Kept for hosts that still want a dedicated row; the app bar embeds
-/// [`drag_area`] and [`window_controls`] directly instead.
-pub fn titlebar(window: &Window, cx: &mut Context<AppRoot>) -> AnyElement {
-    if !is_client(window) {
-        return div().into_any_element();
-    }
-    let brand = div()
-        .pl_1()
-        .pr_3()
-        .text_size(px(12.5))
-        .font_weight(FontWeight::BOLD)
-        .text_color(rgb(TITLE_FG))
-        .child("leafbooru")
-        .into_any_element();
-    div()
-        .id("titlebar")
-        .flex()
-        .items_center()
-        .flex_none()
-        .w_full()
-        .h(px(32.))
-        .px_2()
-        .bg(rgb(BAR_BG))
-        .border_b_1()
-        .border_color(rgb(BAR_BORDER))
-        .child(drag_area(cx, "titlebar-brand", false, 32.0, brand))
-        .child(drag_area(
-            cx,
-            "titlebar-drag",
-            true,
-            32.0,
-            div().into_any_element(),
-        ))
-        .child(window_controls(window, window.is_maximized()))
-        .into_any_element()
-}
-
-/// One titlebar button: a fixed hit target with a hover tint. `action` gets the
-/// window so minimize/maximize/close need no view state.
+/// One titlebar button: a borderless glyph on the bar's glass, with a hover
+/// tint. `action` gets the window so minimize/maximize/close need no view state.
 fn window_button(
     id: &'static str,
-    icon: &'static str,
+    icon: gpui_kit::assets::IconName,
+    glyph: Rgba,
     hover_bg: Rgba,
-    hover_text: Option<Rgba>,
     action: impl Fn(&mut Window) + 'static,
 ) -> AnyElement {
     div()
@@ -216,18 +135,18 @@ fn window_button(
         .items_center()
         .justify_center()
         .flex_none()
-        .h(px(28.))
-        .w(px(36.0))
-        .rounded_md()
-        .bg(rgb(BUTTON_BG))
-        .text_color(rgb(TITLE_FG))
+        .h(px(26.))
+        .w(px(30.))
+        .rounded_full()
         .cursor_pointer()
-        .hover(move |style| match hover_text {
-            Some(color) => style.bg(hover_bg).text_color(color),
-            None => style.bg(hover_bg),
-        })
-        .active(|style| style.opacity(0.85))
-        .child(icon)
+        .hover(move |style| style.bg(hover_bg))
+        .active(|style| style.opacity(0.8))
+        .child(
+            gpui_kit::component::Icon::new(icon)
+                .w(px(14.))
+                .h(px(14.))
+                .text_color(glyph),
+        )
         .on_click(move |_, window, _| action(window))
         .into_any_element()
 }
@@ -235,30 +154,32 @@ fn window_button(
 /// The minimize / maximize-restore / close group. Controls unsupported by the
 /// platform are omitted (queried through `Window::window_controls`).
 pub fn window_controls(window: &Window, maximized: bool) -> AnyElement {
+    use gpui_kit::assets::IconName;
+
     let supported = window.window_controls();
     let mut controls = div()
         .id("window-controls")
         .flex()
         .items_center()
-        .gap_1()
+        .gap_0p5()
         .flex_none();
 
     if supported.minimize {
         controls = controls.child(window_button(
             "window-minimize",
-            "–",
-            rgb(BUTTON_HOVER),
-            None,
+            IconName::Minus,
+            rgb(BUTTON_FG),
+            rgba(BUTTON_HOVER),
             |window| window.minimize_window(),
         ));
     }
     if supported.maximize {
-        let icon = if maximized { "❐" } else { "□" };
+        let icon = if maximized { IconName::Copy } else { IconName::Square };
         controls = controls.child(window_button(
             "window-maximize",
             icon,
-            rgb(BUTTON_HOVER),
-            None,
+            rgb(BUTTON_FG),
+            rgba(BUTTON_HOVER),
             |window| {
                 window.zoom_window();
                 // Repaint so the glyph reflects the new state even if the
@@ -269,9 +190,9 @@ pub fn window_controls(window: &Window, maximized: bool) -> AnyElement {
     }
     controls = controls.child(window_button(
         "window-close",
-        "✕",
-        rgb(CLOSE_HOVER),
-        Some(rgb(0xffffff)),
+        IconName::X,
+        rgb(BUTTON_FG),
+        rgba(CLOSE_HOVER),
         |window| window.remove_window(),
     ));
     controls.into_any_element()
