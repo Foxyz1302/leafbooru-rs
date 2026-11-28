@@ -139,3 +139,16 @@ tree, below dialogs (deferred at 10) and tooltips/popups.
   `12121acc` covers the 1 px border rim on frames without a sample.
 - Status/`Retry`/`Sign in` moved out of the old paging footer into the bar, so
   the grid gets the whole body height; the paging footer no longer exists.
+
+### Bar layout, take 2 (after the first build looked flat)
+
+- Width capped at 900 and centred in the window content box: a full-bleed bar on
+  a 1920 px window is all drag-area and reads as a slab. The frost sample rect
+  follows the bar's x.
+- No sheen gradient, border down to `ffffff14`, `shadow_lg()` for separation,
+  tind down to `0b0b1266`: the blurred colours are the surface, the tint only
+  keeps text readable. The bevel + heavy tint was the "Vista" look.
+- `WaterfallGrid::set_top_inset(BAR_SPACE)` shifts every tile down inside the
+  scroll content (and grows `content_height`), so the first row is not hidden
+  at rest — Flutter's `SliverPersistentHeader` behaviour; scrolled content still
+  passes under the bar. `scroll_to_index` lands a tile below the chrome.

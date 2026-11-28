@@ -147,6 +147,10 @@ pub struct WaterfallGrid {
     scroll: ScrollHandle,
     viewport: Size<Pixels>,
     content_width: f32,
+    /// Blank space above the first tile inside the scroll content, so floating
+    /// chrome (the app bar) does not hide the first row at rest. Scrolled
+    /// content still passes under the chrome.
+    top_inset: f32,
     visible: Range<usize>,
     last_offset: f32,
     layout_dirty: bool,
@@ -196,7 +200,7 @@ impl WaterfallGrid {
     pub fn new(max_tile_extent: f32, spacing: f32, cx: &mut Context<Self>) -> Self {
         let _ = cx;
         Self { items: Vec::new(), by_id: HashMap::new(), layout: Layout::empty(), scroll: ScrollHandle::new(),
-            viewport: size(px(0.), px(0.)), content_width: 0.0, visible: 0..0, last_offset: 0.0,
+            viewport: size(px(0.), px(0.)), content_width: 0.0, top_inset: 0.0, visible: 0..0, last_offset: 0.0,
             layout_dirty: false, band_dirty: false, near_end_sent: false, max_tile_extent, spacing,
             layout_mode: GridLayoutMode::Waterfall,
             justified_target: justified::DEFAULT_JUSTIFIED_TARGET,
@@ -323,7 +327,8 @@ impl WaterfallGrid {
 
     pub fn scroll_to_index(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(tile) = self.layout.tiles.get(index) else { return };
-        let y = tile.y.max(0.0);
+        // Land the tile just below the floating chrome, not under it.
+        let y = (tile.y - self.top_inset).max(0.0);
         self.scroll.set_offset(point(px(0.), px(-y)));
         self.cancel_scroll_anim();
         self.last_offset = y;
@@ -448,6 +453,19 @@ impl WaterfallGrid {
             overlay::box_blur_rgba(out, width, height, blur_radius as i32);
         }
         sampled
+    }
+
+    /// Blank space above the first tile, inside the scroll content. Use it for
+    /// floating chrome that would otherwise cover the first row at rest.
+    pub fn set_top_inset(&mut self, inset: f32, cx: &mut Context<Self>) {
+        let inset = inset.max(0.0);
+        if (self.top_inset - inset).abs() < 0.5 {
+            return;
+        }
+        self.top_inset = inset;
+        self.layout_dirty = true;
+        self.band_dirty = true;
+        cx.notify();
     }
 
     /// Enable/disable the blurred backdrop behind tile chips.
@@ -868,10 +886,17 @@ impl Render for WaterfallGrid {
         }
         let layout_recomputed = if self.layout_dirty && self.content_width > 0.0 {
             let aspects: Vec<f32> = self.items.iter().map(|item| item.aspect).collect();
-            self.layout = match self.layout_mode {
+            let mut layout = match self.layout_mode {
                 GridLayoutMode::Waterfall => waterfall_layout(&aspects, self.content_width, self.max_tile_extent, self.spacing),
                 GridLayoutMode::Justified => justified::justified_layout(&aspects, self.content_width, self.spacing, self.justified_target, self.justified_max),
             };
+            if self.top_inset > 0.0 {
+                for tile in &mut layout.tiles {
+                    tile.y += self.top_inset;
+                }
+                layout.content_height += self.top_inset;
+            }
+            self.layout = layout;
             self.layout_dirty = false;
             self.band_dirty = true;
             true

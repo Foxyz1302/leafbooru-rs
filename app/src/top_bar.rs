@@ -22,9 +22,14 @@ use crate::grid_view::{BarAction, BarStatus};
 use crate::root::{AppRoot, Page};
 use crate::titlebar;
 
-/// Bar height and its distance from the window edges.
+/// Bar height, its distance from the window edges, and the width it stops
+/// growing at — a 1920 px window should not turn the bar into a slab with a
+/// void in the middle (the Flutter reference caps its header the same way).
 pub const BAR_HEIGHT: f32 = 44.0;
 pub const BAR_MARGIN: f32 = 8.0;
+pub const BAR_MAX_WIDTH: f32 = 900.0;
+/// Vertical space the bar claims from the scroll content.
+pub const BAR_SPACE: f32 = BAR_MARGIN + BAR_HEIGHT + 8.0;
 /// Frost sample size and blur radius; coarse on purpose — see the comment in
 /// `GridView::sample_backdrop` and the pill's history in `docs/24-FROSTED-GLASS.md`.
 const OUT_W: u32 = 128;
@@ -43,9 +48,17 @@ impl AppRoot {
         let mobile = gpui_kit::is_mobile();
         // Only desktops can own their chrome; mobile's backend need not answer.
         let client = !mobile && titlebar::is_client(window);
-        let width = (window.viewport_size().width.as_f32() - BAR_MARGIN * 2.0).max(240.0);
+        let insets = window.insets().effective();
+        let available = (window.viewport_size().width
+            - insets.left
+            - insets.right)
+            .as_f32();
+        let width = (available - BAR_MARGIN * 2.0)
+            .min(BAR_MAX_WIDTH)
+            .max(240.0);
+        let bar_x = ((available - width) * 0.5).max(0.0);
 
-        self.sync_bar_backdrop(width, window, cx);
+        self.sync_bar_backdrop(bar_x, width, window, cx);
         let backdrop = self.bar_backdrop.clone();
         let corners = px(BAR_HEIGHT * 0.5);
         let backdrop_canvas = backdrop.map(|image| {
@@ -148,7 +161,7 @@ impl AppRoot {
             .occlude()
             .absolute()
             .top(px(BAR_MARGIN))
-            .left(px(BAR_MARGIN))
+            .left(px(bar_x))
             .w(px(width))
             .h(px(BAR_HEIGHT))
             .flex()
@@ -156,26 +169,22 @@ impl AppRoot {
             .gap_2()
             .px_2()
             .rounded_full()
+            // One hairline and a soft shadow instead of a bevel: the surface
+            // itself is the frost, everything else only separates it from the
+            // grid.
             .border_1()
-            .border_color(rgba(0xffffff26))
-            // Base fill under the frost: a frame without a sample, and the 1 px
-            // border rim, still read as glass rather than the raw grid.
-            .bg(rgba(0x12121acc))
+            .border_color(rgba(0xffffff14))
+            .shadow_lg()
+            // Base fill under the frost: a frame without a sample (and the 1 px
+            // border rim) still read as a surface rather than the raw grid.
+            .bg(rgba(0x15151bcc))
             .text_color(foreground);
         bar = bar.children(backdrop_canvas);
         bar = bar
-            .child(div().absolute().inset_0().rounded_full().bg(rgba(0x0b0b12a0)))
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .rounded_full()
-                    .bg(linear_gradient(
-                        180.0,
-                        linear_color_stop(rgba(0xffffff1c), 0.0),
-                        linear_color_stop(rgba(0xffffff00), 0.55),
-                    )),
-            )
+            // Light tint only: the blurred grid colours should read through the
+            // glass. The old full-strength tint plus a sheen gradient is what
+            // made the bar look like an inert dark slab.
+            .child(div().absolute().inset_0().rounded_full().bg(rgba(0x0b0b12_66)))
             .child(left)
             .child(field)
             .child(settings);
@@ -188,7 +197,13 @@ impl AppRoot {
     }
 
     /// Re-composite the frost whenever the content behind the bar moved.
-    fn sync_bar_backdrop(&mut self, width: f32, window: &mut Window, cx: &mut Context<Self>) {
+    fn sync_bar_backdrop(
+        &mut self,
+        bar_x: f32,
+        width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.page != Page::Grid {
             if let Some(previous) = self.bar_backdrop.take() {
                 let _ = window.drop_image(previous);
@@ -209,7 +224,7 @@ impl AppRoot {
         // The grid spans the window content box, so the bar's window rect is
         // also its rect in grid-viewport coordinates.
         let rect = Bounds::new(
-            point(px(BAR_MARGIN + 1.0), px(BAR_MARGIN + 1.0)),
+            point(px(bar_x + 1.0), px(BAR_MARGIN + 1.0)),
             size(px(width - 2.0), px(BAR_HEIGHT - 2.0)),
         );
         let sampled = self

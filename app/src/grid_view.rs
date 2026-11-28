@@ -233,8 +233,13 @@ impl GridView {
             .update(cx, |grid, cx| grid.set_layout_mode(startup_layout, cx));
         let smooth = view.smooth_scroll;
         let drag = view.drag_scroll;
-        view.grid
-            .update(cx, |grid, cx| grid.set_scroll_options(smooth, drag, cx));
+        view.grid.update(cx, |grid, cx| {
+            grid.set_scroll_options(smooth, drag, cx);
+            // Reserve the app bar's space inside the scroll content so the first
+            // row is not hidden under it at rest (Flutter's sliver-header
+            // behaviour); scrolled content still passes under the bar.
+            grid.set_top_inset(crate::top_bar::BAR_SPACE, cx);
+        });
 
         let remembered = view.model.query();
         match choice {
