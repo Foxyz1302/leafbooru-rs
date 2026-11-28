@@ -17,6 +17,8 @@ use gpui::*;
 use leafbooru_core::models::{MediaVariant, Post};
 use leaf_widgets::WaterfallGrid;
 
+use crate::model::format_bytes;
+
 use super::{DetailView, MediaResult};
 
 impl DetailView {
@@ -60,9 +62,17 @@ impl DetailView {
 
             let tx = self.media_tx.clone();
             let model = Arc::clone(&self.model);
+            let progress_model = Arc::clone(&self.model);
             let is_video = post.is_video();
             std::thread::spawn(move || {
-                let result = model.media_path(id, MediaVariant::Full, is_video);
+                // The worker cannot touch `DetailView`; it publishes the byte
+                // count on the shared model and the detail timer picks it up
+                // (see the hook in `drain_previews`).
+                let mut report = |done: u64, total: Option<u64>| {
+                    progress_model.note_detail_progress(id, done, total);
+                };
+                let result =
+                    model.media_path_with_progress(id, MediaVariant::Full, is_video, &mut report);
                 let _ = tx.send(MediaResult { request, id, result });
             });
         }
@@ -134,6 +144,10 @@ impl DetailView {
         self.preview_paths.retain(|id, _| active.contains(id));
         self.preview_pending.retain(|id, _| active.contains(id));
         self.preview_failed.retain(|id| active.contains(id));
+        // Drop progress for posts that no longer have a worker in flight, so a
+        // stalled bar can never outlive its request.
+        self.model
+            .retain_detail_progress(|id| self.pending.contains_key(&id));
     }
 
     /// Feed the asset loader for every path whose image is not decoded yet.
@@ -203,6 +217,11 @@ impl DetailView {
             let is_video = post.is_video();
             std::thread::spawn(move || {
                 let result = model.media_path(id, MediaVariant::Thumbnail, is_video);
+                // Sankaku previews are AVIF and Android has no dav1d: run the
+                // same platform transcode the grid worker uses, or the ambient
+                // never appears before the full image.
+                #[cfg(target_os = "android")]
+                let result = result.and_then(crate::grid_view::avif::transcode_if_needed);
                 let _ = tx.send(MediaResult { request, id, result });
             });
         }
@@ -294,6 +313,13 @@ impl DetailView {
                     self.preview_failed.insert(received.id);
                 }
             }
+            changed = true;
+        }
+        // Full-image downloads publish progress on `AppModel` (the only handle
+        // the worker shares), not on a channel. The detail timer calls this
+        // every tick while `pending` is non-empty, so this is the poll point
+        // that turns a new byte count into a repaint. No blocking work.
+        if self.model.take_detail_progress_update() {
             changed = true;
         }
         if changed {
@@ -487,6 +513,22 @@ impl DetailView {
         } else {
             "Loading full image…"
         };
+        let progress = self.model.detail_progress(id);
+        // A determinate bar only while bytes remain. A disk-cache hit reports
+        // `done == total` immediately: the spinner covers the decode instead of
+        // flashing a full bar, and an abandoned download cannot leave a stale
+        // partial bar once its worker is gone.
+        let determinate = progress.and_then(|progress| {
+            let total = progress.total.filter(|total| *total > 0)?;
+            (progress.done < total).then_some((progress.done, total))
+        });
+        // Bytes so far, only when no total was announced (a cache hit reports
+        // `done == total`, which must keep the plain indeterminate look).
+        let unknown_total_bytes = progress
+            .filter(|progress| progress.total.is_none())
+            .map(|progress| progress.done)
+            .filter(|done| *done > 0);
+
         let mut view = div()
             .id(("detail-loading", id))
             .size_full()
@@ -496,17 +538,59 @@ impl DetailView {
             .justify_center()
             .gap_2();
         // Only the centre slot animates: three offscreen spinners would keep
-        // the whole view repainting at 20 fps while a page is loading.
-        if is_current {
+        // the whole view repainting at 20 fps while a page is loading. A
+        // determinate bar is static data, so it is drawn on every slot.
+        if is_current && determinate.is_none() {
             view = view.child(spinner(("detail-spinner", id), 24.0));
         }
-        view.child(
+        view = view.child(
             div()
                 .text_sm()
                 .text_color(rgb(0x9a9aa4))
                 .child(label),
-        )
-        .into_any_element()
+        );
+        if let Some((done, total)) = determinate {
+            let fraction = (done as f32 / total as f32).clamp(0.0, 1.0);
+            let percent = (fraction * 100.0).round() as u32;
+            view = view
+                .child(
+                    // Thin determinate bar: a track plus a fraction-width fill.
+                    div()
+                        .w(px(180.))
+                        .h(px(3.))
+                        .flex_none()
+                        .overflow_hidden()
+                        .rounded_full()
+                        .bg(rgba(0xffffff1f))
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(fraction))
+                                .rounded_full()
+                                .bg(rgb(0x60a5fa)),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x8a8a96))
+                        .child(format!(
+                            "{} / {} · {percent}%",
+                            format_bytes(done),
+                            format_bytes(total)
+                        )),
+                );
+        } else if let Some(done) = unknown_total_bytes {
+            // No `Content-Length`: keep the indeterminate spinner, but show
+            // how much has arrived so a slow link still reads as progress.
+            view = view.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x8a8a96))
+                    .child(format!("{} downloaded", format_bytes(done))),
+            );
+        }
+        view.into_any_element()
     }
 
     fn error_view(&self, post: &Post, error: &str, cx: &mut Context<Self>) -> AnyElement {

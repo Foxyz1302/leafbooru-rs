@@ -13,7 +13,7 @@ use gpui_kit::component::ActiveTheme;
 
 use crate::detail_view::{DetailEvent, DetailView};
 use crate::grid_view::{GridEvent, GridView};
-use crate::model::AppModel;
+use crate::model::{format_bytes, AppModel};
 use crate::settings::{SettingsEvent, SettingsView};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -468,6 +468,31 @@ impl Render for AppRoot {
                 }
                 block.into_any_element()
             });
+            // Thumbnail throughput, on the grid page only: the detail viewer
+            // does not run the thumbnail pool and must not show stale numbers.
+            let thumb_block: Option<AnyElement> = if self.page == Page::Grid {
+                let stats = self.model.thumb_stats();
+                (stats.completed > 0 || stats.pending > 0).then(|| {
+                    let block = div()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .text_xs()
+                        .text_color(gpui::rgb(0xe6d9b8))
+                        .child(format!(
+                            "thumbs {} · {}",
+                            stats.completed,
+                            format_bytes(stats.bytes)
+                        ));
+                    let mut second = format!("{:.0} ms avg", stats.avg_ms);
+                    if stats.pending > 0 {
+                        second.push_str(&format!(" · {} queued", stats.pending));
+                    }
+                    block.child(second).into_any_element()
+                })
+            } else {
+                None
+            };
             div()
                 .absolute()
                 .top(insets.top
@@ -508,6 +533,7 @@ impl Render for AppRoot {
                         )),
                 )
                 .children(video_block)
+                .children(thumb_block)
         });
         {
             use std::sync::atomic::{AtomicBool, Ordering};
@@ -528,6 +554,11 @@ impl Render for AppRoot {
         if let Some(detail) = self.detail.clone() {
             detail.update(cx, |detail, cx| {
                 detail.set_safe_area(insets.top.as_f32(), insets.bottom.as_f32(), cx);
+            });
+        }
+        if let Some(settings) = self.settings.clone() {
+            settings.update(cx, |settings, cx| {
+                settings.set_safe_area(insets.top.as_f32(), insets.bottom.as_f32(), cx);
             });
         }
         let body: AnyElement = match (&self.page, &self.detail) {
@@ -603,17 +634,7 @@ impl Render for AppRoot {
                     .min_h(px(0.))
                     .child(body),
             )
-            .children(settings.map(|layer| {
-                // Modals keep clear of the system bars.
-                div()
-                    .absolute()
-                    .top(insets.top)
-                    .bottom(insets.bottom)
-                    .left(insets.left)
-                    .right(insets.right)
-                    .child(layer)
-                    .into_any_element()
-            }))
+            .children(settings)
             .children(hud)
             .children(self.toast_layer(insets.bottom + px(16.)))
             // Deferred so no grid paint can land on the glass.

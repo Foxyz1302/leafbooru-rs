@@ -6,7 +6,7 @@
 //! from a 50 ms poll tick (never from `render`).
 
 #[cfg(target_os = "android")]
-mod avif;
+pub(crate) mod avif;
 mod items;
 mod thumbs;
 mod ui;

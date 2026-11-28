@@ -32,6 +32,7 @@ impl GridView {
         for stale in self.thumb_queue.drain() {
             if stale.generation == self.current_gen {
                 self.thumb_pending.remove(&stale.id);
+                self.model.note_thumb_cancelled(stale.generation, stale.id);
             }
         }
         let count = self.model.post_count();
@@ -67,6 +68,7 @@ impl GridView {
                 continue;
             }
             self.thumb_pending.insert(id);
+            self.model.note_thumb_requested(self.current_gen, id);
             needed.push((id, post.is_video()));
         }
         for (id, path) in restore {
@@ -102,12 +104,21 @@ impl GridView {
                     self.thumb_pending.remove(&result.id);
                     match result.path {
                         Ok(path) => {
+                            // HUD counters: cache file size + request-to-ready
+                            // latency (the path is a local cache file by now).
+                            let bytes = std::fs::metadata(&path)
+                                .map(|meta| meta.len())
+                                .unwrap_or(0);
+                            self.model
+                                .note_thumb_loaded(result.generation, result.id, bytes);
                             self.thumb_paths.insert(result.id, path.clone());
                             self.grid.update(cx, |grid, cx| {
                                 grid.set_item_image(result.id, &path, window, cx)
                             });
                         }
                         Err(err) => {
+                            self.model
+                                .note_thumb_failed(result.generation, result.id);
                             self.thumb_failed.insert(result.id);
                             self.grid.update(cx, |grid, cx| {
                                 grid.update_item(

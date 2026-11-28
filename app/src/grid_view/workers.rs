@@ -116,7 +116,8 @@ pub(super) fn spawn_thumbnail_pool(
                     worker_model.media_path(request.id, MediaVariant::Thumbnail, request.is_video);
                 // Android has no native AVIF decoder in the Rust image crate
                 // (dav1d is desktop-only). The platform can decode AVIF from
-                // Android 12; swap the path for a cached PNG sidecar.
+                // Android 12; swap the path for a cached JPEG sidecar (PNG
+                // only when the preview has alpha).
                 #[cfg(target_os = "android")]
                 let path = path.and_then(avif::transcode_if_needed);
                 if results

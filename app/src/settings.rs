@@ -66,6 +66,9 @@ pub struct SettingsView {
     volume: Entity<SliderState>,
     justified_height: Entity<SliderState>,
     tile_width: Entity<SliderState>,
+    /// System bar insets: the scrim is full bleed, only the panel is inset.
+    safe_top: f32,
+    safe_bottom: f32,
     cache_size: Option<(u64, bool)>,
     cache_status: Option<String>,
     clearing: bool,
@@ -79,6 +82,16 @@ pub struct SettingsView {
 }
 
 impl SettingsView {
+    /// System bar insets: the scrim is full bleed, the panel is not.
+    pub(crate) fn set_safe_area(&mut self, top: f32, bottom: f32, cx: &mut Context<Self>) {
+        if (self.safe_top - top).abs() < 0.5 && (self.safe_bottom - bottom).abs() < 0.5 {
+            return;
+        }
+        self.safe_top = top;
+        self.safe_bottom = bottom;
+        cx.notify();
+    }
+
     pub fn new(model: Arc<AppModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = model
             .settings
@@ -151,6 +164,8 @@ impl SettingsView {
             volume,
             justified_height,
             tile_width,
+            safe_top: 0.0,
+            safe_bottom: 0.0,
             cache_size: None,
             cache_status: None,
             clearing: false,
@@ -513,7 +528,11 @@ impl Render for SettingsView {
             .flex()
             .items_center()
             .justify_center()
-            .p(px(if mobile { 8. } else { 16. }))
+            // The scrim covers the whole window; only the panel keeps clear of
+            // the system bars.
+            .px(px(if mobile { 8. } else { 16. }))
+            .pt(px(self.safe_top + if mobile { 8. } else { 16. }))
+            .pb(px(self.safe_bottom + if mobile { 8. } else { 16. }))
             .bg(rgba(0x000000a0))
             .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
             .child(panel)

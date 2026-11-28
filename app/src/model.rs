@@ -1,9 +1,11 @@
 //! Shared application model: source + paging state, settings, generation
 //! guards. Views borrow it briefly; never hold a lock across a frame.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
 use anyhow::Result;
 use leafbooru_core::cache::DiskCache;
@@ -22,6 +24,47 @@ use leaf_media::VideoStats;
 pub const PAGE_SIZE: u32 = 20;
 /// Anonymous Sankaku browsing stops at 200 posts.
 pub const GUEST_POST_CAP: usize = 200;
+
+/// Determinate download progress for one detail media request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DownloadProgress {
+    /// Bytes written to the cache so far.
+    pub done: u64,
+    /// `Content-Length`, or the finished size when the source reported no
+    /// total. `None` while the header is absent and bytes are still arriving.
+    pub total: Option<u64>,
+}
+
+/// Thumbnail throughput for the diagnostics HUD (grid page only).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ThumbStats {
+    /// Thumbnails that finished since the app started.
+    pub completed: u64,
+    /// Requests issued but not completed yet (queue plus in flight).
+    pub pending: u64,
+    /// Bytes written by the completed thumbnails (cache file sizes).
+    pub bytes: u64,
+    /// Mean request-to-ready latency.
+    pub avg_ms: f32,
+}
+
+/// Compact byte size for the UI: `512 B`, `1.5 KB`, `3.2 MB`, `1.25 GB`.
+/// Mirrors the Flutter `_formatBytes` used by the tile overlay (that copy is
+/// module-private in `leaf-widgets`, and core has no formatter).
+pub(crate) fn format_bytes(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = KB * 1024;
+    const GB: u64 = MB * 1024;
+    if bytes < KB {
+        format!("{bytes} B")
+    } else if bytes < MB {
+        format!("{:.1} KB", bytes as f64 / KB as f64)
+    } else if bytes < GB {
+        format!("{:.1} MB", bytes as f64 / MB as f64)
+    } else {
+        format!("{:.2} GB", bytes as f64 / GB as f64)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceChoice {
@@ -83,6 +126,13 @@ struct Inner {
     choice: SourceChoice,
 }
 
+/// Queue/in-flight thumbnail requests, keyed by post id with the moment the
+/// request was issued, plus the search generation they belong to.
+struct ThumbTrack {
+    generation: u64,
+    started: HashMap<PostId, Instant>,
+}
+
 /// Shared, thread-safe application state. Every view holds an `Arc<AppModel>`.
 pub struct AppModel {
     inner: Mutex<Inner>,
@@ -101,6 +151,18 @@ pub struct AppModel {
     ///     `self.model.set_video_stats(None);`
     video_stats: Mutex<Option<VideoStats>>,
     search_gen: AtomicU64,
+    /// Detail media download progress, keyed by post id and written by the
+    /// worker thread. Polled by the detail timer; never read under the UI lock.
+    detail_progress: Mutex<HashMap<PostId, DownloadProgress>>,
+    /// Bumped on progress writes so the detail tick knows to repaint.
+    detail_progress_rev: AtomicU64,
+    /// Last revision the detail tick consumed.
+    detail_progress_seen: AtomicU64,
+    /// Queue/in-flight thumbnail requests for the HUD.
+    thumb_track: Mutex<ThumbTrack>,
+    thumb_completed: AtomicU64,
+    thumb_bytes: AtomicU64,
+    thumb_micros: AtomicU64,
 }
 
 impl AppModel {
@@ -136,6 +198,16 @@ impl AppModel {
             cache_root,
             video_stats: Mutex::new(None),
             search_gen: AtomicU64::new(1),
+            detail_progress: Mutex::new(HashMap::new()),
+            detail_progress_rev: AtomicU64::new(0),
+            detail_progress_seen: AtomicU64::new(0),
+            thumb_track: Mutex::new(ThumbTrack {
+                generation: 0,
+                started: HashMap::new(),
+            }),
+            thumb_completed: AtomicU64::new(0),
+            thumb_bytes: AtomicU64::new(0),
+            thumb_micros: AtomicU64::new(0),
         })
     }
 
@@ -286,6 +358,151 @@ impl AppModel {
             .is_some()
     }
 
+    // ------------------------------------------------- detail download progress
+
+    /// Worker-safe: record how many bytes of a full-media download have landed.
+    /// Only a coarse delta bumps the revision, so a fast link cannot ask the
+    /// detail view to repaint more than about once per 64 KiB.
+    pub fn note_detail_progress(&self, id: PostId, done: u64, total: Option<u64>) {
+        let next = DownloadProgress { done, total };
+        let notify = {
+            let mut map = self
+                .detail_progress
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match map.insert(id, next) {
+                None => true,
+                Some(prev) => {
+                    prev.total != next.total
+                        || next.done.saturating_sub(prev.done) >= 64 * 1024
+                        || next.total.is_some_and(|total| {
+                            next.done >= total && prev.done < total
+                        })
+                }
+            }
+        };
+        if notify {
+            self.detail_progress_rev.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// Latest recorded download progress for `id`, if a download started.
+    pub fn detail_progress(&self, id: PostId) -> Option<DownloadProgress> {
+        self.detail_progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .copied()
+    }
+
+    /// Keep progress only for ids the detail view still has a worker in flight
+    /// for. Called from the detail render pass, so a finished, failed or
+    /// evicted post cannot leave a stalled bar behind.
+    pub fn retain_detail_progress(&self, keep: impl Fn(u64) -> bool) {
+        self.detail_progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|id, _| keep(*id));
+    }
+
+    /// True once per progress revision. The detail tick calls this to repaint
+    /// the loading bar without any blocking work in `render`.
+    pub fn take_detail_progress_update(&self) -> bool {
+        let revision = self.detail_progress_rev.load(Ordering::Acquire);
+        self.detail_progress_seen.swap(revision, Ordering::AcqRel) != revision
+    }
+
+    // --------------------------------------------------------- thumbnail stats
+
+    /// Record a queued thumbnail request. A new search generation starts a new
+    /// pending set; the cumulative counters keep running.
+    pub fn note_thumb_requested(&self, generation: u64, id: PostId) {
+        let mut track = self
+            .thumb_track
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if track.generation != generation {
+            track.generation = generation;
+            track.started.clear();
+        }
+        track.started.entry(id).or_insert_with(Instant::now);
+    }
+
+    /// A queued request was discarded before a worker started it (the visible
+    /// band moved). It never completes, so drop it from the pending count.
+    pub fn note_thumb_cancelled(&self, generation: u64, id: PostId) {
+        let mut track = self
+            .thumb_track
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if track.generation == generation {
+            track.started.remove(&id);
+        }
+    }
+
+    /// A thumbnail request failed; it leaves the pending set and is not
+    /// counted as a completed load.
+    pub fn note_thumb_failed(&self, generation: u64, id: PostId) {
+        let mut track = self
+            .thumb_track
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if track.generation == generation {
+            track.started.remove(&id);
+        }
+    }
+
+    /// A thumbnail is on disk: count the load and its request-to-ready
+    /// latency. `bytes` is the cache file size.
+    pub fn note_thumb_loaded(&self, generation: u64, id: PostId, bytes: u64) {
+        let micros = {
+            let mut track = self
+                .thumb_track
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if track.generation != generation {
+                return;
+            }
+            track
+                .started
+                .remove(&id)
+                .map(|start| start.elapsed().as_micros() as u64)
+                .unwrap_or(0)
+        };
+        self.thumb_completed.fetch_add(1, Ordering::Relaxed);
+        self.thumb_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.thumb_micros.fetch_add(micros, Ordering::Relaxed);
+    }
+
+    /// Snapshot for the HUD. `pending` ignores a stale generation so a new
+    /// search starts from zero without waiting for the old results.
+    pub fn thumb_stats(&self) -> ThumbStats {
+        let completed = self.thumb_completed.load(Ordering::Relaxed);
+        let bytes = self.thumb_bytes.load(Ordering::Relaxed);
+        let micros = self.thumb_micros.load(Ordering::Relaxed);
+        let pending = {
+            let track = self
+                .thumb_track
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if track.generation == self.search_gen() {
+                track.started.len() as u64
+            } else {
+                0
+            }
+        };
+        ThumbStats {
+            completed,
+            pending,
+            bytes,
+            avg_ms: if completed > 0 {
+                micros as f32 / completed as f32 / 1000.0
+            } else {
+                0.0
+            },
+        }
+    }
+
     /// Switch source, rebuild the state, bump the generation and persist the
     /// choice. The caller re-runs the search.
     pub fn switch_source(&self, choice: SourceChoice) -> Result<()> {
@@ -327,11 +544,24 @@ impl AppModel {
         variant: MediaVariant,
         is_video: bool,
     ) -> Result<PathBuf, String> {
+        self.media_path_with_progress(id, variant, is_video, &mut |_, _| {})
+    }
+
+    /// Worker-safe media fetch that reports download progress as
+    /// `(downloaded_bytes, total_bytes)`. A disk-cache hit reports the complete
+    /// size immediately (see `AppState::media_path_with_progress`).
+    pub fn media_path_with_progress(
+        &self,
+        id: PostId,
+        variant: MediaVariant,
+        is_video: bool,
+        progress: &mut dyn FnMut(u64, Option<u64>),
+    ) -> Result<PathBuf, String> {
         let source = Arc::clone(&self.inner().source);
         let cache = DiskCache::new(&self.cache_root).map_err(|e| e.to_string())?;
         let worker = AppState::new(source, cache);
         worker
-            .media_path(id, variant, is_video)
+            .media_path_with_progress(id, variant, is_video, progress)
             .map_err(|e| e.to_string())
     }
 
