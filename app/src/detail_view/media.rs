@@ -8,6 +8,7 @@
 //! hold more than four full images.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -76,6 +77,17 @@ impl DetailView {
             if let Some(image) = self.images.remove(&id) {
                 let _ = window.drop_image(image);
             }
+        }
+
+        // Ambients are cached per post independently of `images`: a video gets
+        // one from its decoded preview and has no full image at all.
+        let stale_ambients: Vec<u64> = self
+            .ambients
+            .keys()
+            .copied()
+            .filter(|id| !active.contains(id))
+            .collect();
+        for id in stale_ambients {
             if let Some(blur) = self.ambients.remove(&id) {
                 let _ = window.drop_image(blur);
             }
@@ -93,9 +105,24 @@ impl DetailView {
             }
         }
 
+        let stale_previews: Vec<u64> = self
+            .preview_sources
+            .keys()
+            .copied()
+            .filter(|id| !active.contains(id))
+            .collect();
+        for id in stale_previews {
+            if let Some(source) = self.preview_sources.remove(&id) {
+                cx.remove_asset::<ImgResourceLoader>(&source);
+            }
+        }
+
         self.paths.retain(|id, _| active.contains(id));
         self.errors.retain(|id, _| active.contains(id));
         self.pending.retain(|id, _| active.contains(id));
+        self.preview_paths.retain(|id, _| active.contains(id));
+        self.preview_pending.retain(|id, _| active.contains(id));
+        self.preview_failed.retain(|id| active.contains(id));
     }
 
     /// Feed the asset loader for every path whose image is not decoded yet.
@@ -133,6 +160,132 @@ impl DetailView {
         }
     }
 
+    /// Request the preview (thumbnail) for every video slot that has no
+    /// ambient yet. Video posts have no decoded full image to blur, so the
+    /// letterbox ambient is built from the preview through the same worker +
+    /// `DiskCache` path the grid uses. Never blocks.
+    pub(super) fn ensure_previews(&mut self, slots: &[(usize, f32, Option<Post>)]) {
+        for (_, _, post) in slots {
+            let Some(post) = post else { continue };
+            if !post.is_video() {
+                continue;
+            }
+            let id = post.id;
+            if self.ambients.contains_key(&id)
+                || self.preview_paths.contains_key(&id)
+                || self.preview_pending.contains_key(&id)
+                || self.preview_failed.contains(&id)
+            {
+                continue;
+            }
+            // Restricted/pending posts have no preview URL; retrying cannot help.
+            if !post.has_media_urls() {
+                continue;
+            }
+            let request = self.next_preview_gen;
+            self.next_preview_gen = self.next_preview_gen.wrapping_add(1);
+            self.preview_pending.insert(id, request);
+
+            let tx = self.preview_tx.clone();
+            let model = Arc::clone(&self.model);
+            let is_video = post.is_video();
+            std::thread::spawn(move || {
+                let result = model.media_path(id, MediaVariant::Thumbnail, is_video);
+                let _ = tx.send(MediaResult { request, id, result });
+            });
+        }
+    }
+
+    /// Decode each fetched preview and blur it into the shared ambient cache.
+    /// `use_asset` decodes off the UI thread; the decoded preview texture is
+    /// dropped immediately because only the 64 px blurred copy is kept.
+    pub(super) fn decode_previews(
+        &mut self,
+        slots: &[(usize, f32, Option<Post>)],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut todo: Vec<(u64, PathBuf)> = Vec::new();
+        for (_, _, post) in slots {
+            let Some(post) = post else { continue };
+            if !post.is_video()
+                || self.ambients.contains_key(&post.id)
+                || self.preview_failed.contains(&post.id)
+            {
+                continue;
+            }
+            if let Some(path) = self.preview_paths.get(&post.id) {
+                todo.push((post.id, path.clone()));
+            }
+        }
+
+        for (id, path) in todo {
+            let source = self
+                .preview_sources
+                .entry(id)
+                .or_insert_with(|| Resource::from(path));
+            match window.use_asset::<ImgResourceLoader>(&*source, &mut *cx) {
+                Some(Ok(image)) => {
+                    let blurred = WaterfallGrid::blurred_backdrop(&image);
+                    let _ = window.drop_image(image);
+                    if let Some(source) = self.preview_sources.remove(&id) {
+                        cx.remove_asset::<ImgResourceLoader>(&source);
+                    }
+                    self.preview_paths.remove(&id);
+                    match blurred {
+                        Some(blurred) => {
+                            if let Some(previous) = self.ambients.insert(id, blurred) {
+                                let _ = window.drop_image(previous);
+                            }
+                        }
+                        None => {
+                            self.preview_failed.insert(id);
+                        }
+                    }
+                }
+                Some(Err(_)) => {
+                    // No preview: the letterbox stays flat, never an error view.
+                    self.preview_failed.insert(id);
+                    self.preview_paths.remove(&id);
+                    if let Some(source) = self.preview_sources.remove(&id) {
+                        cx.remove_asset::<ImgResourceLoader>(&source);
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
+    /// Move finished preview fetches into `preview_paths`. Called from the
+    /// main timer; generations keep a result from an old slot inert.
+    pub(super) fn drain_previews(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut changed = false;
+        loop {
+            let received = match self.preview_rx.try_recv() {
+                Ok(message) => message,
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+            };
+            if self.preview_pending.get(&received.id) != Some(&received.request) {
+                continue;
+            }
+            self.preview_pending.remove(&received.id);
+            match received.result {
+                Ok(path) => {
+                    self.preview_paths.insert(received.id, path);
+                }
+                Err(_) => {
+                    self.preview_failed.insert(received.id);
+                }
+            }
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+        changed
+    }
+
     /// The element for one pager slot. The caller positions it; this returns
     /// the media, loading or error layer filling it.
     pub(super) fn slot_content(
@@ -143,16 +296,23 @@ impl DetailView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if post.is_video() {
-            if !is_current {
-                return div().size_full().into_any_element();
-            }
-            if self.video.error.is_some() && !self.video_is_active() {
-                return self.video_error_view(cx);
-            }
-            if self.video_is_active() {
-                return self.video_canvas();
-            }
-            return self.loading_view(post, true);
+            // The ambient comes from the preview and can paint before (and
+            // without) a video frame, so the letterbox is never flat black.
+            let ambient = self.ambient_layer(post.id);
+            let content = if !is_current {
+                div().size_full().into_any_element()
+            } else if self.video.error.is_some() && !self.video_is_active() {
+                self.video_error_view(cx)
+            } else if self.video_is_active() {
+                self.video_canvas()
+            } else {
+                self.loading_view(post, true)
+            };
+            return div()
+                .size_full()
+                .children(ambient)
+                .child(content)
+                .into_any_element();
         }
 
         if is_current {
@@ -221,6 +381,13 @@ impl DetailView {
                 let _ = window.drop_image(previous);
             }
         }
+        self.ambient_layer(post_id)
+    }
+
+    /// Paint the cached blurred copy for `post_id`, if one exists. Shared by
+    /// images (built from the decoded full image) and videos (built from the
+    /// decoded preview).
+    fn ambient_layer(&self, post_id: u64) -> Option<AnyElement> {
         let blurred = self.ambients.get(&post_id).cloned()?;
         let image_size = blurred.size(0);
         let (iw, ih) = (

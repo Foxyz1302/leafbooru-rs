@@ -37,6 +37,9 @@ use mpv_engine::{Engine, PlaybackEvent};
 use crate::swizzle::{contain_bounds, fit_render_size, rgba_to_bgra};
 
 mod buffer;
+mod stats;
+
+pub use stats::VideoStats;
 
 /// What mpv should play.
 ///

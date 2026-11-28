@@ -33,7 +33,7 @@
 mod player;
 mod swizzle;
 
-pub use player::{VideoPlayer, VideoSource};
+pub use player::{VideoPlayer, VideoSource, VideoStats};
 
 // The size math is internal, but keeping it exported for tests and future
 // callers (e.g. an Android surface path) costs nothing.

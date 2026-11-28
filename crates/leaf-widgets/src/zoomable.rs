@@ -12,6 +12,13 @@ const DOUBLE_TAP_SCALE: f32 = 2.5;
 const ZOOM_DURATION: f32 = 0.2;
 const MAX_STEP: f32 = 0.033;
 const ZOOMED_EPS: f32 = 1.001;
+/// Release velocity below this (logical px/s) is not a fling.
+const FLING_MIN_VELOCITY: f32 = 60.0;
+/// A pan speed below this (logical px/s) has settled.
+const FLING_STOP_VELOCITY: f32 = 12.0;
+/// Exponential decay rate for the release fling (1/s). At 4/s a 2000 px/s
+/// fling is down to the stop threshold in ~0.5 s: a short, one-shot coast.
+const PAN_FRICTION: f32 = 4.0;
 struct ZoomAnim {
     from_scale: f32,
     from_tx: f32,
@@ -20,6 +27,13 @@ struct ZoomAnim {
     to_tx: f32,
     to_ty: f32,
     elapsed: f32,
+}
+/// A release-velocity pan coast: translation advances at a decaying velocity
+/// until it is slow or hits a clamp edge.
+#[derive(Clone, Copy)]
+struct PanInertia {
+    vx: f32,
+    vy: f32,
 }
 #[derive(Clone, Copy)]
 struct PinchAnchor {
@@ -43,6 +57,7 @@ pub struct ZoomState {
     content: Size<Pixels>,
     anim: Option<ZoomAnim>,
     pinch: Option<PinchAnchor>,
+    inertia: Option<PanInertia>,
 }
 impl Default for ZoomState {
     fn default() -> Self {
@@ -59,6 +74,7 @@ impl ZoomState {
             content: size(px(0.), px(0.)),
             anim: None,
             pinch: None,
+            inertia: None,
         }
     }
     pub fn scale(&self) -> f32 {
@@ -100,6 +116,12 @@ impl ZoomState {
         self.ty = 0.0;
         self.anim = None;
         self.pinch = None;
+        self.inertia = None;
+    }
+    /// Stop a release-velocity pan without moving anything (a new gesture is
+    /// taking over).
+    pub fn stop_pan(&mut self) {
+        self.inertia = None;
     }
     /// A two-finger gesture began around `center` (window-local).
     pub fn begin_pinch(&mut self, center: Point<Pixels>) {
@@ -107,6 +129,7 @@ impl ZoomState {
             return;
         }
         self.anim = None;
+        self.inertia = None;
         let (origin_x, origin_y) = self.image_origin();
         let point = point(
             (center.x.as_f32() - origin_x) / self.scale,
@@ -165,6 +188,7 @@ impl ZoomState {
             return false;
         }
         self.anim = None;
+        self.inertia = None;
         let mut moved = false;
         let mut blocked = false;
         if dx != 0.0 {
@@ -216,6 +240,7 @@ impl ZoomState {
             return false;
         }
         self.pinch = None;
+        self.inertia = None;
         if reduce_motion() {
             self.scale = to_scale;
             self.tx = to_tx;
@@ -235,8 +260,59 @@ impl ZoomState {
         }
         true
     }
+    /// Pointer released with velocity `velocity` (logical px/s, positive =
+    /// right/down). Continues the pan with a decaying velocity, clamped to the
+    /// same per-axis bounds as `pan`. Returns true when a coast starts.
+    pub fn fling(&mut self, velocity: Point<Pixels>) -> bool {
+        if !self.is_zoomed() || reduce_motion() {
+            self.inertia = None;
+            return false;
+        }
+        let mut vx = velocity.x.as_f32();
+        let mut vy = velocity.y.as_f32();
+        if !vx.is_finite() || !vy.is_finite() {
+            self.inertia = None;
+            return false;
+        }
+        // A component that cannot pan, or that is already flush with the edge
+        // in its direction, contributes nothing.
+        if !self.can_pan_x() || self.at_x_edge(vx) {
+            vx = 0.0;
+        }
+        if !self.can_pan_y() || self.at_y_edge(vy) {
+            vy = 0.0;
+        }
+        if vx.hypot(vy) < FLING_MIN_VELOCITY {
+            self.inertia = None;
+            return false;
+        }
+        self.anim = None;
+        self.pinch = None;
+        self.inertia = Some(PanInertia { vx, vy });
+        true
+    }
+    fn max_tx(&self) -> f32 {
+        ((self.content.width.as_f32() * self.scale - self.viewport.width.as_f32()) * 0.5).max(0.0)
+    }
+    fn max_ty(&self) -> f32 {
+        ((self.content.height.as_f32() * self.scale - self.viewport.height.as_f32()) * 0.5).max(0.0)
+    }
+    fn at_x_edge(&self, vx: f32) -> bool {
+        let max = self.max_tx();
+        max <= 0.0 || (vx > 0.0 && self.tx >= max - 0.5) || (vx < 0.0 && self.tx <= -max + 0.5)
+    }
+    fn at_y_edge(&self, vy: f32) -> bool {
+        let max = self.max_ty();
+        max <= 0.0 || (vy > 0.0 && self.ty >= max - 0.5) || (vy < 0.0 && self.ty <= -max + 0.5)
+    }
     /// Advance any animation. Returns true while it still runs.
     pub fn tick(&mut self, dt: Duration) -> bool {
+        if self.anim.is_some() {
+            return self.tick_zoom(dt);
+        }
+        self.tick_inertia(dt)
+    }
+    fn tick_zoom(&mut self, dt: Duration) -> bool {
         let Some(anim) = self.anim.as_ref() else {
             return false;
         };
@@ -269,6 +345,41 @@ impl ZoomState {
         } else {
             true
         }
+    }
+    fn tick_inertia(&mut self, dt: Duration) -> bool {
+        let Some(mut inertia) = self.inertia else {
+            return false;
+        };
+        if reduce_motion() {
+            self.inertia = None;
+            return false;
+        }
+        let step = dt.as_secs_f32().clamp(0.0, MAX_STEP);
+        if step <= 0.0 {
+            return true;
+        }
+        let dx = inertia.vx * step;
+        let dy = inertia.vy * step;
+        let (tx, ty) = self.clamp_at(self.scale, self.tx + dx, self.ty + dy);
+        // Hitting a bound kills that component, so the coast settles instead
+        // of pushing against the edge for the rest of the decay.
+        if (tx - (self.tx + dx)).abs() > 0.01 {
+            inertia.vx = 0.0;
+        }
+        if (ty - (self.ty + dy)).abs() > 0.01 {
+            inertia.vy = 0.0;
+        }
+        self.tx = tx;
+        self.ty = ty;
+        let decay = (-PAN_FRICTION * step).exp();
+        inertia.vx *= decay;
+        inertia.vy *= decay;
+        if inertia.vx.abs() < FLING_STOP_VELOCITY && inertia.vy.abs() < FLING_STOP_VELOCITY {
+            self.inertia = None;
+            return false;
+        }
+        self.inertia = Some(inertia);
+        true
     }
     fn image_origin(&self) -> (f32, f32) {
         let width = self.content.width.as_f32() * self.scale;
@@ -455,5 +566,66 @@ mod tests {
         zoom.pinch(point(px(400.0), px(300.0)), 1.0005);
         zoom.end_pinch();
         assert_close(zoom.scale(), 1.0);
+    }
+    #[test]
+    fn a_tiny_release_velocity_does_not_fling() {
+        let mut zoom = zoom_state((800.0, 600.0), (400.0, 300.0));
+        zoom.begin_pinch(point(px(400.0), px(300.0)));
+        zoom.pinch(point(px(400.0), px(300.0)), 2.5);
+        zoom.end_pinch();
+        assert!(!zoom.fling(point(px(5.0), px(1.0))));
+        // At rest there is nothing to pan and no coast may start.
+        let mut identity = zoom_state((800.0, 600.0), (400.0, 300.0));
+        assert!(!identity.fling(point(px(2000.0), px(0.0))));
+    }
+    #[test]
+    fn fling_coasts_then_settles_at_the_clamp() {
+        let mut zoom = zoom_state((800.0, 600.0), (400.0, 300.0));
+        zoom.begin_pinch(point(px(400.0), px(300.0)));
+        zoom.pinch(point(px(400.0), px(300.0)), 2.5);
+        zoom.end_pinch();
+        // Content is 1000 x 750 in an 800 x 600 viewport: max translation 100
+        // on each axis, so the resting rect starts at -100.
+        assert_close(zoom.image_bounds().origin.x.as_f32(), -100.0);
+        assert!(zoom.fling(point(px(2000.0), px(0.0))));
+        let mut steps = 0;
+        while zoom.tick(Duration::from_millis(8)) {
+            steps += 1;
+            assert!(steps < 1000, "fling did not settle");
+        }
+        // Flinging right stops flush with the left viewport edge.
+        assert_close(zoom.image_bounds().origin.x.as_f32(), 0.0);
+        assert!(!zoom.tick(Duration::from_millis(8)));
+    }
+    #[test]
+    fn fling_stops_at_a_wall_and_leaves_the_other_axis() {
+        let mut zoom = zoom_state((800.0, 600.0), (400.0, 300.0));
+        zoom.begin_pinch(point(px(400.0), px(300.0)));
+        zoom.pinch(point(px(400.0), px(300.0)), 2.5);
+        zoom.end_pinch();
+        // Down-left at 2000 px/s traverses ~500 px, far past both 100/75 px
+        // overflow bounds, so each axis stops flush with its clamp.
+        assert!(zoom.fling(point(px(-2000.0), px(2000.0))));
+        let mut steps = 0;
+        while zoom.tick(Duration::from_millis(8)) {
+            steps += 1;
+            assert!(steps < 1000, "fling did not settle");
+        }
+        let bounds = zoom.image_bounds();
+        assert_close(bounds.origin.x.as_f32(), -200.0);
+        assert_close(bounds.origin.y.as_f32(), 0.0);
+    }
+    #[test]
+    fn stop_pan_ends_a_coast_without_moving_further() {
+        let mut zoom = zoom_state((800.0, 600.0), (400.0, 300.0));
+        zoom.begin_pinch(point(px(400.0), px(300.0)));
+        zoom.pinch(point(px(400.0), px(300.0)), 2.5);
+        zoom.end_pinch();
+        assert!(zoom.fling(point(px(-2000.0), px(0.0))));
+        assert!(zoom.tick(Duration::from_millis(8)));
+        zoom.stop_pan();
+        let coasted = zoom.image_bounds().origin.x.as_f32();
+        assert!(!zoom.tick(Duration::from_millis(8)));
+        assert_close(zoom.image_bounds().origin.x.as_f32(), coasted);
     }
 }

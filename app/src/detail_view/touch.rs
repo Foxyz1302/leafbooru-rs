@@ -26,7 +26,9 @@ pub(super) enum DragMode {
 pub(super) struct TouchDrag {
     start: Point<Pixels>,
     last: Point<Pixels>,
-    samples: Vec<(Instant, f32)>,
+    /// Timed local positions for release velocity, shared by the pager (x)
+    /// and the zoomed pan fling (x and y).
+    samples: Vec<(Instant, f32, f32)>,
     mode: DragMode,
     moved: bool,
 }
@@ -165,6 +167,14 @@ impl DetailView {
         if event.button == MouseButton::Left {
             self.mouse_drag = Some(event.position);
             self.mouse_dragged = false;
+            // A new press stops any release coast immediately.
+            self.zoom.stop_pan();
+            self.mouse_samples.clear();
+            self.mouse_samples.push((
+                Instant::now(),
+                event.position.x.as_f32(),
+                event.position.y.as_f32(),
+            ));
         }
     }
 
@@ -182,13 +192,38 @@ impl DetailView {
             self.mouse_dragged = true;
         }
         self.mouse_drag = Some(event.position);
+        self.mouse_samples.push((
+            Instant::now(),
+            event.position.x.as_f32(),
+            event.position.y.as_f32(),
+        ));
+        if self.mouse_samples.len() > 20 {
+            self.mouse_samples.remove(0);
+        }
         if self.mouse_dragged && self.zoom.is_zoomed() && self.zoom.pan(delta) {
             cx.notify();
         }
     }
 
-    pub(super) fn on_mouse_up(&mut self) {
+    pub(super) fn on_mouse_up(
+        &mut self,
+        _event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dragged = self.mouse_dragged;
         self.mouse_drag = None;
+        if !dragged || !self.zoom.is_zoomed() {
+            self.mouse_samples.clear();
+            return;
+        }
+        let (vx, vy) = touch_velocity(&self.mouse_samples);
+        self.mouse_samples.clear();
+        if self.zoom.fling(point(px(vx), px(vy))) {
+            self.zoom_animating = true;
+            self.ensure_timer(window, cx);
+            cx.notify();
+        }
     }
 
     pub(super) fn on_pinch(
@@ -231,9 +266,10 @@ impl DetailView {
                 window.prevent_default();
                 let start = event.start_position - bounds.origin;
                 let mode = if self.zoom.is_zoomed() {
-                    // A touch-down stops any in-flight pager settle even
-                    // though a zoomed gesture starts undecided.
+                    // A touch-down stops any in-flight pager settle or pan
+                    // coast even though a zoomed gesture starts undecided.
                     self.pager.cancel_momentum();
+                    self.zoom.stop_pan();
                     DragMode::Undecided
                 } else {
                     self.pager.begin_drag(start);
@@ -242,7 +278,7 @@ impl DetailView {
                 self.drag = Some(TouchDrag {
                     start,
                     last: start,
-                    samples: vec![(Instant::now(), start.x.as_f32())],
+                    samples: vec![(Instant::now(), start.x.as_f32(), start.y.as_f32())],
                     mode,
                     moved: false,
                 });
@@ -293,7 +329,7 @@ impl DetailView {
         if !drag.moved && travel.magnitude() > f64::from(TOUCH_SLOP) {
             drag.moved = true;
         }
-        drag.samples.push((Instant::now(), position.x.as_f32()));
+        drag.samples.push((Instant::now(), position.x.as_f32(), position.y.as_f32()));
         if drag.samples.len() > 20 {
             drag.samples.remove(0);
         }
@@ -345,12 +381,12 @@ impl DetailView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        drag.samples.push((Instant::now(), position.x.as_f32()));
-        let velocity = touch_velocity(&drag.samples);
+        drag.samples.push((Instant::now(), position.x.as_f32(), position.y.as_f32()));
+        let (velocity_x, velocity_y) = touch_velocity(&drag.samples);
 
         match drag.mode {
             DragMode::Pager if drag.moved => {
-                if self.pager.end_drag(velocity) {
+                if self.pager.end_drag(velocity_x) {
                     self.ensure_timer(window, cx);
                 }
             }
@@ -360,7 +396,14 @@ impl DetailView {
                 let _ = self.pager.end_drag(0.0);
                 self.buffer_tap(drag.start, window, cx);
             }
-            DragMode::Pan => {}
+            DragMode::Pan => {
+                // Continue the pan with the release velocity; it decays and
+                // clamps exactly like `ZoomState::pan`.
+                if self.zoom.fling(point(px(velocity_x), px(velocity_y))) {
+                    self.zoom_animating = true;
+                    self.ensure_timer(window, cx);
+                }
+            }
             DragMode::Undecided => {
                 if !drag.moved {
                     self.buffer_tap(drag.start, window, cx);
@@ -393,22 +436,25 @@ impl DetailView {
     }
 }
 
-fn touch_velocity(samples: &[(Instant, f32)]) -> f32 {
-    let Some((last_time, last_x)) = samples.last().copied() else {
-        return 0.0;
+fn touch_velocity(samples: &[(Instant, f32, f32)]) -> (f32, f32) {
+    let Some((last_time, last_x, last_y)) = samples.last().copied() else {
+        return (0.0, 0.0);
     };
     let horizon = Duration::from_millis(100);
-    let mut first = (last_time, last_x);
-    for (time, x) in samples.iter().rev() {
+    let mut first = (last_time, last_x, last_y);
+    for (time, x, y) in samples.iter().rev() {
         if last_time.duration_since(*time) <= horizon {
-            first = (*time, *x);
+            first = (*time, *x, *y);
         } else {
             break;
         }
     }
     let dt = last_time.duration_since(first.0).as_secs_f32();
     if dt <= 0.001 {
-        return 0.0;
+        return (0.0, 0.0);
     }
-    ((last_x - first.1) / dt).clamp(-8000.0, 8000.0)
+    (
+        ((last_x - first.1) / dt).clamp(-8000.0, 8000.0),
+        ((last_y - first.2) / dt).clamp(-8000.0, 8000.0),
+    )
 }

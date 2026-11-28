@@ -115,6 +115,7 @@ impl DetailView {
             player.shutdown(window);
         }
         self.video.post = None;
+        self.model.set_video_stats(None);
     }
 
     /// Drain mpv events and upload a pending frame. Returns whether playback
@@ -132,6 +133,8 @@ impl DetailView {
                 redraw = player.poll(window);
                 playing = !player.is_paused();
                 error = player.take_error();
+                // Published for the debug HUD (fps, resolution, codec, decoder).
+                self.model.set_video_stats(Some(player.stats()));
             }
         }
         if redraw {

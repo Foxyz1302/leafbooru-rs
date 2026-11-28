@@ -191,8 +191,15 @@ impl AppRoot {
                         .unwrap_or(false);
                     // Only while something is actually animating: the timer
                     // itself was repainting at 2 Hz and the HUD then measured
-                    // those 500 ms gaps as frame times.
-                    if enabled && !this.perf.idle {
+                    // those 500 ms gaps as frame times. A live video player is
+                    // the exception: its stats change while the app-root frame
+                    // graph is idle (frames are painted by the detail view),
+                    // so keep the HUD refreshing at 2 Hz until it is closed.
+                    // Those gaps are still > `IDLE_GAP_MS`, so the graph is
+                    // unaffected.
+                    let video_live =
+                        this.page == Page::Detail && this.model.has_video_stats();
+                    if enabled && (!this.perf.idle || video_live) {
                         cx.notify();
                     }
                     true
@@ -391,6 +398,76 @@ impl Render for AppRoot {
                 },
             )
             .size_full();
+            // Live video stats, when a player is open. Filled by the detail
+            // view via `AppModel::set_video_stats` (see the TODO there); the
+            // block is absent wherever no player has published a snapshot.
+            // Gated on the detail page so a closed viewer cannot leave stale
+            // numbers on the grid.
+            let video_stats = if self.page == Page::Detail {
+                self.model.video_stats()
+            } else {
+                None
+            };
+            let video_block: Option<AnyElement> = video_stats.map(|stats| {
+                let fps = match stats.effective_fps() {
+                    Some(fps) => format!("{fps:>5.1} fps"),
+                    None => "-- fps".to_owned(),
+                };
+                let resolution = if stats.width > 0 && stats.height > 0 {
+                    format!("  {}x{}", stats.width, stats.height)
+                } else {
+                    String::new()
+                };
+                let codec = stats.codec.as_deref().unwrap_or("codec ?");
+                let codec_line = match stats.pixel_format.as_deref() {
+                    Some(pixel) if !pixel.is_empty() => format!("{codec} · {pixel}"),
+                    _ => codec.to_owned(),
+                };
+                let decoder = if stats.is_hardware_decoding() {
+                    format!("hw {}", stats.hwdec.as_deref().unwrap_or("?"))
+                } else {
+                    "sw".to_owned()
+                };
+                let mut decoder_line = format!(
+                    "{decoder} · drop {}+{}",
+                    stats.frame_drops, stats.decoder_drops
+                );
+                if let Some(bitrate) = stats.bitrate {
+                    decoder_line.push_str(&format!(" · {:.1} Mb/s", bitrate / 1_000_000.0));
+                }
+                let cache_line = {
+                    let mut line = String::new();
+                    if let Some(secs) = stats.cache_ahead_secs.filter(|secs| *secs > 0.0) {
+                        line.push_str(&format!("cache {secs:.1}s"));
+                    }
+                    if let Some(percent) = stats.cache_percent {
+                        if !line.is_empty() {
+                            line.push(' ');
+                        }
+                        line.push_str(&format!("{percent}%"));
+                    }
+                    if stats.buffering {
+                        if !line.is_empty() {
+                            line.push_str(" · ");
+                        }
+                        line.push_str("buffering");
+                    }
+                    (!line.is_empty()).then_some(line)
+                };
+                let mut block = div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .text_xs()
+                    .text_color(gpui::rgb(0xbfe3ff))
+                    .child(format!("video {fps}{resolution}"))
+                    .child(codec_line)
+                    .child(decoder_line);
+                if let Some(line) = cache_line {
+                    block = block.child(line);
+                }
+                block.into_any_element()
+            });
             div()
                 .absolute()
                 .top(insets.top
@@ -430,6 +507,7 @@ impl Render for AppRoot {
                             self.perf.p95_ms, self.perf.max_ms
                         )),
                 )
+                .children(video_block)
         });
         {
             use std::sync::atomic::{AtomicBool, Ordering};

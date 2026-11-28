@@ -12,7 +12,7 @@
 //! `nav` (paging, Back, keys), `sheet` (facts + tags) and `video`.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -90,6 +90,18 @@ pub struct DetailView {
     media_tx: Sender<MediaResult>,
     media_rx: Receiver<MediaResult>,
 
+    // Video letterbox ambient. A video has no decoded full image to blur, so
+    // its preview (thumbnail) is fetched instead and blurred into the same
+    // `ambients` cache. Kept separate from the full-media request state so a
+    // preview failure never surfaces as a media error.
+    preview_pending: HashMap<u64, u64>,
+    preview_paths: HashMap<u64, PathBuf>,
+    preview_sources: HashMap<u64, Resource>,
+    preview_failed: HashSet<u64>,
+    preview_tx: Sender<MediaResult>,
+    preview_rx: Receiver<MediaResult>,
+    next_preview_gen: u64,
+
     timer: Option<Task<()>>,
     running: bool,
     last_tick: Instant,
@@ -102,6 +114,8 @@ pub struct DetailView {
     chrome_deadline: Option<Instant>,
     /// Last mouse position while the left button is held (pan gesture).
     mouse_drag: Option<Point<Pixels>>,
+    /// Timed mouse positions for the release-velocity fling.
+    mouse_samples: Vec<(Instant, f32, f32)>,
     /// A mouse press turned into a drag; suppress the click it also emits.
     mouse_dragged: bool,
 }
@@ -134,6 +148,7 @@ impl DetailView {
         window.focus(&focus, cx);
 
         let (media_tx, media_rx) = mpsc::channel();
+        let (preview_tx, preview_rx) = mpsc::channel();
         Self {
             model,
             focus,
@@ -162,6 +177,13 @@ impl DetailView {
             next_request_gen: 1,
             media_tx,
             media_rx,
+            preview_pending: HashMap::new(),
+            preview_paths: HashMap::new(),
+            preview_sources: HashMap::new(),
+            preview_failed: HashSet::new(),
+            preview_tx,
+            preview_rx,
+            next_preview_gen: 1,
             timer: None,
             running: false,
             last_tick: Instant::now(),
@@ -170,6 +192,7 @@ impl DetailView {
             single_click_task: None,
             chrome_deadline: None,
             mouse_drag: None,
+            mouse_samples: Vec::new(),
             mouse_dragged: false,
         }
     }
@@ -180,6 +203,7 @@ impl DetailView {
         self.pager.is_animating()
             || self.zoom_animating
             || !self.pending.is_empty()
+            || !self.preview_pending.is_empty()
             || self.video_is_playing()
     }
 
@@ -212,6 +236,7 @@ impl DetailView {
         self.last_tick = now;
 
         let changed = self.drain_media(cx);
+        let previews_changed = self.drain_previews(cx);
         let pager_moving = self.pager.tick(dt);
         self.sync_current(window, cx);
         let zoom_moving = if self.zoom_animating {
@@ -240,7 +265,7 @@ impl DetailView {
             self.chrome_deadline = None;
         }
 
-        if changed || pager_moving || zoom_moving {
+        if changed || previews_changed || pager_moving || zoom_moving {
             cx.notify();
         }
 
@@ -248,7 +273,8 @@ impl DetailView {
             || zoom_moving
             || video_playing
             || self.video.wake_ticks > 0
-            || !self.pending.is_empty();
+            || !self.pending.is_empty()
+            || !self.preview_pending.is_empty();
         if !keep {
             self.running = false;
         }
@@ -317,6 +343,8 @@ impl Render for DetailView {
             .collect();
         self.ensure_media(&options, window, cx);
         self.decode_media(&options, window, cx);
+        self.ensure_previews(&options);
+        self.decode_previews(&options, window, cx);
 
         let current_post = self.model.post_at(current);
         self.sync_video(current_post.as_ref(), window, cx);
@@ -381,8 +409,8 @@ impl Render for DetailView {
             )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, _cx| {
-                    this.on_mouse_up();
+                cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                    this.on_mouse_up(event, window, cx);
                 }),
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {

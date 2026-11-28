@@ -16,6 +16,7 @@ use leafbooru_core::models::{MediaLocation, MediaVariant, Page, Post, PostId, Se
 use leafbooru_core::net_source::{BooruKind, HttpBooru, SourceCredentials};
 use leafbooru_core::source::BooruSource;
 use leafbooru_core::state::AppState;
+use leaf_media::VideoStats;
 
 /// Requested page size; matches the Flutter reference and the Sankaku cap.
 pub const PAGE_SIZE: u32 = 20;
@@ -88,6 +89,17 @@ pub struct AppModel {
     pub settings: Mutex<StoredSettings>,
     pub credentials: Arc<Mutex<SourceCredentials>>,
     pub cache_root: PathBuf,
+    /// Latest video playback snapshot for the diagnostics HUD. Written by the
+    /// detail view's poll loop (the view owns the player); `None` when no video
+    /// session is live.
+    ///
+    /// TODO(video-perf-hud): wire this from `DetailView` — it owns the player.
+    /// In `app/src/detail_view/video.rs::poll_video`, after
+    /// `redraw = player.poll(window);` add:
+    ///     `self.model.set_video_stats(Some(player.stats()));`
+    /// and in `stop_video`, once the player has been taken, add:
+    ///     `self.model.set_video_stats(None);`
+    video_stats: Mutex<Option<VideoStats>>,
     search_gen: AtomicU64,
 }
 
@@ -122,6 +134,7 @@ impl AppModel {
             settings: Mutex::new(settings),
             credentials,
             cache_root,
+            video_stats: Mutex::new(None),
             search_gen: AtomicU64::new(1),
         })
     }
@@ -243,6 +256,34 @@ impl AppModel {
 
     pub fn take_error(&self) -> Option<String> {
         self.inner().state.take_error()
+    }
+
+    /// Replace (or clear, with `None`) the video snapshot the perf HUD shows.
+    ///
+    /// Cheap: it only swaps an `Option`. Call it from the detail view's poll
+    /// loop after [`VideoPlayer::stats`](leaf_media::VideoPlayer::stats).
+    pub fn set_video_stats(&self, stats: Option<VideoStats>) {
+        *self
+            .video_stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = stats;
+    }
+
+    /// Latest video playback snapshot, if a player is live. Cloned so the lock
+    /// is never held across a frame.
+    pub fn video_stats(&self) -> Option<VideoStats> {
+        self.video_stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Whether the HUD has a video snapshot to show, without cloning it.
+    pub fn has_video_stats(&self) -> bool {
+        self.video_stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
     }
 
     /// Switch source, rebuild the state, bump the generation and persist the
