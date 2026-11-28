@@ -95,6 +95,22 @@ Fixed after the first desktop test pass:
 - **Grid layout toggle**: Settings → Layout → "Justified rows" (full-width rows,
   equal heights, cover-cropped); waterfall remains the default.
 - **Performance HUD**: renders when Settings → Performance HUD is on.
+- **Startup restore**: the last submitted query is persisted and restored into
+  the search box and run on start; stored credentials are silently
+  re-authenticated first (status "Signing in…"), falling back to an anonymous
+  search if sign-in fails. Source switches load that source's own account.
+- **Linux client-side titlebar restored**: 32 px custom bar with drag strip,
+  double-click maximize, minimize/maximize/close gated by platform
+  capabilities, and real resize edge/corner zones (`Window::start_window_move`
+  / `start_window_resize`).
+- **Thumbnail scheduling**: the FIFO worker channel became a cancellable
+  priority queue — every visible-band change drops queued offscreen requests
+  so the tiles on screen go first. The image LRU no longer evicts tiles inside
+  the visible band (the cap is soft when the band itself exceeds it), which
+  stops loaded thumbnails from reverting to "Loading…" while scrolling.
+- **Justified trailing row** stays at the target height instead of being
+  pre-stretched, so appending a page cannot resize the row the user is
+  looking at.
 
 Known limits after this round:
 

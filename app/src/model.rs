@@ -159,6 +159,27 @@ impl AppModel {
         self.inner().state.query().to_owned()
     }
 
+    /// Persist the last submitted query so a restart restores it.
+    pub fn remember_query(&self, query: &str) {
+        {
+            let mut settings = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+            if settings.query == query {
+                return;
+            }
+            settings.query = query.to_owned();
+        }
+        self.persist_settings();
+    }
+
+    /// True when the current source has stored (non-empty) account fields.
+    pub fn has_stored_account(&self) -> bool {
+        let Some(kind) = self.choice().kind() else {
+            return false;
+        };
+        let settings = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+        !settings.account(kind.id()).is_empty()
+    }
+
     pub fn posts_snapshot(&self) -> Vec<Post> {
         self.inner().state.posts().to_vec()
     }
@@ -228,6 +249,22 @@ impl AppModel {
     /// choice. The caller re-runs the search.
     pub fn switch_source(&self, choice: SourceChoice) -> Result<()> {
         self.search_gen.fetch_add(1, Ordering::AcqRel);
+        // Each source has its own stored account; do not carry the previous
+        // source's credentials into the new one.
+        if let Some(kind) = choice.kind() {
+            let account = {
+                let settings = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+                settings.account(kind.id()).clone()
+            };
+            *self.credentials.lock().unwrap_or_else(|e| e.into_inner()) = SourceCredentials {
+                user: account.user,
+                key: account.key,
+                logged_in: false,
+            };
+        } else {
+            *self.credentials.lock().unwrap_or_else(|e| e.into_inner()) =
+                SourceCredentials::default();
+        }
         let (source, http) = build_source(choice, &self.credentials)?;
         let mut inner = self.inner();
         inner.state = AppState::new(source.clone(), DiskCache::new(&self.cache_root)?);

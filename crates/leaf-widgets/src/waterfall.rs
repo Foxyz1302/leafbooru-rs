@@ -308,9 +308,31 @@ impl WaterfallGrid {
 
     /// LRU-bounded GPU atlas: evicted tiles go back to `Loading` so the app can
     /// re-request them. Only call with a `Window`, so the atlas is freed.
+    ///
+    /// Tiles currently inside the prefetched visible band are never evicted:
+    /// once more than `image_limit` thumbnails are resident, a plain LRU would
+    /// drop images the user is looking at, which shows up as tiles randomly
+    /// reverting to "Loading…" while scrolling. The cap is therefore soft —
+    /// it is exceeded while the visible band itself is larger than the limit.
     fn enforce_image_limit(&mut self, window: &mut Window) {
-        while self.loaded.len() > self.image_limit {
+        if self.loaded.len() <= self.image_limit {
+            return;
+        }
+        let protected: HashSet<u64> = self
+            .visible
+            .clone()
+            .filter_map(|index| self.items.get(index))
+            .map(|item| item.id)
+            .collect();
+        let mut attempts = self.lru.len();
+        while self.loaded.len() > self.image_limit && attempts > 0 {
+            attempts -= 1;
             let Some(id) = self.lru.pop_front() else { break };
+            if protected.contains(&id) {
+                // Still on screen; keep it and look at the next-oldest.
+                self.lru.push_back(id);
+                continue;
+            }
             if let Some(arc) = self.loaded.remove(&id) {
                 if let Some(index) = self.by_id.get(&id).copied() {
                     if let Some(item) = self.items.get_mut(index) { item.source = None; item.state = TileState::Loading; }

@@ -25,6 +25,15 @@ impl GridView {
         if first > last {
             return;
         }
+        // Cancel requests queued for an older band: the user is looking at a
+        // different slice now and FIFO workers would otherwise finish dozens
+        // of stale thumbnails first. In-flight requests (already popped) are
+        // left alone; their results still populate the cache.
+        for stale in self.thumb_queue.drain() {
+            if stale.generation == self.current_gen {
+                self.thumb_pending.remove(&stale.id);
+            }
+        }
         let count = self.model.post_count();
         if count == 0 {
             return;
@@ -68,11 +77,15 @@ impl GridView {
             return;
         }
         let generation = self.current_gen;
-        for (id, is_video) in needed {
-            let _ = self
-                .thumb_tx
-                .send(ThumbRequest { generation, id, is_video });
-        }
+        let requests: Vec<ThumbRequest> = needed
+            .into_iter()
+            .map(|(id, is_video)| ThumbRequest {
+                generation,
+                id,
+                is_video,
+            })
+            .collect();
+        self.thumb_queue.push_all(requests);
         self.ensure_poll(cx);
     }
 

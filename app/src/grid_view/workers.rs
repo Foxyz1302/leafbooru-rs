@@ -1,10 +1,11 @@
 //! Worker plumbing for the search grid: the shared request/result types for
-//! searches, pages and thumbnails, plus the thumbnail thread pool and its
-//! error-message helper. All blocking network/disk work runs here.
+//! searches, pages and thumbnails, plus the prioritised thumbnail pool. All
+//! blocking network/disk work runs here.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Condvar, Mutex};
 
 use leafbooru_core::models::{MediaVariant, Page};
 
@@ -31,42 +32,101 @@ pub(super) struct MoreJob {
     pub(super) rx: Receiver<(u64, Result<Page, String>)>,
 }
 
-/// Spawn the fixed thumbnail pool. Workers share one request receiver and send
-/// `ThumbResult`s back; they exit when the view drops the request sender.
+struct QueueState {
+    requests: VecDeque<ThumbRequest>,
+    closed: bool,
+}
+
+/// Shared, cancellable request queue. The grid drains it on every visible-band
+/// change so stale offscreen requests never block the tiles the user is
+/// looking at (a plain mpsc FIFO did exactly that while scrolling).
+pub(super) struct ThumbQueue {
+    state: Mutex<QueueState>,
+    wake: Condvar,
+}
+
+impl ThumbQueue {
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(QueueState {
+                requests: VecDeque::new(),
+                closed: false,
+            }),
+            wake: Condvar::new(),
+        })
+    }
+
+    /// Append in the given order. Callers pass the visible band nearest-first.
+    pub(super) fn push_all(&self, requests: impl IntoIterator<Item = ThumbRequest>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return;
+        }
+        state.requests.extend(requests);
+        drop(state);
+        self.wake.notify_all();
+    }
+
+    /// Block until a request is available, or return `None` once closed.
+    fn take(&self) -> Option<ThumbRequest> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(request) = state.requests.pop_front() {
+                return Some(request);
+            }
+            if state.closed {
+                return None;
+            }
+            state = self.wake.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Drop every queued (not yet started) request and return them, so the
+    /// caller can unmark their ids as pending and request them again later.
+    pub(super) fn drain(&self) -> Vec<ThumbRequest> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.requests.drain(..).collect()
+    }
+
+    pub(super) fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        state.requests.clear();
+        drop(state);
+        self.wake.notify_all();
+    }
+}
+
+/// Spawn the fixed thumbnail pool over `queue`; results arrive at the returned
+/// receiver. Workers exit when the queue is closed (the view drops).
 pub(super) fn spawn_thumbnail_pool(
     model: Arc<AppModel>,
-) -> (Sender<ThumbRequest>, Receiver<ThumbResult>) {
-    let (thumb_tx, thumb_req_rx) = mpsc::channel::<ThumbRequest>();
+    queue: Arc<ThumbQueue>,
+) -> Receiver<ThumbResult> {
     let (thumb_res_tx, thumb_rx) = mpsc::channel::<ThumbResult>();
-    let requests = Arc::new(Mutex::new(thumb_req_rx));
     for _ in 0..THUMB_WORKERS {
-        let requests = Arc::clone(&requests);
+        let queue = Arc::clone(&queue);
         let results = thumb_res_tx.clone();
         let worker_model = Arc::clone(&model);
-        std::thread::spawn(move || loop {
-            // Hold the receive lock only until a request arrives; the fetch
-            // itself runs unlocked so the workers overlap.
-            let request = match requests.lock() {
-                Ok(guard) => guard.recv(),
-                Err(_) => break,
-            };
-            let Ok(request) = request else { break };
-            let path =
-                worker_model.media_path(request.id, MediaVariant::Thumbnail, request.is_video);
-            if results
-                .send(ThumbResult {
-                    generation: request.generation,
-                    id: request.id,
-                    path,
-                })
-                .is_err()
-            {
-                break;
+        std::thread::spawn(move || {
+            while let Some(request) = queue.take() {
+                let path =
+                    worker_model.media_path(request.id, MediaVariant::Thumbnail, request.is_video);
+                if results
+                    .send(ThumbResult {
+                        generation: request.generation,
+                        id: request.id,
+                        path,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
             }
         });
     }
     drop(thumb_res_tx);
-    (thumb_tx, thumb_rx)
+    thumb_rx
 }
 
 /// Translate the Sankaku browsing-limit responses into an actionable message.

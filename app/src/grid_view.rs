@@ -12,7 +12,7 @@ mod workers;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,7 +24,7 @@ use leafbooru_core::models::SearchQuery;
 use crate::model::{AppModel, SourceChoice};
 
 use workers::{
-    friendly_more_error, spawn_thumbnail_pool, MoreJob, SearchJob, ThumbRequest, ThumbResult,
+    friendly_more_error, spawn_thumbnail_pool, MoreJob, SearchJob, ThumbQueue, ThumbResult,
 };
 
 /// Largest tile side, matching the retired shell's waterfall layout.
@@ -72,7 +72,7 @@ pub struct GridView {
     search_job: Option<SearchJob>,
     more_job: Option<MoreJob>,
 
-    thumb_tx: Sender<ThumbRequest>,
+    thumb_queue: Arc<ThumbQueue>,
     thumb_rx: Receiver<ThumbResult>,
     thumb_pending: HashSet<u64>,
     thumb_paths: HashMap<u64, PathBuf>,
@@ -82,6 +82,10 @@ pub struct GridView {
     poll_task: Option<Task<()>>,
     poll_running: bool,
     layout: GridLayoutMode,
+    /// Startup silent sign-in with stored credentials.
+    auth_rx: Option<Receiver<Result<(), String>>>,
+    /// Query to run once the startup sign-in finishes (restored session).
+    startup_query: Option<String>,
 }
 
 /// The layout preference stored in settings.
@@ -98,10 +102,18 @@ fn layout_preference(model: &AppModel) -> GridLayoutMode {
     }
 }
 
+impl Drop for GridView {
+    fn drop(&mut self) {
+        // Wake the pool so its threads exit with the view.
+        self.thumb_queue.close();
+    }
+}
+
 impl GridView {
     pub fn new(model: Arc<AppModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let grid = cx.new(|cx| WaterfallGrid::new(MAX_TILE_EXTENT, SPACING, cx));
-        let (thumb_tx, thumb_rx) = spawn_thumbnail_pool(Arc::clone(&model));
+        let thumb_queue = ThumbQueue::new();
+        let thumb_rx = spawn_thumbnail_pool(Arc::clone(&model), Arc::clone(&thumb_queue));
 
         let focus = cx.focus_handle();
         let mut subscriptions = Vec::new();
@@ -138,7 +150,7 @@ impl GridView {
             guest_capped: false,
             search_job: None,
             more_job: None,
-            thumb_tx,
+            thumb_queue,
             thumb_rx,
             thumb_pending: HashSet::new(),
             thumb_paths: HashMap::new(),
@@ -147,18 +159,37 @@ impl GridView {
             poll_task: None,
             poll_running: false,
             layout,
+            auth_rx: None,
+            startup_query: None,
         };
         view.current_gen = view.model.search_gen();
 
+        let remembered = view.model.query();
         match choice {
             SourceChoice::Fixture => {
                 // Fixtures are local; seed the grid like the retired shell.
                 view.status = "synthetic fixtures · offline".to_owned();
-                let query = view.model.query();
-                view.search(query, cx);
+                view.search(remembered, cx);
+            }
+            _ if view.model.has_stored_account() => {
+                // Restore the saved session silently, then run the remembered
+                // search (or leave the grid ready when there is none).
+                let (tx, rx) = mpsc::channel();
+                let model = Arc::clone(&view.model);
+                std::thread::spawn(move || {
+                    let _ = tx.send(model.authenticate());
+                });
+                view.auth_rx = Some(rx);
+                view.startup_query = (!remembered.is_empty()).then_some(remembered);
+                view.status = format!("Signing in to {}…", choice.label());
+                view.ensure_poll(cx);
             }
             _ => {
-                view.status = format!("{} selected · sign in, then search", choice.label());
+                if remembered.is_empty() {
+                    view.status = format!("{} selected · sign in, then search", choice.label());
+                } else {
+                    view.search(remembered, cx);
+                }
             }
         }
         view
@@ -168,6 +199,7 @@ impl GridView {
 
     pub fn search(&mut self, query: String, cx: &mut Context<Self>) {
         let query = query.trim().to_owned();
+        self.model.remember_query(&query);
         let choice = self.model.choice();
         let initial = match choice {
             SourceChoice::Sankaku => 1,
@@ -399,11 +431,51 @@ impl GridView {
         }
     }
 
+    /// Poll the startup sign-in worker. Returns true while it is still running.
+    fn poll_auth(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(rx) = self.auth_rx.take() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(Ok(())) => {
+                self.status = format!("Signed in · {}", self.model.choice().label());
+                if let Some(query) = self.startup_query.take() {
+                    self.search(query, cx);
+                } else {
+                    cx.notify();
+                }
+                false
+            }
+            Ok(Err(err)) => {
+                self.status = format!(
+                    "Not signed in · {} · {err}",
+                    self.model.choice().label()
+                );
+                if let Some(query) = self.startup_query.take() {
+                    // Search anonymously rather than leaving the grid empty.
+                    self.search(query, cx);
+                } else {
+                    cx.notify();
+                }
+                false
+            }
+            Err(TryRecvError::Empty) => {
+                self.auth_rx = Some(rx);
+                true
+            }
+            Err(TryRecvError::Disconnected) => false,
+        }
+    }
+
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let auth_pending = self.poll_auth(cx);
         self.poll_search(window, cx);
         self.poll_more(window, cx);
         self.poll_thumbs(window, cx);
-        self.search_job.is_some() || self.more_job.is_some() || !self.thumb_pending.is_empty()
+        auth_pending
+            || self.search_job.is_some()
+            || self.more_job.is_some()
+            || !self.thumb_pending.is_empty()
     }
 
     // ------------------------------------------------------------- contract

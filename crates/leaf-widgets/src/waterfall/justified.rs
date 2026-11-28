@@ -15,9 +15,6 @@ pub(super) const DEFAULT_JUSTIFIED_TARGET: f32 = 220.0;
 pub(super) const DEFAULT_JUSTIFIED_MAX: f32 = 320.0;
 /// Rows never get shorter than this, even if the clamp says so.
 const MIN_ROW_HEIGHT: f32 = 100.0;
-/// A trailing row is stretched when, at target height, its content would
-/// cover at least this share of the container width.
-const LAST_ROW_STRETCH_SHARE: f32 = 0.6;
 
 /// Which packing algorithm a [`WaterfallGrid`] uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,11 +59,10 @@ fn place_row(aspects: &[f32], start: usize, end: usize, row_height: f32, spacing
 /// height is then `available / sum_aspect`, clamped to `[100, max_row_height]`,
 /// and every tile gets `aspect * row_height` of width.
 ///
-/// The last row is incomplete by definition. When it would cover at least 60%
-/// of the container at target height, it is stretched like a full row but
-/// capped at `max_row_height`; otherwise it keeps `target_row_height` and stays
-/// left-aligned. Requiring 60% avoids a single lonely image ballooning to the
-/// cap, while still letting a nearly-full row finish flush with the grid.
+/// The last row is incomplete by definition. It stays at `target_row_height`
+/// and left-aligned. Pre-stretching a nearly-full trailing row would make it
+/// jump every time a page appends items (it stops being the last row), which
+/// reads as reordering while scrolling; closed rows are prefix-stable.
 pub(crate) fn justified_layout(
     aspects: &[f32], container_width: f32, spacing: f32,
     target_row_height: f32, max_row_height: f32,
@@ -93,14 +89,12 @@ pub(crate) fn justified_layout(
     }
 
     if row_start < aspects.len() {
-        let count = aspects.len() - row_start;
-        let available = (width - spacing * (count - 1) as f32).max(0.0);
-        let extent_at_target = sum_aspect * target + spacing * (count - 1) as f32;
-        let height = if extent_at_target >= LAST_ROW_STRETCH_SHARE * width {
-            row_height_for(sum_aspect, available, max_height)
-        } else {
-            target
-        };
+        // The trailing row is incomplete. Keep it at the target height and
+        // left-aligned: pre-stretching it would change its geometry on every
+        // appended page (the row is no longer trailing once more items
+        // arrive), which reads as the grid reflowing while the user scrolls.
+        // Closed rows are prefix-stable, so only the final row ever moves.
+        let height = target.min(max_height.max(MIN_ROW_HEIGHT));
         y = place_row(&aspects, row_start, aspects.len(), height, spacing, y, &mut tiles);
     }
 
@@ -183,15 +177,15 @@ mod tests {
     }
 
     #[test]
-    fn mostly_full_last_row_is_stretched_and_capped() {
-        // Five unit tiles fill row one; a single 3:1 tile covers 660 px at
-        // target (66%), so it stretches up to the 320 px cap.
+    fn trailing_row_stays_at_target_height() {
+        // Five unit tiles fill row one; the trailing 3:1 tile keeps the target
+        // height (no pre-stretch), so appending cannot move it.
         let layout = justified_layout(&[1.0, 1.0, 1.0, 1.0, 1.0, 3.0], 1000.0, 4.0, 220.0, 320.0);
         let rows = rows(&layout);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1].len(), 1);
-        assert!((rows[1][0].height - 320.0).abs() < 0.01);
-        assert!((rows[1][0].width - 960.0).abs() < 0.01);
+        assert!((rows[1][0].height - 220.0).abs() < 0.01);
+        assert!((rows[1][0].width - 660.0).abs() < 0.01);
         assert_eq!(rows[1][0].x, 0.0);
     }
 

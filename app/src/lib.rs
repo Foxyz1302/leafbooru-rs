@@ -10,6 +10,8 @@ pub mod grid_view;
 pub mod model;
 pub mod root;
 pub mod settings;
+#[cfg(target_os = "linux")]
+pub mod titlebar;
 
 pub use model::{AppModel, SourceChoice};
 pub use root::AppRoot;
@@ -34,6 +36,11 @@ pub fn open_shell(cx: &mut App) {
             title: Some("leafbooru".into()),
             ..Default::default()
         }),
+        // Linux compositors support client-side decorations: draw the titlebar
+        // and window buttons ourselves (see `titlebar`). Other platforms keep
+        // the default decorated window.
+        #[cfg(target_os = "linux")]
+        window_decorations: Some(WindowDecorations::Client),
         ..Default::default()
     };
     gpui_kit::open_window(options, cx, move |window, cx| {

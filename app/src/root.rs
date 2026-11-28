@@ -358,7 +358,11 @@ impl Render for AppRoot {
             .clone()
             .map(|view| view.into_any_element())
             .unwrap_or_else(|| div().into_any_element());
-        div()
+        // Desktop Linux draws its own window chrome. The titlebar is a real
+        // layout row (not an overlay) so the grid starts below it.
+        #[cfg(target_os = "linux")]
+        let titlebar = crate::titlebar::titlebar(window, cx);
+        let root = div()
             .id("app-root")
             .size_full()
             .flex()
@@ -384,11 +388,19 @@ impl Render for AppRoot {
                     this.page = Page::Grid;
                     cx.notify();
                 }
-            }))
+            }));
+        #[cfg(target_os = "linux")]
+        let root = root.child(titlebar);
+        let root = root
             .children(top_bar)
             .child(div().flex_1().min_h(px(0.)).child(body))
             .child(settings)
             .children(hud)
-            .children(self.toast_layer())
+            .children(self.toast_layer());
+        // Invisible resize strips are the last overlay so they win hit-testing;
+        // they leave the HUD/toast/controls above them untouched.
+        #[cfg(target_os = "linux")]
+        let root = root.child(crate::titlebar::resize_edge_zones(window));
+        root
     }
 }
