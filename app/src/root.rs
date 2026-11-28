@@ -580,13 +580,29 @@ impl Render for AppRoot {
             self.bar_backdrop_key = None;
         }
         let top_bar = bar_visible.then(|| self.top_bar(window, insets, cx));
-        // Modal layer. Deferred in the dialogs' priority band so it stays above
-        // the app bar, which is deferred at the default priority.
-        let settings: Option<AnyElement> = self.settings.clone().map(|view| {
-            deferred(view.into_any_element())
-                .with_priority(10)
-                .into_any_element()
-        });
+        // Modal layer, painted in the main tree last so it sits above the page,
+        // the HUD and the toast. It must not be a `deferred` draw: on Android a
+        // deferred draw that owns this scrollable panel painted its rows twice,
+        // the stale copy and the fresh one at slightly different safe-area
+        // offsets (the deferred mount was the only structural difference from
+        // the inline, absolute detail sheet, which paints correctly). While it
+        // is up, the app bar is mounted inline just before it rather than
+        // deferred, so the bar still shows (dimmed) under the scrim and no
+        // deferred draw can land on top of the modal.
+        let settings_open = self.settings.is_some();
+        let settings: Option<AnyElement> = self
+            .settings
+            .clone()
+            .map(|view| view.into_any_element());
+        let (bar_inline, bar_deferred): (Option<AnyElement>, Option<AnyElement>) =
+            if settings_open {
+                (top_bar.map(|bar| bar.into_any_element()), None)
+            } else {
+                (
+                    None,
+                    top_bar.map(deferred).map(|bar| bar.into_any_element()),
+                )
+            };
         // Client-side decorations: the window is an alpha surface, so this
         // rounded background *is* the window shape. Nothing else may paint the
         // corners: the grid clips its scroll container, and the detail paints
@@ -634,11 +650,14 @@ impl Render for AppRoot {
                     .min_h(px(0.))
                     .child(body),
             )
-            .children(settings)
             .children(hud)
             .children(self.toast_layer(insets.bottom + px(16.)))
-            // Deferred so no grid paint can land on the glass.
-            .children(top_bar.map(deferred));
+            // While the settings modal is up the bar is painted here, under the
+            // scrim; otherwise it stays deferred so no grid paint can land on
+            // the glass.
+            .children(bar_inline)
+            .children(settings)
+            .children(bar_deferred);
         // The component's window frame: shadow, rounded clip and the resize
         // band, plus `set_client_corner_radii` so the compositor treats the
         // corners as transparent. It passes through unchanged on server
