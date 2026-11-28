@@ -96,8 +96,16 @@ impl DetailView {
         };
 
         let (volume, muted, looping) = self.video_prefs();
+        // The post being opened carries its dimensions; the render target can be
+        // shaped like the video before mpv reports `dwidth`/`dheight`.
+        let hinted = post.map(|post| (post.width, post.height));
         match VideoPlayer::new(source, muted, volume, looping) {
-            Ok(player) => {
+            Ok(mut player) => {
+                // Video-shaped render target from the first frame (the texture
+                // must not bake letterbox bars over the ambient).
+                if let Some((width, height)) = hinted {
+                    player.set_source_hint(width, height, window);
+                }
                 player.set_speed(self.video.speed);
                 *self.video.player.borrow_mut() = Some(player);
                 cx.notify();

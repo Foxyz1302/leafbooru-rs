@@ -60,17 +60,11 @@ pub use stats::VideoStats;
 /// Decoder requested at engine creation.
 ///
 /// `mediacodec-copy` is mpv's Android copy-back hardware decoder: MediaCodec
-/// decodes, and mpv copies each frame back to system RAM, which is the only
-/// shape the `render_sw` seam can consume. It is safe to force: ffmpeg's
-/// mediacodec wrapper defaults to the NDK API (`ndk_codec = -1`), which needs
-/// no JavaVM registration from the host.
-///
-/// Desktop stays on software decoding: the shipped path there is the same
-/// software upload, and a copy-back hardware decoder would only change the
-/// decode step.
-#[cfg(target_os = "android")]
-const REQUESTED_HWDEC: &str = "mediacodec-copy";
-#[cfg(not(target_os = "android"))]
+/// decodes and mpv copies each frame back to system RAM, the only shape
+/// `render_sw` can consume. It is measurably *worse* than software decoding on
+/// this device, which matches media_kit's research (the fast path is zero-copy
+/// `hwdec=mediacodec` into a Surface, not copy-back). Keep it one constant so it
+/// can be A/B'd, but the default is software until the Surface route exists.
 const REQUESTED_HWDEC: &str = "no";
 
 /// What mpv should play.
@@ -446,6 +440,17 @@ impl VideoPlayer {
         }
         let fitted = contain_bounds(bounds, width as f32, height as f32);
         let _ = window.paint_dynamic_texture(fitted, texture);
+    }
+
+    /// Seed the decoded size from the post metadata. Without it the first frames
+    /// render at the slot's aspect with black bars baked into the texture, which
+    /// then covers the letterbox ambient instead of letting it show.
+    pub fn set_source_hint(&mut self, width: u32, height: u32, window: &mut Window) {
+        if self.source_size.is_some() || width == 0 || height == 0 {
+            return;
+        }
+        self.source_size = Some((width, height));
+        self.recompute_render_size(window);
     }
 
     /// Tell the player the destination size in device pixels.
