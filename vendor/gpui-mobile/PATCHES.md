@@ -62,3 +62,13 @@ is iOS-only). Added:
   Java `WindowInsets` (including the IME height) needs a setter on
   `AndroidWindow`; the JNI entry point exists in the app crate as a logging
   stub (`TODO(android-insets)`).
+
+## 4. Safe-area insets that arrive before the first surface (2026-11-28)
+
+The app now feeds the real Java insets (`LeafbooruActivity.nativeInsets` →
+`host::update_insets`), and they arrive from the activity's first layout pass —
+**before** `onSurfaceCreated`. `Command::Insets` only applied them when a window
+was already attached, so the process started with zero insets and
+`Window::insets()` stayed zero; the app bar sat under the status bar. The host
+keeps them in `PENDING_INSETS` and applies them when the window is created.
+Verified on the phone: `top=50.8px bottom=15.8px` reach the view.

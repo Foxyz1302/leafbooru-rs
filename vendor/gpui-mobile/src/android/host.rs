@@ -288,6 +288,11 @@ struct HostApp {
     failed: std::collections::HashSet<HostId>,
 }
 
+/// Insets that arrived before any window existed (the host's first layout pass
+/// runs before the first surface). Applied when that window is created.
+static PENDING_INSETS: std::sync::Mutex<Option<super::SafeAreaInsets>> =
+    std::sync::Mutex::new(None);
+
 fn post(command: Command) {
     COMMANDS.lock().expect("poisoned").push(command);
     wake_render_thread();
@@ -450,13 +455,18 @@ fn render_thread(launch: Launch) {
                     None => log::warn!("gpui-main: pinch dropped — no attached window"),
                 },
                 Command::Insets { safe, ime } => {
-                    if let Some(win) = attached_window(&app) {
-                        // The app's content must avoid the keyboard too, so the
-                        // longest bottom inset wins.
-                        win.set_safe_area_insets(super::SafeAreaInsets {
-                            bottom: safe.bottom.max(ime.bottom),
-                            ..safe
-                        });
+                    // The app's content must avoid the keyboard too, so the
+                    // longest bottom inset wins.
+                    let merged = super::SafeAreaInsets {
+                        bottom: safe.bottom.max(ime.bottom),
+                        ..safe
+                    };
+                    match attached_window(&app) {
+                        Some(win) => win.set_safe_area_insets(merged),
+                        // Android reports the insets from the first layout pass,
+                        // which can precede the first surface. Kept for the
+                        // window that is about to exist rather than dropped.
+                        None => *PENDING_INSETS.lock().expect("poisoned") = Some(merged),
                     }
                 }
                 Command::Key(event) => {
@@ -567,6 +577,9 @@ fn on_surface_created(
     win.set_active(true);
     app.windows.insert(host, Arc::clone(&win));
     app.attached = Some(host);
+    if let Some(insets) = PENDING_INSETS.lock().expect("poisoned").take() {
+        win.set_safe_area_insets(insets);
+    }
 
     if app.handle.is_none() {
         // Without an `AndroidApp` to drive, `AndroidPlatform::run` invokes the

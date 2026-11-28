@@ -382,6 +382,17 @@ impl Render for AppRoot {
                 )
         });
         let insets = window.insets().effective();
+        {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static ONCE: AtomicBool = AtomicBool::new(false);
+            if !ONCE.swap(true, Ordering::Relaxed) {
+                log::debug!(
+                    "app insets top={:?} bottom={:?} left={:?} right={:?} mobile={} viewport={:?}",
+                    insets.top, insets.bottom, insets.left, insets.right,
+                    gpui_kit::is_mobile(), window.viewport_size()
+                );
+            }
+        }
         let body: AnyElement = match (&self.page, &self.detail) {
             (Page::Detail, Some(detail)) => detail.clone().into_any_element(),
             _ => self.grid.clone().into_any_element(),
