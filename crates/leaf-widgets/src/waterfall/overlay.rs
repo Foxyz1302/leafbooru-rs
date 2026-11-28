@@ -17,9 +17,9 @@ use gpui::*;
 
 use super::{TileItem, TileTagKind};
 
-/// Longest side of the pre-blurred tile thumbnail. 48 px keeps the atlas copy
-/// at ~9 KB while bilinear upscaling adds the rest of the softness.
-const BLUR_MAX_SIDE: u32 = 48;
+/// Longest side of the pre-blurred tile thumbnail. 32 px plus a 16x upscale is
+/// a much stronger blur than Flutter's sigma 8 while staying ~4 KB per tile.
+const BLUR_MAX_SIDE: u32 = 32;
 
 const TILE_OVERLAY_FONT_SIZE: f32 = 10.0;
 const TILE_OVERLAY_LINE_HEIGHT: f32 = 14.0;
@@ -281,9 +281,10 @@ fn blurred_thumbnail(source: &RenderImage) -> Option<(Arc<RenderImage>, f32)> {
         }
     }
 
-    box_blur_rgba(&mut out, width, height, 1);
-    box_blur_rgba(&mut out, width, height, 1);
-    box_blur_rgba(&mut out, width, height, 1);
+    box_blur_rgba(&mut out, width, height, 2);
+    box_blur_rgba(&mut out, width, height, 2);
+    box_blur_rgba(&mut out, width, height, 2);
+    box_blur_rgba(&mut out, width, height, 2);
 
     let mut luminance = 0.0f32;
     for pixel in out.chunks_exact(4) {
@@ -416,8 +417,8 @@ pub(super) fn paint_tile_overlay(
     let chip_height = TILE_OVERLAY_LINE_HEIGHT + CHIP_PAD_Y * 2.0;
     let frosted = data.blurred.is_some();
     // Brighter thumbnails need a darker glass so white text stays legible, but
-    // keep the fill translucent: the blurred image should read through it.
-    let glass_alpha = (0x30u32 as f32 + data.luminance * 0x48u32 as f32) as u32;
+    // keep the fill light enough that the blurred image reads through it.
+    let glass_alpha = (0x22u32 as f32 + data.luminance * 0x55u32 as f32) as u32;
     let info_fill = if frosted {
         rgba(glass_alpha & 0xff)
     } else {
@@ -561,7 +562,7 @@ pub(super) fn paint_tile_overlay(
             }
             window.paint_quad(fill(
                 Bounds::new(point(px(x + 1.0), px(y + 1.0)), size(px(w - 2.0), px(1.0))),
-                rgba(0xffffff3d),
+                rgba(0xffffff5c),
             ));
             window.paint_quad(fill(
                 Bounds::new(
