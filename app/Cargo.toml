@@ -34,3 +34,6 @@ gpui.workspace = true
 gpui-kit.workspace = true
 anyhow.workspace = true
 log.workspace = true
+# Floating pill backdrop strip (RenderImage frame) built from tile images.
+image = { version = "0.25.10", default-features = false }
+smallvec = "1"

@@ -4056,10 +4056,12 @@ dependencies = [
  "anyhow",
  "gpui-fast",
  "gpui-kit",
+ "image",
  "leaf-media",
  "leaf-widgets",
  "leafbooru-core",
  "log",
+ "smallvec",
 ]
 
 [[package]]

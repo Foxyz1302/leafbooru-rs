@@ -331,6 +331,121 @@ impl WaterfallGrid {
         cx.notify();
     }
 
+    /// Sample the content behind `rect` (viewport coordinates, origin at the
+    /// scroller's top-left) into a `width`×`height` RGBA image composed from the
+    /// tile images, then blur it. Used by floating chrome as a content-owned
+    /// frosted backdrop: no framebuffer capture, no render-pass break.
+    ///
+    /// Returns false when no decoded tile intersects the rect.
+    pub fn sample_backdrop(
+        &self,
+        rect: Bounds<Pixels>,
+        width: u32,
+        height: u32,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        out.clear();
+        if width == 0 || height == 0 || rect.size.width <= px(0.) || rect.size.height <= px(0.) {
+            return false;
+        }
+        out.resize((width * height * 4) as usize, 0);
+        // Gaps between tiles / before images decode: app background.
+        for pixel in out.chunks_exact_mut(4) {
+            pixel.copy_from_slice(&[0x10, 0x10, 0x16, 0xff]);
+        }
+
+        let offset = self.positive_offset();
+        let content_left = rect.origin.x.as_f32();
+        let content_top = offset + rect.origin.y.as_f32();
+        let content_right = content_left + rect.size.width.as_f32();
+        let content_bottom = content_top + rect.size.height.as_f32();
+        let mut sampled = false;
+
+        for index in self.visible.clone() {
+            let Some(tile) = self.layout.tiles.get(index) else {
+                continue;
+            };
+            let Some(item) = self.items.get(tile.index) else {
+                continue;
+            };
+            let Some(ImageSource::Render(image)) = item.source.as_ref() else {
+                continue;
+            };
+            let tile_left = tile.x;
+            let tile_top = tile.y;
+            let tile_right = tile.x + tile.width;
+            let tile_bottom = tile.y + tile.height;
+            let left = tile_left.max(content_left);
+            let top = tile_top.max(content_top);
+            let right = tile_right.min(content_right);
+            let bottom = tile_bottom.min(content_bottom);
+            if right <= left || bottom <= top {
+                continue;
+            }
+
+            let image_size = image.size(0);
+            let (image_w, image_h) =
+                (image_size.width.0 as f32, image_size.height.0 as f32);
+            if image_w <= 0.0 || image_h <= 0.0 {
+                continue;
+            }
+            let Some(bytes) = image.as_bytes(0) else {
+                continue;
+            };
+            // The tile displays the image with cover semantics.
+            let scale = (tile.width / image_w).max(tile.height / image_h);
+            let drawn_w = image_w * scale;
+            let drawn_h = image_h * scale;
+            let draw_x = (tile.width - drawn_w) * 0.5;
+            let draw_y = (tile.height - drawn_h) * 0.5;
+
+            let out_scale_x = width as f32 / rect.size.width.as_f32();
+            let out_scale_y = height as f32 / rect.size.height.as_f32();
+            let out_left = ((left - content_left) * out_scale_x).floor().max(0.0) as u32;
+            let out_top = ((top - content_top) * out_scale_y).floor().max(0.0) as u32;
+            let out_right = (((right - content_left) * out_scale_x).ceil() as u32)
+                .min(width);
+            let out_bottom = (((bottom - content_top) * out_scale_y).ceil() as u32)
+                .min(height);
+            if out_right <= out_left || out_bottom <= out_top {
+                continue;
+            }
+            sampled = true;
+
+            for out_y in out_top..out_bottom {
+                let content_y = content_top
+                    + (out_y as f32 + 0.5) / out_scale_y;
+                let local_y = content_y - tile_top - draw_y;
+                let image_y = (local_y / drawn_h * image_h) as i32;
+                if image_y < 0 || image_y >= image_h as i32 {
+                    continue;
+                }
+                for out_x in out_left..out_right {
+                    let content_x =
+                        content_left + (out_x as f32 + 0.5) / out_scale_x;
+                    let local_x = content_x - tile_left - draw_x;
+                    let image_x = (local_x / drawn_w * image_w) as i32;
+                    if image_x < 0 || image_x >= image_w as i32 {
+                        continue;
+                    }
+                    let source_index =
+                        ((image_y as usize * image_w as usize) + image_x as usize) * 4;
+                    if source_index + 3 >= bytes.len() {
+                        continue;
+                    }
+                    let target = ((out_y * width + out_x) * 4) as usize;
+                    out[target..target + 4]
+                        .copy_from_slice(&bytes[source_index..source_index + 4]);
+                }
+            }
+        }
+
+        if sampled {
+            overlay::box_blur_rgba(out, width, height, 2);
+        }
+        sampled
+    }
+
     /// Enable/disable the blurred backdrop behind tile chips.
     pub fn set_frosted(&mut self, frosted: bool, cx: &mut Context<Self>) {
         if self.frosted == frosted {

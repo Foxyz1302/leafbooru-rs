@@ -544,6 +544,33 @@ impl GridView {
         }
     }
 
+    /// Key that changes when the content behind a fixed overlay changes.
+    pub fn backdrop_key(&self, cx: &App) -> (u64, i32, usize) {
+        let grid = self.grid.read(cx);
+        (
+            self.model.search_gen(),
+            (grid.scroll_offset() / 8.0).round() as i32,
+            self.model.post_count(),
+        )
+    }
+
+    /// Composite the tile images behind `rect` (grid-viewport coordinates)
+    /// into a small blurred RGBA strip for the floating search pill.
+    pub fn sample_backdrop(
+        &self,
+        rect: Bounds<Pixels>,
+        width: u32,
+        height: u32,
+        cx: &App,
+    ) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        let sampled = self
+            .grid
+            .read(cx)
+            .sample_backdrop(rect, width, height, &mut out);
+        sampled.then_some(out)
+    }
+
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let auth_pending = self.poll_auth(cx);
         self.poll_search(window, cx);

@@ -186,7 +186,7 @@ fn shape_tile_badge_line(
 /// In-place separable box blur (RGBA8, edge-clamped), used on the tiny
 /// thumbnail copy. Two passes at radius 1 are enough at 48 px; bilinear
 /// upscaling supplies the rest of the softness.
-fn box_blur_rgba(bytes: &mut [u8], width: u32, height: u32, radius: i32) {
+pub(super) fn box_blur_rgba(bytes: &mut [u8], width: u32, height: u32, radius: i32) {
     if radius <= 0 || width == 0 || height == 0 {
         return;
     }

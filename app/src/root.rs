@@ -105,6 +105,9 @@ pub struct AppRoot {
     /// Floating search bar visible state (hidden while scrolling down).
     bar_visible: bool,
     last_scroll_offset: f32,
+    /// Blurred strip of the content behind the search pill.
+    pill_backdrop: Option<Arc<RenderImage>>,
+    pill_backdrop_key: Option<(u64, i32, usize, u32)>,
     _subscriptions: Vec<Subscription>,
     detail_sub: Option<Subscription>,
     settings_sub: Option<Subscription>,
@@ -140,6 +143,9 @@ impl AppRoot {
                     };
                     if next != this.bar_visible {
                         this.bar_visible = next;
+                        cx.notify();
+                    } else if next {
+                        // Keep the pill's backdrop strip in step with scrolling.
                         cx.notify();
                     }
                 }
@@ -190,6 +196,8 @@ impl AppRoot {
             _perf_task: perf_task,
             bar_visible: true,
             last_scroll_offset: 0.0,
+            pill_backdrop: None,
+            pill_backdrop_key: None,
             _subscriptions: subs,
             detail_sub: None,
             settings_sub: None,
@@ -393,7 +401,7 @@ impl AppRoot {
 
     /// Centred floating search bar. It overlays the grid, so hiding it gives
     /// the content its space back; it reappears on scroll-up or at the top.
-    fn search_pill(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn search_pill(&self, pill_width: f32, pill_height: f32, cx: &mut Context<Self>) -> AnyElement {
         let foreground = cx.theme().foreground;
         let primary = cx.theme().primary;
         let primary_foreground = cx.theme().primary_foreground;
@@ -402,77 +410,103 @@ impl AppRoot {
         let search = Input::new(&self.search)
             .appearance(false)
             .bordered(false);
-        div()
+        let backdrop = self.pill_backdrop.clone();
+        let has_backdrop = backdrop.is_some();
+        let backdrop_canvas = backdrop.map(|image| {
+            canvas(
+                |bounds, _window, _cx| bounds,
+                move |bounds, _state, window, _cx| {
+                    let _ = window.paint_image(
+                        bounds,
+                        bounds,
+                        Corners::default(),
+                        image.clone(),
+                        0,
+                        false,
+                    );
+                },
+            )
             .absolute()
-            .top(px(10.))
-            .left_0()
-            .right_0()
+            .inset_0()
+            .into_any_element()
+        });
+
+        let mut pill = div()
+            .id("search-pill")
+            .occlude()
             .flex()
-            .justify_center()
+            .items_center()
+            .gap_2()
+            .w(px(pill_width))
+            .h(px(pill_height))
             .px_3()
+            .rounded_full()
+            .overflow_hidden()
+            .border_1()
+            .border_color(rgba(0xffffff33))
+            .text_color(foreground);
+        if !has_backdrop {
+            // Pre-first-thumbnail fallback: a still pseudo-glass surface.
+            pill = pill.bg(linear_gradient(
+                180.0,
+                linear_color_stop(rgba(0x24242ff2), 0.0),
+                linear_color_stop(rgba(0x121218f2), 1.0),
+            ));
+        }
+        pill = pill.children(backdrop_canvas);
+        if has_backdrop {
+            // Readability tint over the live blurred strip + a soft top sheen.
+            pill = pill
+                .child(div().absolute().inset_0().bg(rgba(0x0b0b12a8)))
+                .child(
+                    div().absolute().inset_0().bg(linear_gradient(
+                        180.0,
+                        linear_color_stop(rgba(0xffffff1f), 0.0),
+                        linear_color_stop(rgba(0xffffff00), 0.6),
+                    )),
+                );
+        }
+        pill
             .child(
                 div()
-                    .id("search-pill")
-                    .occlude()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .w(px(620.))
-                    .max_w(relative(0.94))
-                    .h(px(46.))
+                    .absolute()
+                    .top(px(1.))
+                    .left(px(18.))
+                    .right(px(18.))
+                    .h(px(1.))
+                    .bg(rgba(0xffffff40)),
+            )
+            .child(div().flex_1().min_w(px(120.)).child(search))
+            .child(
+                div()
+                    .id("search-button")
+                    .flex_none()
                     .px_3()
+                    .py_1()
                     .rounded_full()
-                    // Pseudo-glass sheen until the real backdrop pass exists:
-                    // vertical gradient, neutral rim, inner highlight.
-                    .bg(linear_gradient(
-                        180.0,
-                        linear_color_stop(rgba(0x24242ff2), 0.0),
-                        linear_color_stop(rgba(0x121218f2), 1.0),
-                    ))
-                    .border_1()
-                    .border_color(rgba(0xffffff2e))
-                    .text_color(foreground)
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(1.))
-                            .left(px(18.))
-                            .right(px(18.))
-                            .h(px(1.))
-                            .bg(rgba(0xffffff30)),
-                    )
-                    .child(div().flex_1().min_w(px(120.)).child(search))
-                    .child(
-                        div()
-                            .id("search-button")
-                            .flex_none()
-                            .px_3()
-                            .py_1()
-                            .rounded_full()
-                            .bg(primary)
-                            .text_color(primary_foreground)
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let query = this.search.read(cx).value().to_string();
-                                this.submit_search(query, cx);
-                            }))
-                            .child("Search"),
-                    )
-                    .child(
-                        div()
-                            .id("settings-button")
-                            .flex_none()
-                            .px_3()
-                            .py_1()
-                            .rounded_full()
-                            .bg(secondary)
-                            .text_color(secondary_foreground)
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_settings(window, cx);
-                            }))
-                            .child("Settings"),
-                    ),
+                    .bg(primary)
+                    .text_color(primary_foreground)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let query = this.search.read(cx).value().to_string();
+                        this.submit_search(query, cx);
+                    }))
+                    .child("Search"),
+            )
+            .child(
+                div()
+                    .id("settings-button")
+                    .flex_none()
+                    .px_3()
+                    .py_1()
+                    .rounded_full()
+                    .bg(secondary)
+                    .text_color(secondary_foreground)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_settings(window, cx);
+                    }))
+                    .child("Settings"),
             )
             .into_any_element()
     }
@@ -609,8 +643,49 @@ impl Render for AppRoot {
                 None
             }
         };
-        let pill: Option<AnyElement> = (self.page == Page::Grid && self.bar_visible)
-            .then(|| self.search_pill(cx));
+        let body_width = window.viewport_size().width.as_f32()
+            - (insets.left.as_f32() + insets.right.as_f32());
+        let pill_width = (body_width * 0.94).min(620.0).max(240.0);
+        let pill_height = 46.0;
+        let pill_visible = self.page == Page::Grid && self.bar_visible;
+        if pill_visible {
+            // A content-owned backdrop: composite the tile images under the
+            // pill into a small strip and blur it. Recompute only when the
+            // content (generation, ~8 px of scroll, count) changes.
+            let key = {
+                let (generation, offset_key, count) = self.grid.read(cx).backdrop_key(cx);
+                (generation, offset_key, count, (pill_width / 4.0) as u32)
+            };
+            if self.pill_backdrop_key != Some(key) {
+                self.pill_backdrop_key = Some(key);
+                let pill_x = ((body_width - pill_width) * 0.5).max(0.0);
+                let rect = Bounds::new(
+                    point(px(pill_x), px(10.)),
+                    size(px(pill_width), px(pill_height)),
+                );
+                const OUT_W: u32 = 256;
+                const OUT_H: u32 = 20;
+                let pixels = self.grid.read(cx).sample_backdrop(rect, OUT_W, OUT_H, cx);
+                let next = pixels
+                    .and_then(|rgba| image::RgbaImage::from_raw(OUT_W, OUT_H, rgba))
+                    .map(|buffer| {
+                        Arc::new(RenderImage::new(smallvec::SmallVec::from_vec(vec![
+                            image::Frame::new(buffer),
+                        ])))
+                    });
+                if let Some(previous) = self.pill_backdrop.take() {
+                    let _ = window.drop_image(previous);
+                }
+                self.pill_backdrop = next;
+            }
+        } else {
+            if let Some(previous) = self.pill_backdrop.take() {
+                let _ = window.drop_image(previous);
+            }
+            self.pill_backdrop_key = None;
+        }
+        let pill: Option<AnyElement> = pill_visible
+            .then(|| self.search_pill(pill_width, pill_height, cx));
         let settings: AnyElement = self
             .settings
             .clone()
