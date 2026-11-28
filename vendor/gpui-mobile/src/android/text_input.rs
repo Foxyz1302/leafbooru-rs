@@ -1,5 +1,6 @@
 //! UI-thread IME events are queued, then applied on GPUI's native thread.
 
+use crate::KeyboardType;
 use gpui::{
     DispatchEventResult, KeyDownEvent, Keystroke, Modifiers, PlatformInput, PlatformInputHandler,
 };
@@ -14,6 +15,61 @@ use std::{
 static SESSION: AtomicU64 = AtomicU64::new(0);
 static COMPOSING: AtomicBool = AtomicBool::new(false);
 static EVENTS: Mutex<VecDeque<ImeEvent>> = Mutex::new(VecDeque::new());
+
+/// A keyboard-show request waiting for the next [`drain`].
+///
+/// `text_input_state_changed(FocusGained)` runs inside GPUI's draw, where the
+/// window has been taken out of the app: `PlatformInputHandler::text_for_range`
+/// goes through `AsyncWindowContext::update`, which finds no window and silently
+/// returns `None` there. The show is therefore deferred until the next frame
+/// callback (`drain` runs on the platform thread *before* GPUI updates the
+/// window), so the focused field's text can be read and handed to the Java
+/// EditText proxy. Without that text the IME composes against an empty buffer
+/// and has no document to run its suggestions against.
+static PENDING_SHOW: Mutex<Option<KeyboardType>> = Mutex::new(None);
+
+/// Ask for the software keyboard; the show happens on the next [`drain`].
+pub(super) fn request_show_keyboard(keyboard_type: KeyboardType) {
+    *PENDING_SHOW.lock() = Some(keyboard_type);
+    // Keyboard requests do not go through GPUI's invalidator; wake the frame
+    // source so a `drain` (and therefore the show) actually happens.
+    crate::mark_text_input_dirty();
+}
+
+/// Drop a pending show (focus was lost before the frame callback ran).
+pub(super) fn cancel_pending_show() {
+    *PENDING_SHOW.lock() = None;
+}
+
+/// Show the keyboard and seed the Java proxy with the field's current text.
+fn show_pending_keyboard(slot: &Rc<RefCell<Option<PlatformInputHandler>>>) {
+    let Some(keyboard_type) = PENDING_SHOW.lock().take() else {
+        return;
+    };
+    let mut text = String::new();
+    let handler = slot.borrow_mut().take();
+    if let Some(mut handler) = handler {
+        let mut adjusted = None;
+        if let Some(current) = handler.text_for_range(0..usize::MAX, &mut adjusted) {
+            text = current;
+        }
+        // No RefCell borrow spans the GPUI update above (which may replace the
+        // handler); put it back only when nothing newer was installed.
+        let mut current = slot.borrow_mut();
+        if current.is_none() {
+            *current = Some(handler);
+        }
+    }
+    // A masked `InputState` reports its document as repeated U+2022 (its
+    // private `MASK_CHAR`), never the real text. Seeding that would let the
+    // next commit write literal bullets into the field, so treat an all-mask
+    // buffer as unknown and seed empty — the pre-mirror behaviour for masked
+    // fields, which need a masked-aware handler API to support properly.
+    if !text.is_empty() && text.chars().all(|c| c == '\u{2022}') {
+        text.clear();
+    }
+    super::jni::show_keyboard_now(keyboard_type, &text);
+}
 
 pub(super) struct ImeEvent {
     pub session: u64,
@@ -41,6 +97,10 @@ pub(super) fn drain(
     slot: &Rc<RefCell<Option<PlatformInputHandler>>>,
     input: &mut dyn FnMut(PlatformInput) -> DispatchEventResult,
 ) {
+    // Outside GPUI's window update here, which is what makes reading the
+    // focused field's text possible; must run before the queued events so a
+    // first keystroke composes against the seeded document.
+    show_pending_keyboard(slot);
     let events = std::mem::take(&mut *EVENTS.lock());
     for event in events {
         if event.session != SESSION.load(Ordering::Acquire) {

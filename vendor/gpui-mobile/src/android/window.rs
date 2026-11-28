@@ -1498,6 +1498,12 @@ pub struct AndroidPlatformWindow {
     ime_input_callback:
         Arc<Mutex<Box<dyn FnMut(gpui::PlatformInput) -> DispatchEventResult + Send>>>,
     title: String,
+    /// Focus id of the field the Java IME proxy currently mirrors.
+    ///
+    /// `input_handler` is empty while GPUI draws (it takes the handler for the
+    /// frame), so the focused field has to be remembered separately to detect a
+    /// direct field-to-field focus change, which fires no FocusLost/FocusGained.
+    last_input_focus: Option<gpui::FocusId>,
 }
 
 impl AndroidPlatformWindow {
@@ -1509,6 +1515,7 @@ impl AndroidPlatformWindow {
             input_handler: Rc::new(RefCell::new(None)),
             ime_input_callback: Arc::new(Mutex::new(Box::new(|_| DispatchEventResult::default()))),
             title: String::new(),
+            last_input_focus: None,
         }
     }
 
@@ -1627,6 +1634,15 @@ impl PlatformWindow for AndroidPlatformWindow {
     }
 
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
+        let focus_id = input_handler.focus_id();
+        // GPUI reports focus only as None<->Some transitions. Moving directly
+        // from one text field to another keeps a handler installed without a
+        // FocusGained, so the Java proxy would still mirror the previous
+        // field; re-seed it for the new one.
+        if self.last_input_focus.is_some() && self.last_input_focus != focus_id {
+            super::jni::reseed_for_focus_change();
+        }
+        self.last_input_focus = focus_id;
         *self.input_handler.borrow_mut() = Some(input_handler);
     }
 

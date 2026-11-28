@@ -7,13 +7,25 @@
 //! jni 0.22 native methods take `EnvUnowned` and upgrade it with `with_env`;
 //! the JVM has already attached the calling thread.
 
+use std::sync::OnceLock;
+
 use gpui::App;
 use gpui_mobile::android::{host, init_logger, jni as platform_jni};
 use jni::{
     EnvUnowned, Outcome,
-    objects::{JClass, JFloatArray, JIntArray, JObject, JString},
+    objects::{Global, JClass, JFloatArray, JIntArray, JObject, JString},
     sys::{jfloat, jint, jlong},
 };
+
+/// Global reference to `dev.foxyz.leafbooru.AvifDecoder`, resolved through the
+/// Activity's class loader while `nativeStart` still has one. A lazy
+/// `FindClass` from a thumbnail worker would only search the boot class loader
+/// and never find app classes.
+static AVIF_DECODER_CLASS: OnceLock<Global<JClass<'static>>> = OnceLock::new();
+
+/// The process JVM, captured while `nativeStart` has an `Env` (thumbnail
+/// workers attach to it later).
+static ANDROID_JVM: OnceLock<jni::JavaVM> = OnceLock::new();
 
 /// Starts the render thread and registers the window builder. Called once per
 /// Activity creation, but `host::start` is idempotent.
@@ -48,6 +60,20 @@ pub extern "system" fn Java_dev_foxyz_leafbooru_LeafbooruActivity_nativeStart<'c
             }
             Err(err) => log::error!("getApplicationContext failed: {err}"),
         }
+
+        // Cache the platform AVIF decoder class through the Activity's class
+        // loader (see `AVIF_DECODER_CLASS`). Thumbnail workers cannot do this
+        // themselves from a native thread.
+        if let Ok(vm) = env.get_java_vm() {
+            let _ = ANDROID_JVM.set(vm);
+        }
+        match load_avif_decoder(env, &activity) {
+            Ok(class) => {
+                let _ = AVIF_DECODER_CLASS.set(class);
+            }
+            Err(err) => log::warn!("AVIF decoder class unavailable: {err}"),
+        }
+        leafbooru_app::grid_view::set_avif_transcoder(transcode_avif_thumbnail);
 
         // Android has no XDG dirs. Point the core at app-private storage
         // before anything reads settings or the media cache.
@@ -88,6 +114,69 @@ pub extern "system" fn Java_dev_foxyz_leafbooru_LeafbooruActivity_nativeStart<'c
             leafbooru_app::open_shell(app);
         });
     });
+}
+
+/// Resolve `AvifDecoder` through the Activity's class loader and keep a global
+/// reference. See [`AVIF_DECODER_CLASS`].
+fn load_avif_decoder(
+    env: &mut jni::Env<'_>,
+    activity: &JObject<'_>,
+) -> jni::errors::Result<Global<JClass<'static>>> {
+    let loader = env
+        .call_method(
+            activity,
+            jni::jni_str!("getClassLoader"),
+            jni::jni_sig!("()Ljava/lang/ClassLoader;"),
+            &[],
+        )?
+        .l()?;
+    let name = env.new_string("dev.foxyz.leafbooru.AvifDecoder")?;
+    let class = env
+        .call_method(
+            &loader,
+            jni::jni_str!("loadClass"),
+            jni::jni_sig!("(Ljava/lang/String;)Ljava/lang/Class;"),
+            &[jni::JValue::from(&name)],
+        )?
+        .l()?;
+    let class = env.cast_local::<JClass>(class)?;
+    env.new_global_ref(class)
+}
+
+/// JNI side of the AVIF thumbnail fallback: decode `src` with Android's
+/// platform decoder and write a PNG sidecar at `dst`.
+///
+/// Runs on a thumbnail worker thread, which is attached to the JVM for the
+/// duration of the call. Any failure returns `false` so the tile keeps its
+/// existing error state.
+fn transcode_avif_thumbnail(src: &std::path::Path, dst: &std::path::Path) -> bool {
+    let (Some(class), Some(src), Some(dst)) =
+        (AVIF_DECODER_CLASS.get(), src.to_str(), dst.to_str())
+    else {
+        return false;
+    };
+    let Some(vm) = ANDROID_JVM.get() else {
+        log::warn!("AVIF transcode: JVM not captured at startup");
+        return false;
+    };
+    let result = vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
+        let src = env.new_string(src)?;
+        let dst = env.new_string(dst)?;
+        env.call_static_method(
+            class,
+            jni::jni_str!("transcodeToPng"),
+            jni::jni_sig!("(Ljava/lang/String;Ljava/lang/String;)Z"),
+            &[jni::JValue::from(&src), jni::JValue::from(&dst)],
+        )?
+        .z()
+    });
+    match result {
+        Ok(decoded) => decoded,
+        Err(err) => {
+            log::warn!("AVIF transcode JNI call failed: {err}");
+            false
+        }
+    }
 }
 
 #[unsafe(no_mangle)]

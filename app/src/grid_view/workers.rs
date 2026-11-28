@@ -9,6 +9,8 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use leafbooru_core::models::{MediaVariant, Page};
 
+#[cfg(target_os = "android")]
+use super::avif;
 use super::THUMB_WORKERS;
 use crate::model::AppModel;
 
@@ -112,6 +114,11 @@ pub(super) fn spawn_thumbnail_pool(
             while let Some(request) = queue.take() {
                 let path =
                     worker_model.media_path(request.id, MediaVariant::Thumbnail, request.is_video);
+                // Android has no native AVIF decoder in the Rust image crate
+                // (dav1d is desktop-only). The platform can decode AVIF from
+                // Android 12; swap the path for a cached PNG sidecar.
+                #[cfg(target_os = "android")]
+                let path = path.and_then(avif::transcode_if_needed);
                 if results
                     .send(ThumbResult {
                         generation: request.generation,

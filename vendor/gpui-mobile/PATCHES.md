@@ -72,3 +72,57 @@ was already attached, so the process started with zero insets and
 `Window::insets()` stayed zero; the app bar sat under the status bar. The host
 keeps them in `PENDING_INSETS` and applies them when the window is created.
 Verified on the phone: `top=50.8px bottom=15.8px` reach the view.
+
+## 5. IME proxy mirrors the focused field (2026-11-29)
+
+Symptom on the phone: the keyboard's autocorrect/suggestion strip flashed for
+one frame and vanished while typing in the search field.
+
+Cause: the Java `InputProxy` (the invisible `EditText` that owns the
+`InputConnection`) held only the current composition and `endEdit()` cleared it
+after every commit. The IME composes *inside* that widget, so clearing it
+destroyed the composing state and the suggestion strip, and the widget never
+contained the document the IME could query for surrounding text.
+
+Change: the proxy is now a mirror of the focused GPUI field.
+
+- `text_input.rs`: `show_keyboard_android` is no longer called synchronously
+  from `text_input_state_changed(FocusGained)`. That callback runs inside
+  `Window::draw`, where the window has been taken out of `App`, so
+  `PlatformInputHandler::text_for_range` (an `AsyncWindowContext::update`)
+  silently returns `None`. A show is queued (`request_show_keyboard`) and
+  performed by the next `drain`, which runs on the platform thread before
+  GPUI's window update; `drain` reads `text_for_range(0..usize::MAX)` and
+  passes the focused field's text to Java. `hide_keyboard_android` cancels a
+  queued show.
+- `jni.rs`: `gpuiShowKeyboard` signature is now `(IJLjava/lang/String;)V`;
+  `show_keyboard_now` starts a fresh session and the show waits until the
+  next frame (imperceptible; `mark_text_input_dirty` wakes the frame source).
+- `window.rs`: `set_input_handler` remembers the handler's `focus_id` and, when
+  it changes while the keyboard is up, requests the same show+seed. GPUI only
+  reports None↔Some focus transitions, so a direct field-to-field move would
+  otherwise leave the proxy mirroring the previous field and the next
+  keystroke would apply that text to the new one.
+- `LeafbooruActivity.java`: `InputProxy.reset(session, initialText)` sets the
+  mirror and puts the caret at the end; `endEdit()` no longer clears it, so
+  composition survives. Every buffer change (including deletion to empty) is
+  reported as the whole buffer (kind 0 while composing, else kind 1), which
+  the backend already applies as replace-all. An unchanged, non-composing
+  buffer is not reported (an IME may call `setComposingText("")` right after
+  `restartInput`). `gpuiResetComposition` calls `rebind` (drops composing
+  spans, keeps the text) instead of clearing it; `gpuiHideKeyboard` clears it
+  with `reset(session, "")`. The empty-proxy backspace fallback and the
+  Enter/editor-action forwarding are unchanged.
+
+Not verified on a device. Owner should check on the phone: typing and the
+autocorrect strip, backspace down to empty, correcting a word mid-query,
+submit, and moving between two focused text fields without hiding the
+keyboard. Known limits: (a) masked fields (`InputState::masked`, the API-key
+fields) report their document as repeated `•` (`gpui-base`'s private
+`MASK_CHAR`), so `text_for_range` never yields the real text; the seed treats
+an all-`•` buffer as unknown and seeds empty rather than mirroring the mask
+(those fields still need a masked-aware handler API to edit via the IME
+correctly); (b) if the user hid the keyboard
+with back and then taps a *different* field, the tap-reshow check looks at the
+previously focused field, so no keyboard comes up (pre-existing).
+

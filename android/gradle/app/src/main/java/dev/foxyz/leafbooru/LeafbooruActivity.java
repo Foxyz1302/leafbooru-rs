@@ -43,8 +43,12 @@ public class LeafbooruActivity extends Activity implements SurfaceHolder.Callbac
     /**
      * Invisible, zero-sized EditText that owns the InputConnection for the
      * focused GPUI text field. It is created lazily on the first IME request
-     * and survives until the Activity is destroyed. GPUI owns the real text;
-     * the proxy only holds the current composition (see {@link #endEdit()}).
+     * and survives until the Activity is destroyed. Its text is a mirror of
+     * the focused field's document: GPUI seeds it with the field's current
+     * text when the keyboard is shown and each InputConnection update is
+     * reported as the whole buffer. Keeping the buffer means the IME composes
+     * against the real document and its suggestion strip survives a commit
+     * (see {@link InputProxy#endEdit()}).
      */
     private InputProxy input;
 
@@ -210,19 +214,23 @@ public class LeafbooruActivity extends Activity implements SurfaceHolder.Callbac
 
     // ── IME (soft keyboard) ──────────────────────────────────────────────────
     //
-    // gpui_ce_mobile calls these three methods on this Activity through JNI
-    // from its render thread. All UI work is posted to the UI thread. The
-    // session id is a generation counter: an InputConnection created for an
-    // older session rejects its callbacks, so a late IME update can never be
-    // applied to a field that has since lost focus.
+    // gpui_ce_mobile calls these methods on this Activity through JNI from its
+    // render thread. All UI work is posted to the UI thread. The session id is
+    // a generation counter: an InputConnection created for an older session
+    // rejects its callbacks, so a late IME update can never be applied to a
+    // field that has since lost focus.
 
     /**
      * Show the soft keyboard for a focused GPUI text field.
      *
+     * {@code initialText} is the field's current document, read by the native
+     * side from the focused {@code PlatformInputHandler}; the proxy mirrors it
+     * so the IME composes against the real text instead of an empty buffer.
+     *
      * {@code keyboardType} follows gpui_ce_mobile's {@code KeyboardType}:
      * 0 default, 1 email, 2 phone, 3 number pad, 4 URL, 5 decimal.
      */
-    public void gpuiShowKeyboard(int keyboardType, long session) {
+    public void gpuiShowKeyboard(int keyboardType, long session, String initialText) {
         runOnUiThread(() -> {
             if (isFinishing() || isDestroyed()) {
                 return;
@@ -235,7 +243,7 @@ public class LeafbooruActivity extends Activity implements SurfaceHolder.Callbac
                 input.setIncludeFontPadding(false);
                 addContentView(input, new ViewGroup.LayoutParams(1, 1));
             }
-            input.reset(session);
+            input.reset(session, initialText);
             // Single line, with correction on: a multi-line field makes the IME
             // insert a newline instead of running the editor action, and without
             // AUTO_CORRECT the keyboard offers no suggestions at all.
@@ -279,7 +287,9 @@ public class LeafbooruActivity extends Activity implements SurfaceHolder.Callbac
             if (input == null) {
                 return;
             }
-            input.reset(session);
+            // The field is no longer focused, so the mirror must not outlive
+            // it: the next show re-seeds from whatever field is focused then.
+            input.reset(session, "");
             InputMethodManager imm = inputMethodManager();
             if (imm != null) {
                 imm.hideSoftInputFromWindow(input.getWindowToken(), 0);
@@ -294,7 +304,11 @@ public class LeafbooruActivity extends Activity implements SurfaceHolder.Callbac
             if (input == null) {
                 return;
             }
-            input.reset(session);
+            // Keep the mirrored document: GPUI just unmarked the composition,
+            // but the field (and therefore the proxy) still holds that text.
+            // Clearing here would make the IME compose against an empty buffer
+            // and the next commit would overwrite the field with a fragment.
+            input.rebind(session);
             InputMethodManager imm = inputMethodManager();
             if (imm != null) {
                 imm.restartInput(input);
@@ -303,19 +317,19 @@ public class LeafbooruActivity extends Activity implements SurfaceHolder.Callbac
     }
 
     /**
-     * GPUI publishes its focused document here after every IME update.
+     * GPUI may publish its focused document here after an IME update.
      *
-     * The proxy intentionally holds only the current composition, because the
-     * InputConnection reports its whole buffer as the event text (kind 0/1)
-     * and GPUI applies that to the focused selection. Mirroring the whole
-     * document into the proxy would therefore resend the entire field on every
-     * commit. The method must exist, however: gpui_ce_mobile calls it on every
-     * frame and does not clear a pending JNI exception, so a missing method
-     * would poison the render thread's JNI environment.
+     * The vendored backend does not call this entry point (it seeds the proxy
+     * through {@code gpuiShowKeyboard} instead), and applying a snapshot while
+     * the IME is composing would destroy the composition and its suggestion
+     * strip — so it stays a no-op. It must exist, however: a host that calls it
+     * would otherwise leave a pending JNI exception poisoning the render
+     * thread's JNI environment.
      */
     public void gpuiUpdateInputSnapshot(long session, String text, int selectionStart,
             int selectionEnd, int markedStart, int markedEnd, long generation) {
-        // Composition-only proxy: nothing to apply. See the comment above.
+        // No-op: the proxy mirrors the field and pushing a snapshot while the
+        // IME composes would destroy the composition. See the comment above.
     }
 
     private InputMethodManager inputMethodManager() {
@@ -325,15 +339,19 @@ public class LeafbooruActivity extends Activity implements SurfaceHolder.Callbac
     /**
      * Focusable, invisible EditText used only to own an InputConnection.
      *
-     * Its text is not the document: it receives the IME's composing text, and
-     * is cleared after each commit. When it is empty, a delete is forwarded as
-     * a surrounding-text delete of one code point so backspace still works
-     * against GPUI's real text.
+     * Its text mirrors the focused GPUI field. The IME composes and commits
+     * inside this widget (which is what keeps its suggestion strip alive) and
+     * every change is reported to GPUI as the whole buffer, which GPUI applies
+     * as a replace-all. When the mirror is empty, a delete is forwarded as a
+     * surrounding-text delete of one code point so backspace still works
+     * before the first seed.
      */
     private final class InputProxy extends EditText {
         private long session;
         private int depth;
         private boolean marked;
+        /** The buffer content GPUI was last told about. */
+        private String reported = "";
 
         InputProxy() {
             super(LeafbooruActivity.this);
@@ -372,29 +390,68 @@ public class LeafbooruActivity extends Activity implements SurfaceHolder.Callbac
 
 
 
-        void reset(long nextSession) {
+        /**
+         * Start an IME session with {@code initialText} as the mirror.
+         *
+         * Used when the keyboard is shown (seeded with the focused field's
+         * text) and when it is hidden (empty). The caret goes to the end,
+         * which is where a native field leaves it on focus. The {@code depth}
+         * guard keeps the resulting {@code afterTextChanged} from posting a
+         * stale event for the previous session.
+         */
+        void reset(long nextSession, String initialText) {
             depth++;
-            getText().clear();
+            try {
+                setText(initialText == null ? "" : initialText);
+                setSelection(getText().length());
+                reported = getText().toString();
+            } finally {
+                depth = 0;
+            }
             marked = false;
             session = nextSession;
-            depth = 0;
+        }
+
+        /**
+         * Start a new session but keep the mirrored text.
+         *
+         * GPUI finished a composition (it unmarked it); the field still holds
+         * the same text, so only the IME's composing spans and the session
+         * generation need to be dropped. Clearing the text here would make the
+         * next commit replace the field with a fragment.
+         */
+        void rebind(long nextSession) {
+            depth++;
+            try {
+                BaseInputConnection.removeComposingSpans(getText());
+            } finally {
+                depth = 0;
+            }
+            marked = false;
+            session = nextSession;
         }
 
         private void endEdit() {
             if (--depth != 0) return;
             Editable text = getText();
             boolean composing = BaseInputConnection.getComposingSpanStart(text) >= 0;
-            if (composing || marked || text.length() > 0) {
-                nativeIme(session, composing ? 0 : 1, text.toString(),
+            String value = text.toString();
+            // The proxy mirrors the field, so a change — including deleting
+            // the last character, which leaves an empty buffer — is the
+            // field's new full text. A composition (including its end, which
+            // must unmark GPUI's text) is always reported; an unchanged,
+            // non-composing buffer is not (an IME may reset the composition
+            // right after restartInput and that must not replace the field).
+            if (composing || marked || !value.equals(reported)) {
+                nativeIme(session, composing ? 0 : 1, value,
                         Math.max(0, Selection.getSelectionStart(text)),
                         Math.max(0, Selection.getSelectionEnd(text)));
-                marked = composing;
-                if (!composing) {
-                    depth++;
-                    text.clear();
-                    depth--;
-                }
+                reported = value;
             }
+            marked = composing;
+            // Never clear the buffer here: the IME is composing inside this
+            // Editable, and clearing it destroys the composition and the
+            // suggestion strip mid-typing (the original bug).
         }
 
         @Override

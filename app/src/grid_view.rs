@@ -5,10 +5,15 @@
 //! async result against `AppModel::search_gen()` and only touches the grid
 //! from a 50 ms poll tick (never from `render`).
 
+#[cfg(target_os = "android")]
+mod avif;
 mod items;
 mod thumbs;
 mod ui;
 mod workers;
+
+#[cfg(target_os = "android")]
+pub use avif::set_avif_transcoder;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;

@@ -1579,13 +1579,25 @@ pub(crate) fn restore_keyboard() {
     }
 }
 
-/// Show the UI-thread EditText proxy supplied by GpuiInputActivity.
+/// Request the software keyboard for the focused field.
 ///
-/// Unlike NativeActivity's key-event-only connection, its InputConnection
-/// supports composing text, commits and Unicode surrounding-text deletion.
+/// The Java call is deferred to the next frame callback
+/// ([`super::text_input::drain`]) because the focused field's current text has
+/// to be read outside GPUI's window update; the Java EditText proxy is a mirror
+/// of that text (see [`show_keyboard_now`]). The request is remembered so a
+/// recreated Activity can restore the keyboard (see [`restore_keyboard`]).
 pub fn show_keyboard_android(keyboard_type: crate::KeyboardType) {
     *SHOWN_KEYBOARD.lock().expect("poisoned") = Some(keyboard_type);
     *DISMISSED_KEYBOARD.lock().expect("poisoned") = None;
+    super::text_input::request_show_keyboard(keyboard_type);
+}
+
+/// Show the keyboard now, with `initial_text` mirrored into the Java proxy.
+///
+/// Called from [`super::text_input::drain`] on the platform thread. A fresh IME
+/// session is started: queued callbacks from the previous session (possibly a
+/// different field) are discarded.
+pub(super) fn show_keyboard_now(keyboard_type: crate::KeyboardType, initial_text: &str) {
     let kind = match keyboard_type {
         crate::KeyboardType::Default => 0,
         crate::KeyboardType::EmailAddress => 1,
@@ -1597,11 +1609,16 @@ pub fn show_keyboard_android(keyboard_type: crate::KeyboardType) {
     let session = super::text_input::new_session();
     if let Err(error) = with_env(|env| {
         let activity = activity(env)?;
+        let text = env.new_string(initial_text).map_err(|e| e.to_string())?;
         env.call_method(
             &activity,
             jni::jni_str!("gpuiShowKeyboard"),
-            jni::jni_sig!("(IJ)V"),
-            &[JValue::Int(kind), JValue::Long(session as i64)],
+            jni::jni_sig!("(IJLjava/lang/String;)V"),
+            &[
+                JValue::Int(kind),
+                JValue::Long(session as i64),
+                JValue::Object(&text),
+            ],
         )
         .map_err(|e| e.to_string())?;
         Ok(())
@@ -1614,12 +1631,27 @@ pub fn show_keyboard_android(keyboard_type: crate::KeyboardType) {
     }
 }
 
+/// The focused field changed while the keyboard was up: re-seed the proxy.
+///
+/// GPUI reports focus as None<->Some transitions only, so moving straight from
+/// one text field to another produces no [`show_keyboard_android`] call. The
+/// Java proxy would keep the previous field's text and the next keystroke
+/// would apply it to the new field, so request the same deferred show+seed —
+/// which starts a new session and replaces the mirrored buffer.
+pub(crate) fn reseed_for_focus_change() {
+    let keyboard_type = *SHOWN_KEYBOARD.lock().expect("poisoned");
+    if let Some(keyboard_type) = keyboard_type {
+        super::text_input::request_show_keyboard(keyboard_type);
+    }
+}
+
 /// Hide the software keyboard on Android.
 ///
 /// Invalidates queued IME callbacks and clears the native composition buffer.
 pub fn hide_keyboard_android() {
     *SHOWN_KEYBOARD.lock().expect("poisoned") = None;
     *DISMISSED_KEYBOARD.lock().expect("poisoned") = None;
+    super::text_input::cancel_pending_show();
     let session = super::text_input::new_session();
     let _ = with_env(|env| {
         let activity = activity(env)?;
