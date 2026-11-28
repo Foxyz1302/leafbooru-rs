@@ -5,18 +5,13 @@ use gpui::*;
 
 use super::DetailView;
 
-const DESKTOP_HEADER: f32 = 48.0;
-const MOBILE_HEADER: f32 = 92.0;
 const BOTTOM_BAR: f32 = 44.0;
 const VIDEO_BAR: f32 = 118.0;
 
 impl DetailView {
     pub(super) fn header_height(&self) -> f32 {
-        if gpui_kit::is_mobile() {
-            MOBILE_HEADER
-        } else {
-            DESKTOP_HEADER
-        }
+        // Matches the app bar's strip, so taps in it are not claimed by media.
+        crate::top_bar::BAR_SPACE
     }
 
     /// Vertical space the chrome overlays at the bottom; touch starts there
@@ -32,86 +27,75 @@ impl DetailView {
     }
 
     pub(super) fn chrome_layer(&self, cx: &mut Context<Self>) -> AnyElement {
-        let count = self.model.post_count();
-        let current = self.pager.current().min(count.saturating_sub(1));
-        let counter = div()
-            .px_2()
-            .py_1()
-            .text_sm()
-            .text_color(rgb(0xd8d8e0))
-            .child(format!("{} / {}", current + 1, count));
-
-        let back = chrome_button("detail-back", "‹ Back", false, cx, |this, window, cx| {
-            this.back(window, cx);
-        });
-        let prev = chrome_button("detail-prev", "‹ Prev", false, cx, |this, window, cx| {
-            this.page_by(-1, window, cx);
-        });
-        let next = chrome_button("detail-next", "Next ›", false, cx, |this, window, cx| {
-            this.page_by(1, window, cx);
-        });
-        let facts_label = if self.sheet_open { "Hide facts" } else { "Facts" };
-        let facts = chrome_button("detail-facts", facts_label, self.sheet_open, cx, |this, _, cx| {
-            this.sheet_open = !this.sheet_open;
-            cx.notify();
-        });
-
-        let header = if gpui_kit::is_mobile() {
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .w_full()
-                        .child(back)
-                        .child(div().flex_1())
-                        .child(counter)
-                        .child(facts),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .w_full()
-                        .child(div().flex_1().child(prev))
-                        .child(div().flex_1().child(next)),
-                )
-        } else {
-            div()
+        let (current, count) = self.nav_state();
+        let mut nav = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .min_w(px(0.))
+            .child(chrome_button("detail-back", "‹ Back", false, cx, |this, window, cx| {
+                this.back(window, cx);
+            }))
+            .child(chrome_button("detail-prev", "‹", false, cx, |this, window, cx| {
+                this.page_by(-1, window, cx);
+            }))
+            .child(chrome_button("detail-next", "›", false, cx, |this, window, cx| {
+                this.page_by(1, window, cx);
+            }))
+            .child(
+                div()
+                    .flex_none()
+                    .px_1()
+                    .text_size(px(11.5))
+                    .text_color(rgb(0xcfd2da))
+                    .child(format!("{current} / {count}")),
+            );
+        if gpui_kit::is_mobile() {
+            // Phones get the chevrons and the count only; "Back" would push the
+            // row past the viewport.
+            nav = div()
                 .flex()
                 .items_center()
                 .gap_2()
-                .w_full()
-                .child(back)
-                .child(prev)
-                .child(next)
-                .child(counter)
-                .child(div().flex_1())
-                .child(facts)
-        };
-
+                .min_w(px(0.))
+                .child(chrome_button("detail-prev", "‹", false, cx, |this, window, cx| {
+                    this.page_by(-1, window, cx);
+                }))
+                .child(chrome_button("detail-next", "›", false, cx, |this, window, cx| {
+                    this.page_by(1, window, cx);
+                }))
+                .child(
+                    div()
+                        .flex_none()
+                        .px_1()
+                        .text_size(px(11.5))
+                        .text_color(rgb(0xcfd2da))
+                        .child(format!("{current} / {count}")),
+                );
+        }
+        let facts = chrome_button(
+            "detail-facts",
+            if self.sheet_open { "Hide facts" } else { "Facts" },
+            self.sheet_open,
+            cx,
+            |this, _, cx| this.toggle_facts(cx),
+        );
         let top = div()
             .absolute()
             // Below the floating app bar, which owns the window's top strip.
-            .top(px(crate::top_bar::BAR_HEIGHT + crate::top_bar::BAR_MARGIN))
+            .top(px(crate::top_bar::BAR_SPACE))
             .left_0()
             .right_0()
             .occlude()
+            .flex()
+            .items_center()
+            .gap_3()
             .px_3()
-            .pt_2()
-            .pb_10()
-            // Fade the header into the image instead of a hard black band.
-            .bg(linear_gradient(
-                180.0,
-                linear_color_stop(rgba(0x000000e0), 0.0),
-                linear_color_stop(rgba(0x00000000), 1.0),
-            ))
-            .child(header);
+            // No full-width scrim: each control carries its own surface, so the
+            // artwork is not darkened by a band across the top.
+            .child(nav)
+            .child(div().flex_1())
+            .child(facts);
 
         let bottom = (!self.sheet_open && !self.video_is_active()).then(|| {
             div()
@@ -142,6 +126,8 @@ impl DetailView {
                 .into_any_element()
         });
 
+        // The navigation row lives in the app bar now; only the bottom sheet
+        // toggle is chrome of its own.
         div()
             .absolute()
             .inset_0()

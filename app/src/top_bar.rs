@@ -56,25 +56,6 @@ impl AppRoot {
         let bar_x = BAR_MARGIN;
 
         self.sync_bar_backdrop(bar_x, width, window, cx);
-        let backdrop = self.bar_backdrop.clone();
-        let corners = px(BAR_HEIGHT * 0.5);
-        let backdrop_canvas = backdrop.map(|image| {
-            canvas(
-                |bounds, _window, _cx| bounds,
-                move |bounds, _state, window, _cx| {
-                    let radii = Corners {
-                        top_left: corners,
-                        top_right: corners,
-                        bottom_right: corners,
-                        bottom_left: corners,
-                    };
-                    let _ = window.paint_image(bounds, bounds, radii, image.clone(), 0, false);
-                },
-            )
-            .absolute()
-            .inset_0()
-            .into_any_element()
-        });
 
         let status = if self.page == Page::Grid {
             Some(self.grid.read(cx).bar_status())
@@ -117,13 +98,50 @@ impl AppRoot {
             left.flex_1().into_any_element()
         };
 
+        self.finish_bar(left, width, window, cx)
+    }
+
+    /// Wrap a left section in the glass bar with the search field, settings and
+    /// window controls.
+    fn finish_bar(
+        &mut self,
+        left: AnyElement,
+        width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let foreground = theme.foreground;
+        let muted = theme.muted_foreground;
+        let mobile = gpui_kit::is_mobile();
+        let client = !mobile && titlebar::is_client(window);
+        let bar_x = BAR_MARGIN;
+
+        let backdrop = self.bar_backdrop.clone();
+        let corners = px(BAR_HEIGHT * 0.5);
+        let backdrop_canvas = backdrop.map(|image| {
+            canvas(
+                |bounds, _window, _cx| bounds,
+                move |bounds, _state, window, _cx| {
+                    let radii = Corners {
+                        top_left: corners,
+                        top_right: corners,
+                        bottom_right: corners,
+                        bottom_left: corners,
+                    };
+                    let _ = window.paint_image(bounds, bounds, radii, image.clone(), 0, false);
+                },
+            )
+            .absolute()
+            .inset_0()
+            .into_any_element()
+        });
+
         let field_width = if mobile {
             None
         } else {
             Some((width * 0.42).clamp(200.0, 460.0))
         };
-        // The field is its own faint capsule inside the bar: it gives the
-        // middle of the bar an object to sit on instead of bare glass.
         let mut field = div()
             .flex()
             .items_center()

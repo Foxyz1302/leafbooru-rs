@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use gpui::*;
 use leafbooru_core::models::{MediaVariant, Post};
+use leaf_widgets::WaterfallGrid;
 
 use super::{DetailView, MediaResult};
 
@@ -75,6 +76,9 @@ impl DetailView {
             if let Some(image) = self.images.remove(&id) {
                 let _ = window.drop_image(image);
             }
+            if let Some(blur) = self.ambients.remove(&id) {
+                let _ = window.drop_image(blur);
+            }
         }
 
         let stale_sources: Vec<u64> = self
@@ -135,6 +139,7 @@ impl DetailView {
         &mut self,
         post: &Post,
         is_current: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if post.is_video() {
@@ -161,24 +166,39 @@ impl DetailView {
         }
 
         if let Some(image) = self.images.get(&post.id).cloned() {
+            let ambient = if is_current {
+                self.ambient(post.id, &image, window)
+            } else {
+                None
+            };
             if is_current && self.zoom.is_zoomed() {
                 let bounds = self.zoom.image_bounds();
-                return img(image)
-                    .id(("detail-image", post.id))
-                    .absolute()
-                    .left(px(bounds.origin.x.as_f32()))
-                    .top(px(bounds.origin.y.as_f32()))
-                    .w(px(bounds.size.width.as_f32()))
-                    .h(px(bounds.size.height.as_f32()))
-                    .object_fit(ObjectFit::Fill)
+                return div()
+                    .size_full()
+                    .children(ambient)
+                    .child(
+                        img(image)
+                            .id(("detail-image", post.id))
+                            .absolute()
+                            .left(px(bounds.origin.x.as_f32()))
+                            .top(px(bounds.origin.y.as_f32()))
+                            .w(px(bounds.size.width.as_f32()))
+                            .h(px(bounds.size.height.as_f32()))
+                            .object_fit(ObjectFit::Fill),
+                    )
                     .into_any_element();
             }
-            return img(image)
-                .id(("detail-image", post.id))
-                .absolute()
-                .inset_0()
+            return div()
                 .size_full()
-                .object_fit(ObjectFit::Contain)
+                .children(ambient)
+                .child(
+                    img(image)
+                        .id(("detail-image", post.id))
+                        .absolute()
+                        .inset_0()
+                        .size_full()
+                        .object_fit(ObjectFit::Contain),
+                )
                 .into_any_element();
         }
 
@@ -187,6 +207,42 @@ impl DetailView {
         }
 
         self.loading_view(post, is_current)
+    }
+
+    /// Dimmed, heavily blurred copy of the current image filling the slot, so
+    /// the letterbox reads as part of the artwork instead of flat black.
+    fn ambient(
+        &mut self,
+        post_id: u64,
+        image: &Arc<RenderImage>,
+        window: &mut Window,
+    ) -> Option<AnyElement> {
+        if !self.ambients.contains_key(&post_id) {
+            let blurred = WaterfallGrid::blurred_backdrop(image)?;
+            if let Some(previous) = self.ambients.insert(post_id, blurred) {
+                let _ = window.drop_image(previous);
+            }
+        }
+        let blurred = self.ambients.get(&post_id).cloned()?;
+        Some(
+            canvas(
+                |bounds, _window, _cx| bounds,
+                move |bounds, _state, window, _cx| {
+                    let _ = window.paint_image(
+                        bounds,
+                        bounds,
+                        Corners::default(),
+                        blurred.clone(),
+                        0,
+                        false,
+                    );
+                },
+            )
+            .absolute()
+            .inset_0()
+            .opacity(0.5)
+            .into_any_element(),
+        )
     }
 
     fn loading_view(&self, post: &Post, is_current: bool) -> AnyElement {
@@ -269,6 +325,9 @@ impl DetailView {
         }
         if let Some(image) = self.images.remove(&id) {
             let _ = window.drop_image(image);
+        }
+        if let Some(blur) = self.ambients.remove(&id) {
+            let _ = window.drop_image(blur);
         }
         if self.video.post == Some(id) {
             self.stop_video(window);

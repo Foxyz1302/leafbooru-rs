@@ -5,7 +5,19 @@ use gpui::*;
 use super::{DetailEvent, DetailView};
 
 impl DetailView {
-    pub(super) fn page_by(&mut self, delta: i32, window: &mut Window, cx: &mut Context<Self>) {
+    /// Position shown in the app bar: `(current + 1, count)`.
+    pub(crate) fn nav_state(&self) -> (usize, usize) {
+        let count = self.model.post_count();
+        let current = self.pager.current().min(count.saturating_sub(1));
+        (current + 1, count)
+    }
+
+    /// Toggle the facts sheet (the app bar and the bottom pill share it).
+    pub(crate) fn toggle_facts(&mut self, cx: &mut Context<Self>) {
+        self.sheet_open = !self.sheet_open;
+        cx.notify();
+    }
+    pub(crate) fn page_by(&mut self, delta: i32, window: &mut Window, cx: &mut Context<Self>) {
         let count = self.model.post_count();
         if count == 0 {
             return;
@@ -24,7 +36,7 @@ impl DetailView {
     }
 
     /// Back order: zoom → reset; sheet → close; otherwise close the viewer.
-    pub(super) fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.zoom.is_zoomed() {
             self.zoom.reset();
             self.zoom_animating = false;

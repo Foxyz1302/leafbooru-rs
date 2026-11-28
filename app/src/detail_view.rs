@@ -73,6 +73,9 @@ pub struct DetailView {
     // Media cache. At most four entries exist at once; eviction drops the GPU
     // image and the asset-loader entry.
     images: HashMap<u64, Arc<RenderImage>>,
+    /// Blurred copies of the full image, used to fill the letterbox instead of
+    /// flat black (one per cached post at most).
+    ambients: HashMap<u64, Arc<RenderImage>>,
     sources: HashMap<u64, Resource>,
     paths: HashMap<u64, PathBuf>,
     errors: HashMap<u64, String>,
@@ -134,6 +137,7 @@ impl DetailView {
             last_tap: None,
             drag: None,
             images: HashMap::new(),
+            ambients: HashMap::new(),
             sources: HashMap::new(),
             paths: HashMap::new(),
             errors: HashMap::new(),
@@ -303,7 +307,7 @@ impl Render for DetailView {
         let mut slot_elements: Vec<AnyElement> = Vec::with_capacity(options.len());
         for (index, left, post) in &options {
             let Some(post) = post else { continue };
-            let content = self.slot_content(post, *index == current, cx);
+            let content = self.slot_content(post, *index == current, window, cx);
             slot_elements.push(
                 div()
                     .absolute()
@@ -380,7 +384,7 @@ impl Render for DetailView {
         let mut root = div()
             .relative()
             .size_full()
-            .bg(rgb(0x000000))
+            .bg(rgb(0x07070a))
             .text_color(rgb(0xf4f4f8))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {

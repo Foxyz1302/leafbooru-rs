@@ -463,6 +463,59 @@ impl WaterfallGrid {
         sampled
     }
 
+    /// A small, heavily blurred copy of a decoded image, for use as an ambient
+    /// backdrop behind letterboxed media. Cheap: ~48 px on its long side, built
+    /// once per image, never per frame.
+    pub fn blurred_backdrop(image: &Arc<RenderImage>) -> Option<Arc<RenderImage>> {
+        let size = image.size(0);
+        let (w, h) = (size.width.0 as u32, size.height.0 as u32);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let bytes = image.as_bytes(0)?;
+        if bytes.len() < (w as usize * h as usize * 4) {
+            return None;
+        }
+        let long = 48u32;
+        let (ow, oh) = if w >= h {
+            (long, ((h * long) / w).max(1))
+        } else {
+            (((w * long) / h).max(1), long)
+        };
+        let mut out = vec![0u8; (ow * oh * 4) as usize];
+        for oy in 0..oh {
+            let sy0 = oy * h / oh;
+            let sy1 = (((oy + 1) * h) / oh).max(sy0 + 1).min(h);
+            for ox in 0..ow {
+                let sx0 = ox * w / ow;
+                let sx1 = (((ox + 1) * w) / ow).max(sx0 + 1).min(w);
+                let (mut r, mut g, mut b, mut a, mut n) = (0u32, 0u32, 0u32, 0u32, 0u32);
+                for sy in sy0..sy1 {
+                    for sx in sx0..sx1 {
+                        let i = ((sy * w + sx) * 4) as usize;
+                        r += bytes[i] as u32;
+                        g += bytes[i + 1] as u32;
+                        b += bytes[i + 2] as u32;
+                        a += bytes[i + 3] as u32;
+                        n += 1;
+                    }
+                }
+                let n = n.max(1);
+                let i = ((oy * ow + ox) * 4) as usize;
+                out[i] = (r / n) as u8;
+                out[i + 1] = (g / n) as u8;
+                out[i + 2] = (b / n) as u8;
+                out[i + 3] = (a / n) as u8;
+            }
+        }
+        overlay::box_blur_rgba(&mut out, ow, oh, 4);
+        overlay::box_blur_rgba(&mut out, ow, oh, 4);
+        let buffer = image::RgbaImage::from_raw(ow, oh, out)?;
+        Some(Arc::new(RenderImage::new(smallvec::SmallVec::from_vec(
+            vec![image::Frame::new(buffer)],
+        ))))
+    }
+
     /// Blank space above the first tile, inside the scroll content. Use it for
     /// floating chrome that would otherwise cover the first row at rest.
     pub fn set_top_inset(&mut self, inset: f32, cx: &mut Context<Self>) {
