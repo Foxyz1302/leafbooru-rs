@@ -1,7 +1,10 @@
 //! Video playback for the leaf GPUI stack.
 //!
-//! libmpv decodes and renders in software; this crate bridges the frames into
-//! a GPUI [`DynamicTexture`] that the application paints in its scene.
+//! libmpv renders in software; this crate bridges the frames into a GPUI
+//! [`DynamicTexture`] that the application paints in its scene. On Android
+//! the decode step itself is hardware-accelerated (`hwdec=mediacodec-copy`,
+//! which copies frames back to system RAM so the software render context can
+//! still consume them) with a one-shot software fallback.
 //!
 //! ```no_run
 //! use leaf_media::{VideoPlayer, VideoSource};

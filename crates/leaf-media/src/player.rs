@@ -14,6 +14,22 @@
 //! produced unless mpv reports render work (or the render size changed while
 //! a frame is already on screen).
 //!
+//! ## Hardware decoding
+//!
+//! `render_sw` can only read frames from system RAM, so the decoder must
+//! copy them back. On Android the player therefore requests
+//! `hwdec=mediacodec-copy` (mpv manual: "copies video back to system RAM
+//! (Android only)"): MediaCodec does the decode, mpv copies NV12/YUV into
+//! normal frames, and the software render context converts them to RGB.
+//! Desktop keeps `hwdec=no` — the same software path is the only one
+//! shipped there, and there is no copy-back decoder worth the swap.
+//!
+//! The request is not trusted blindly: if the engine cannot even be built
+//! with it, or mpv reports a playback failure while it is active, the
+//! player switches to software decoding (a live `hwdec` property change,
+//! like mpv's own Ctrl+h binding) and replays the source once. The active
+//! value is visible in [`VideoStats::hwdec`] (`hwdec-current`).
+//!
 //! ## Desktop zero-copy
 //!
 //! mpv-engine's exported-frame backend (DMA-BUF on Linux) would avoid the
@@ -41,6 +57,22 @@ mod stats;
 
 pub use stats::VideoStats;
 
+/// Decoder requested at engine creation.
+///
+/// `mediacodec-copy` is mpv's Android copy-back hardware decoder: MediaCodec
+/// decodes, and mpv copies each frame back to system RAM, which is the only
+/// shape the `render_sw` seam can consume. It is safe to force: ffmpeg's
+/// mediacodec wrapper defaults to the NDK API (`ndk_codec = -1`), which needs
+/// no JavaVM registration from the host.
+///
+/// Desktop stays on software decoding: the shipped path there is the same
+/// software upload, and a copy-back hardware decoder would only change the
+/// decode step.
+#[cfg(target_os = "android")]
+const REQUESTED_HWDEC: &str = "mediacodec-copy";
+#[cfg(not(target_os = "android"))]
+const REQUESTED_HWDEC: &str = "no";
+
 /// What mpv should play.
 ///
 /// Stream URLs are passed to mpv untouched and are never echoed into
@@ -65,6 +97,86 @@ impl VideoSource {
     }
 }
 
+/// Create an mpv engine, attach the software render context and start
+/// `source`. `hwdec` is the decoder mode requested at initialization.
+///
+/// The render context must exist before the load: loading first would make
+/// mpv fail video-output init and drop the video track.
+fn build_engine(
+    source: &VideoSource,
+    muted: bool,
+    volume: u8,
+    looping: bool,
+    hwdec: &str,
+    wake: &Arc<AtomicBool>,
+) -> Result<Engine> {
+    // Properties apply in call order, so the explicit `hwdec` overrides
+    // `Engine::video`'s `auto-safe` default.
+    let engine = Engine::video()
+        .property("hwdec", hwdec)
+        .property("vo", "libmpv")
+        .property("keep-open", "always")
+        .property("loop-file", if looping { "inf" } else { "no" })
+        // Network streams: a real cache makes start-up, stalls and the
+        // loop seek cheap (loop-file is implemented as a seek; without a
+        // seekable cache mpv refetches the stream at every loop point).
+        .property("cache", "yes")
+        // `render_sw` blocks until the frame's target display time unless this
+        // is 0 (docs/21-MPV-ANDROID-EXPERIMENT.md §4.1 step 6): with the UI
+        // timer driving frames, that blocking would stall the render thread.
+        .property("video-timing-offset", "0")
+        .property("cache-secs", "10")
+        .property("demuxer-max-bytes", "150MiB")
+        .property("cache-pause", "yes")
+        .property("cache-pause-wait", "2")
+        // Enter buffering before the first frame instead of starting on
+        // an empty cache and immediately underrunning.
+        .property("cache-pause-initial", "yes")
+        .build()
+        .context("mpv init failed")?;
+
+    let render_wake = Arc::clone(wake);
+    engine
+        .attach_sw_render(move || {
+            render_wake.store(true, Ordering::Release);
+        })
+        .context("mpv software render attach failed")?;
+
+    if let VideoSource::Stream { headers, .. } = source {
+        // Same user agent and host headers the HTTP media fetch sends
+        // (Gelbooru's CDN 302s to HTML without a same-site Referer; mpv
+        // would then retry/fail slowly).
+        let _ = engine.set_property("user-agent", "Leafbooru/0.1");
+        let fields = headers
+            .iter()
+            .filter(|(name, value)| !name.contains(',') && !value.contains(','))
+            .map(|(name, value)| format!("{name}: {value}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        if !fields.is_empty() {
+            let _ = engine.set_property("http-header-fields", fields);
+        }
+    }
+    let _ = engine.set_muted(muted);
+    let _ = engine.set_volume(f64::from(volume.min(100)));
+
+    load_source(&engine, source)?;
+    Ok(engine)
+}
+
+/// Issue the `loadfile` for `source`, mapping a stream failure to copy that
+/// never carries the (possibly signed) URL.
+fn load_source(engine: &Engine, source: &VideoSource) -> Result<()> {
+    match source {
+        VideoSource::Path(path) => engine
+            .load(&path.to_string_lossy())
+            .with_context(|| format!("mpv load failed: {}", path.display())),
+        VideoSource::Stream { url, .. } => engine
+            .load(url)
+            .map_err(|_| anyhow!("video stream unavailable")),
+    }
+}
+
 /// One live mpv session plus the dynamic texture showing its frames.
 ///
 /// Construct on the UI thread, poll from the application's timer, paint from
@@ -72,6 +184,8 @@ impl VideoSource {
 /// just drop it) when the video leaves the screen.
 pub struct VideoPlayer {
     engine: Engine,
+    /// The source, kept so the hardware-decoding fallback can replay it.
+    source: VideoSource,
     /// Render-update callback signal. The callback runs on mpv's render
     /// thread, so it may only touch this flag; [`poll`](Self::poll) drains
     /// real work on the UI thread.
@@ -88,6 +202,12 @@ pub struct VideoPlayer {
     error: Option<String>,
     looping: bool,
     is_stream: bool,
+    /// The engine was created asking for hardware decoding
+    /// ([`REQUESTED_HWDEC`]).
+    hwdec_requested: bool,
+    /// The one-shot software-decoding retry already ran; later failures are
+    /// reported to the caller instead of retried forever.
+    hwdec_fallback_done: bool,
     /// mpv reported render work that has not been pulled yet.
     frame_pending: bool,
     /// Consecutive failed uploads; the platform can refuse an update while
@@ -101,69 +221,34 @@ impl VideoPlayer {
     ///
     /// The software render context is attached *before* the load: loading
     /// first would make mpv fail video-output init and drop the video track.
+    ///
+    /// If the engine cannot be created with the requested hardware decoder,
+    /// it is created again with `hwdec=no`, so a platform where
+    /// `mediacodec-copy` is unavailable still plays.
     pub fn new(source: VideoSource, muted: bool, volume: u8, looping: bool) -> Result<Self> {
         let is_stream = source.is_stream();
-
-        // `hwdec=no` must match the software render path: a hardware decoder
-        // would produce frames the `render_sw` seam cannot read. Properties
-        // apply in call order, so this overrides `Engine::video`'s
-        // `auto-safe` default.
-        let engine = Engine::video()
-            .property("hwdec", "no")
-            .property("vo", "libmpv")
-            .property("keep-open", "always")
-            .property("loop-file", if looping { "inf" } else { "no" })
-            // Network streams: a real cache makes start-up, stalls and the
-            // loop seek cheap (loop-file is implemented as a seek; without a
-            // seekable cache mpv refetches the stream at every loop point).
-            .property("cache", "yes")
-            .property("cache-secs", "10")
-            .property("demuxer-max-bytes", "150MiB")
-            .property("cache-pause", "yes")
-            .property("cache-pause-wait", "2")
-            // Enter buffering before the first frame instead of starting on
-            // an empty cache and immediately underrunning.
-            .property("cache-pause-initial", "yes")
-            .build()
-            .context("mpv init failed")?;
-
         let wake = Arc::new(AtomicBool::new(false));
-        let render_wake = Arc::clone(&wake);
-        engine
-            .attach_sw_render(move || {
-                render_wake.store(true, Ordering::Release);
-            })
-            .context("mpv software render attach failed")?;
+        let mut hwdec_requested = REQUESTED_HWDEC != "no";
 
-        if let VideoSource::Stream { headers, .. } = &source {
-            // Same user agent and host headers the HTTP media fetch sends
-            // (Gelbooru's CDN 302s to HTML without a same-site Referer; mpv
-            // would then retry/fail slowly).
-            let _ = engine.set_property("user-agent", "Leafbooru/0.1");
-            let fields = headers
-                .iter()
-                .filter(|(name, value)| !name.contains(',') && !value.contains(','))
-                .map(|(name, value)| format!("{name}: {value}"))
-                .collect::<Vec<_>>()
-                .join(",");
-            if !fields.is_empty() {
-                let _ = engine.set_property("http-header-fields", fields);
+        let engine = match build_engine(&source, muted, volume, looping, REQUESTED_HWDEC, &wake) {
+            Ok(engine) => engine,
+            Err(err) if hwdec_requested => {
+                // The option value itself can be rejected by an mpv built
+                // without that hwdec (the `hwdec` choice list is compiled
+                // in). Retry soft rather than losing video entirely.
+                log::warn!(
+                    "mpv failed with hwdec={REQUESTED_HWDEC}, retrying software decoding: {err:#}"
+                );
+                hwdec_requested = false;
+                build_engine(&source, muted, volume, looping, "no", &wake)
+                    .context("mpv init failed")?
             }
-        }
-        let _ = engine.set_muted(muted);
-        let _ = engine.set_volume(f64::from(volume.min(100)));
-
-        match &source {
-            VideoSource::Path(path) => engine
-                .load(&path.to_string_lossy())
-                .with_context(|| format!("mpv load failed: {}", path.display()))?,
-            VideoSource::Stream { url, .. } => engine
-                .load(url)
-                .map_err(|_| anyhow!("video stream unavailable"))?,
-        }
+            Err(err) => return Err(err),
+        };
 
         Ok(Self {
             engine,
+            source,
             wake,
             texture: None,
             target: size(DevicePixels(0), DevicePixels(0)),
@@ -173,6 +258,8 @@ impl VideoPlayer {
             error: None,
             looping,
             is_stream,
+            hwdec_requested,
+            hwdec_fallback_done: false,
             frame_pending: false,
             upload_failures: 0,
             shut_down: false,
@@ -189,17 +276,27 @@ impl VideoPlayer {
         // The callback only signals; the queue is drained on the UI thread.
         self.wake.swap(false, Ordering::Acquire);
 
+        // Held until the drain below: a hardware-decoder failure is only
+        // acted on once every queued event has been processed.
+        let mut hardware_failure: Option<String> = None;
+
         for event in self.engine.pump_events() {
             match event {
                 PlaybackEvent::Failed { message, .. } => {
-                    // mpv's diagnostic can quote the stream URL; never let it
-                    // reach the UI for a stream.
-                    self.error = Some(if self.is_stream {
-                        "video stream unavailable".to_owned()
+                    if self.hwdec_requested && !self.hwdec_fallback_done {
+                        // Do not surface the error yet: retry with the
+                        // software decoder first (see below).
+                        hardware_failure = Some(message);
                     } else {
-                        message
-                    });
-                    self.frame_pending = false;
+                        // mpv's diagnostic can quote the stream URL; never
+                        // let it reach the UI for a stream.
+                        self.error = Some(if self.is_stream {
+                            "video stream unavailable".to_owned()
+                        } else {
+                            message
+                        });
+                        self.frame_pending = false;
+                    }
                 }
                 PlaybackEvent::Ended { .. } => {
                     // `loop-file=inf` makes mpv loop natively; a stray Ended
@@ -223,6 +320,28 @@ impl VideoPlayer {
                 PlaybackEvent::PropertyChanged { .. } | PlaybackEvent::Shutdown => {}
                 _ => {}
             }
+        }
+
+        if let Some(message) = hardware_failure {
+            self.hwdec_fallback_done = true;
+            // The diagnostic is developer-facing only; for a stream it can
+            // quote the signed URL, so do not log it there.
+            if self.is_stream {
+                log::warn!("hardware decoding failed, retrying with software decoding");
+            } else {
+                log::warn!(
+                    "hardware decoding failed, retrying with software decoding: {message}"
+                );
+            }
+            if !self.switch_to_software_decoding() {
+                self.error = Some(if self.is_stream {
+                    "video stream unavailable".to_owned()
+                } else {
+                    message
+                });
+                self.frame_pending = false;
+            }
+            return false;
         }
 
         if self.error.is_some() {
@@ -423,8 +542,10 @@ impl VideoPlayer {
 
     /// Take the last playback/rendering error, if any.
     ///
-    /// Errors are armed once and never retried automatically. Stream URLs are
-    /// never included.
+    /// The first failure on a hardware-decoding session is not reported: the
+    /// player retries once with software decoding instead (see
+    /// [`switch_to_software_decoding`](Self::switch_to_software_decoding)).
+    /// Stream URLs are never included.
     pub fn take_error(&mut self) -> Option<String> {
         self.error.take()
     }
@@ -438,6 +559,36 @@ impl VideoPlayer {
         }
         self.engine.detach_render();
         let _ = self.engine.stop();
+    }
+
+    /// Recover from a hardware-decoder failure by switching to software
+    /// decoding and replaying the source.
+    ///
+    /// `hwdec` is a live mpv property (mpv's own Ctrl+h binding cycles it),
+    /// so the render context and dynamic texture survive — only the video
+    /// decoder is rebuilt. A failure normally ends the file and
+    /// `keep-open=always` holds the last frame, so the source is reloaded;
+    /// when playback had progressed, the reload resumes at the last
+    /// position instead of restarting from zero.
+    ///
+    /// Returns `false` when the property change or the reload was rejected;
+    /// the caller then reports the original failure.
+    fn switch_to_software_decoding(&mut self) -> bool {
+        if self.engine.set_property("hwdec", "no").is_err() {
+            return false;
+        }
+        let resume = self.position();
+        if load_source(&self.engine, &self.source).is_err() {
+            return false;
+        }
+        if resume > 0.5 {
+            let _ = self.engine.seek_absolute(resume);
+        }
+        self.error = None;
+        // Do not force a render here: mpv reports the next real frame
+        // through `render_update`, whereas an immediate `render_sw` would
+        // upload the previous (or an undrawn, zeroed) buffer.
+        true
     }
 
     /// Resolve the decoded video size once mpv knows it. A later change of

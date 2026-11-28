@@ -28,7 +28,9 @@ pub struct VideoStats {
     pub codec: Option<String>,
     /// Decoded pixel format (`video-format`), e.g. `"yuv420p"`.
     pub pixel_format: Option<String>,
-    /// Active decoder (`hwdec-current`): `"no"` means software.
+    /// Active decoder (`hwdec-current`): `"no"` means software. Android's
+    /// copy-back decoder reports `"mediacodec-copy"`; the requested mode is
+    /// visible in mpv's `hwdec` property if a fallback needs diagnosing.
     pub hwdec: Option<String>,
     /// Video bitrate in bits/second (`video-bitrate`).
     pub bitrate: Option<f64>,
@@ -164,6 +166,12 @@ mod tests {
         assert!(!stats.is_hardware_decoding());
 
         stats.hwdec = Some("vaapi".to_owned());
+        assert!(stats.is_hardware_decoding());
+
+        // Android copy-back hardware decoding still counts as hardware.
+        stats.hwdec = Some("mediacodec-copy".to_owned());
+        assert!(stats.is_hardware_decoding());
+        stats.hwdec = Some("mediacodec".to_owned());
         assert!(stats.is_hardware_decoding());
     }
 
