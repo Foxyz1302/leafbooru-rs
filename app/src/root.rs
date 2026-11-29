@@ -463,6 +463,13 @@ impl Render for AppRoot {
                     .child(format!("video {fps}{resolution}"))
                     .child(codec_line)
                     .child(decoder_line);
+                // Where the frame time goes: the worker does decode + swscale,
+                // the UI thread only uploads. A spike means one of them is the
+                // wall, and which one decides between a software and a zero-copy
+                // path.
+                if let (Some(render), Some(upload)) = (stats.render_ms, stats.upload_ms) {
+                    block = block.child(format!("frame {render:.1} ms · upload {upload:.1} ms"));
+                }
                 if let Some(line) = cache_line {
                     block = block.child(line);
                 }

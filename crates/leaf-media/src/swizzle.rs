@@ -14,6 +14,12 @@ pub const MAX_RENDER_HEIGHT: u32 = 1080;
 /// texture backend expects. Alpha is left untouched (mpv-engine already
 /// forces it opaque).
 ///
+/// Runs on the player's render worker, never on the UI thread. mpv itself
+/// could emit BGRA (`bgr0`) and make this unnecessary, but the vendored
+/// mpv-engine hardcodes `SwPixelFormat::Rgb0` in `Engine::render_sw` and
+/// rsmpv's format parameter is not reachable from its public API — see
+/// `TODO(vendor-sw-format)` in `player/worker.rs`.
+///
 /// A trailing partial pixel, which a valid frame never has, is ignored.
 pub fn rgba_to_bgra(buf: &mut [u8]) {
     for pixel in buf.chunks_exact_mut(4) {

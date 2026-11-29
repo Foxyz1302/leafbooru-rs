@@ -1,10 +1,11 @@
 //! Cheap playback/decoder snapshot for diagnostics overlays.
 //!
-//! [`VideoPlayer::stats`] reads a handful of scalar mpv properties so a perf
-//! HUD can show what the decoder is really doing (frame rate, resolution,
-//! codec, hardware vs software decoding, dropped frames, cache). Every read is
-//! best-effort and non-blocking; call it a few times per second, never in a
-//! per-frame paint path.
+//! [`VideoPlayer::stats`] reads a handful of scalar mpv properties plus the
+//! player's own last-frame timings, so a perf HUD can show what the decoder
+//! is really doing (frame rate, resolution, codec, hardware vs software
+//! decoding, dropped frames, cache) and where each frame's time goes
+//! (render worker vs UI upload). Every read is best-effort and non-blocking;
+//! call it a few times per second, never in a per-frame paint path.
 
 use super::VideoPlayer;
 
@@ -46,6 +47,16 @@ pub struct VideoStats {
     pub cache_percent: Option<u32>,
     /// mpv is stalling to buffer (`paused-for-cache`, or no frame yet).
     pub buffering: bool,
+    /// Wall time the render worker spent on the last finished frame, in
+    /// milliseconds — mpv's decode, YUV→RGB scaling and the BGRA conversion
+    /// all run off the UI thread, so this is the producer side of the cost.
+    /// `None` until a frame has been rendered.
+    pub render_ms: Option<f64>,
+    /// Wall time the UI thread spent uploading the last frame into the
+    /// dynamic texture, in milliseconds — the consumer side. Compare with
+    /// [`render_ms`](Self::render_ms) to see which side bounds the frame
+    /// rate.
+    pub upload_ms: Option<f64>,
 }
 
 impl VideoStats {
@@ -100,6 +111,9 @@ impl VideoPlayer {
         let cache_ahead_secs = get_f("demuxer-cache-time")
             .map(|cache_end| (cache_end - position).max(0.0));
 
+        let render_micros = self.shared.render_micros();
+        let upload_micros = self.upload_micros;
+
         VideoStats {
             container_fps: get_f("container-fps").filter(|fps| fps.is_finite() && *fps > 0.0),
             display_fps: get_f("estimated-vf-fps").filter(|fps| fps.is_finite() && *fps > 0.0),
@@ -118,6 +132,8 @@ impl VideoPlayer {
                 .filter(|percent| *percent > 0)
                 .map(|percent| percent.min(100) as u32),
             buffering: get_b("paused-for-cache").unwrap_or(false) || !self.has_frame(),
+            render_ms: (render_micros > 0).then(|| render_micros as f64 / 1000.0),
+            upload_ms: (upload_micros > 0).then(|| upload_micros as f64 / 1000.0),
         }
     }
 }

@@ -28,6 +28,17 @@ use std::sync::Arc;
 use rsmpv::Mpv;
 use rsmpv::render::{OpenGlFbo, OwnedRenderContext, SwPixelFormat};
 
+/// Byte order requested from mpv's software renderer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RenderPixelFormat {
+    /// `rgb0`: bytes R,G,B,x (mpv's historical default here).
+    #[default]
+    Rgba,
+    /// `bgr0`: bytes B,G,R,x — GPUI's `DynamicTexture` order, so a BGRA consumer
+    /// needs no swizzle pass.
+    Bgra,
+}
+
 use crate::error::Result;
 
 /// Resolves GL symbols for mpv. Called during context creation (and
@@ -233,9 +244,18 @@ impl SwRender {
         Ok(Self(ctx))
     }
 
-    /// Render the current frame as RGBA8 into `buf`, resizing it to
-    /// `w * h * 4`.
-    pub(crate) fn render(&mut self, w: i32, h: i32, buf: &mut Vec<u8>) -> Result<()> {
+    /// Render the current frame into `buf`, resizing it to `w * h * 4`.
+    ///
+    /// `format` picks mpv's software pixel format: `Rgb0` is RGBA byte order,
+    /// `Bgr0` is BGRA (what GPUI's `DynamicTexture` wants, so the BGRA consumer
+    /// can skip its own swizzle pass).
+    pub(crate) fn render(
+        &mut self,
+        w: i32,
+        h: i32,
+        format: SwPixelFormat,
+        buf: &mut Vec<u8>,
+    ) -> Result<()> {
         // Nothing to draw for empty or negative dimensions — rsmpv would
         // reject them as InvalidParameter, but a no-op mirrors this
         // crate's render-before-attach philosophy. The overflow check
@@ -250,10 +270,9 @@ impl SwRender {
             return Ok(());
         }
         buf.resize(len, 0);
-        self.0
-            .render_software(w, h, SwPixelFormat::Rgb0, uw * 4, buf)?;
-        // "rgb0" leaves the fourth byte of each pixel undefined; a
-        // consumer treating the buffer as RGBA reads it as alpha and
+        self.0.render_software(w, h, format, uw * 4, buf)?;
+        // "rgb0"/"bgr0" leave the fourth byte of each pixel undefined; a
+        // consumer treating the buffer as RGBA/BGRA reads it as alpha and
         // gets garbage transparency. Force opaque here — the quirk
         // belongs to the seam, not to every consumer.
         for px in buf.chunks_exact_mut(4) {

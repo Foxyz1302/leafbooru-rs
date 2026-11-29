@@ -94,4 +94,4 @@ pub use error::{Error, Result};
 pub use export::{ExportOptions, ExportedFrame};
 #[cfg(wgpu_backend)]
 pub use export::{REQUIRED_WGPU_FEATURES, WGPU_BACKEND};
-pub use render::{GlRenderOptions, ProcAddressFn, RenderKind};
+pub use render::{GlRenderOptions, ProcAddressFn, RenderKind, RenderPixelFormat};

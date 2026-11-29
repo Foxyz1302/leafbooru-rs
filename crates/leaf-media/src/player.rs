@@ -3,32 +3,38 @@
 //!
 //! Frames take this path:
 //!
-//! 1. mpv's software render context signals a frame (callback sets an
-//!    `AtomicBool`, polled by the application's timer).
-//! 2. The app calls [`VideoPlayer::poll`], which drains mpv events, asks for
-//!    at most one frame, converts mpv's tightly packed RGBA8 to BGRA8 and
-//!    uploads it into a dynamic texture.
-//! 3. The app calls [`VideoPlayer::paint`] from its paint phase.
+//! 1. mpv's render-update callback wakes a dedicated render worker (see
+//!    [`worker`]); the worker owns mpv's render context and is the only thread
+//!    that ever calls `render_sw`.
+//! 2. The worker renders the newest frame, converts it to the BGRA8 GPUI
+//!    expects and publishes it into a one-slot mailbox, reusing a
+//!    two-buffer pool (mpv fills one while the UI uploads the other).
+//! 3. The app calls [`VideoPlayer::poll`] from its timer: it drains mpv
+//!    events, takes at most one finished frame and uploads it into the
+//!    dynamic texture. Decode, scaling and pixel conversion never run on the
+//!    UI thread; only the upload does.
+//! 4. The app calls [`VideoPlayer::paint`] from its paint phase.
 //!
-//! Nothing here blocks longer than one `render_sw` call, and no frame is
-//! produced unless mpv reports render work (or the render size changed while
-//! a frame is already on screen).
+//! No frame is produced unless mpv reports render work (or the render size
+//! changed / a paused seek needs a redraw), and the UI drops intermediate
+//! frames instead of queueing them. The per-frame render/upload split is
+//! exposed through [`VideoStats`].
 //!
 //! ## Hardware decoding
 //!
-//! `render_sw` can only read frames from system RAM, so the decoder must
-//! copy them back. On Android the player therefore requests
-//! `hwdec=mediacodec-copy` (mpv manual: "copies video back to system RAM
-//! (Android only)"): MediaCodec does the decode, mpv copies NV12/YUV into
-//! normal frames, and the software render context converts them to RGB.
-//! Desktop keeps `hwdec=no` — the same software path is the only one
-//! shipped there, and there is no copy-back decoder worth the swap.
+//! `render_sw` can only read frames from system RAM, so a hardware decoder
+//! must copy them back. On Android `hwdec=mediacodec-copy` (mpv manual:
+//! "copies video back to system RAM (Android only)") would let MediaCodec
+//! decode and mpv copy NV12/YUV into normal frames for the software render
+//! context to convert. That mode is measurably *worse* than software decoding
+//! on the reference phone, so [`REQUESTED_HWDEC`] is `no` until a zero-copy
+//! Surface route exists; the constant exists so it can be A/B'd.
 //!
-//! The request is not trusted blindly: if the engine cannot even be built
-//! with it, or mpv reports a playback failure while it is active, the
-//! player switches to software decoding (a live `hwdec` property change,
-//! like mpv's own Ctrl+h binding) and replays the source once. The active
-//! value is visible in [`VideoStats::hwdec`] (`hwdec-current`).
+//! The fallback machinery is kept: if the engine cannot even be built with
+//! the requested decoder, or mpv reports a playback failure while it is
+//! active, the player switches to software decoding (a live `hwdec` property
+//! change, like mpv's own Ctrl+h binding) and replays the source once. The
+//! active value is visible in [`VideoStats::hwdec`] (`hwdec-current`).
 //!
 //! ## Desktop zero-copy
 //!
@@ -43,19 +49,23 @@
 //! path as the fallback (and the only Android path).
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::Instant;
 
 use anyhow::{anyhow, Context as _, Result};
 use gpui::{point, size, Bounds, DevicePixels, DynamicTexture, Pixels, Size, Window};
 use mpv_engine::{Engine, PlaybackEvent};
 
-use crate::swizzle::{contain_bounds, fit_render_size, rgba_to_bgra};
+use crate::swizzle::{contain_bounds, fit_render_size};
 
 mod buffer;
 mod stats;
+mod worker;
 
 pub use stats::VideoStats;
+
+use worker::{Frame, FrameShared};
 
 /// Decoder requested at engine creation.
 ///
@@ -102,7 +112,7 @@ fn build_engine(
     volume: u8,
     looping: bool,
     hwdec: &str,
-    wake: &Arc<AtomicBool>,
+    shared: &Arc<FrameShared>,
 ) -> Result<Engine> {
     // Properties apply in call order, so the explicit `hwdec` overrides
     // `Engine::video`'s `auto-safe` default.
@@ -129,10 +139,12 @@ fn build_engine(
         .build()
         .context("mpv init failed")?;
 
-    let render_wake = Arc::clone(wake);
+    let render_wake = Arc::clone(shared);
     engine
         .attach_sw_render(move || {
-            render_wake.store(true, Ordering::Release);
+            // mpv render thread (and once synchronously here): the callback
+            // may only signal, never call libmpv or the UI.
+            render_wake.notify_update();
         })
         .context("mpv software render attach failed")?;
 
@@ -173,17 +185,21 @@ fn load_source(engine: &Engine, source: &VideoSource) -> Result<()> {
 
 /// One live mpv session plus the dynamic texture showing its frames.
 ///
-/// Construct on the UI thread, poll from the application's timer, paint from
-/// the paint phase, and call [`shutdown`](Self::shutdown) with the window (or
-/// just drop it) when the video leaves the screen.
+/// Construct on the UI thread; [`poll`](Self::poll) from the application's
+/// timer (it only drains events and uploads), paint from the paint phase, and
+/// call [`shutdown`](Self::shutdown) with the window (or just drop it) when
+/// the video leaves the screen. Renders happen on the player's own worker
+/// thread, so `poll` never decodes or converts pixels.
 pub struct VideoPlayer {
-    engine: Engine,
+    /// Shared with the render worker, which is the only thread that calls
+    /// `render_sw`.
+    engine: Arc<Engine>,
+    /// Worker mailbox and wake state.
+    shared: Arc<FrameShared>,
+    /// The render worker, joined on shutdown.
+    worker: Option<JoinHandle<()>>,
     /// The source, kept so the hardware-decoding fallback can replay it.
     source: VideoSource,
-    /// Render-update callback signal. The callback runs on mpv's render
-    /// thread, so it may only touch this flag; [`poll`](Self::poll) drains
-    /// real work on the UI thread.
-    wake: Arc<AtomicBool>,
     texture: Option<DynamicTexture>,
     /// Destination size in device pixels, last seen from layout.
     target: Size<DevicePixels>,
@@ -191,8 +207,6 @@ pub struct VideoPlayer {
     render_size: (u32, u32),
     /// Decoded video dimensions (`dwidth`/`dheight`), once mpv reports them.
     source_size: Option<(u32, u32)>,
-    /// Reused RGBA/ BGRA scratch buffer, resized by `render_sw`.
-    buffer: Vec<u8>,
     error: Option<String>,
     looping: bool,
     is_stream: bool,
@@ -202,11 +216,11 @@ pub struct VideoPlayer {
     /// The one-shot software-decoding retry already ran; later failures are
     /// reported to the caller instead of retried forever.
     hwdec_fallback_done: bool,
-    /// mpv reported render work that has not been pulled yet.
-    frame_pending: bool,
     /// Consecutive failed uploads; the platform can refuse an update while
     /// it still holds staged uploads, so a few retries are normal.
     upload_failures: u32,
+    /// Wall time of the last successful upload, in microseconds.
+    upload_micros: u64,
     shut_down: bool,
 }
 
@@ -221,10 +235,17 @@ impl VideoPlayer {
     /// `mediacodec-copy` is unavailable still plays.
     pub fn new(source: VideoSource, muted: bool, volume: u8, looping: bool) -> Result<Self> {
         let is_stream = source.is_stream();
-        let wake = Arc::new(AtomicBool::new(false));
+        let shared = FrameShared::new();
         let mut hwdec_requested = REQUESTED_HWDEC != "no";
 
-        let engine = match build_engine(&source, muted, volume, looping, REQUESTED_HWDEC, &wake) {
+        let engine = match build_engine(
+            &source,
+            muted,
+            volume,
+            looping,
+            REQUESTED_HWDEC,
+            &shared,
+        ) {
             Ok(engine) => engine,
             Err(err) if hwdec_requested => {
                 // The option value itself can be rejected by an mpv built
@@ -234,42 +255,43 @@ impl VideoPlayer {
                     "mpv failed with hwdec={REQUESTED_HWDEC}, retrying software decoding: {err:#}"
                 );
                 hwdec_requested = false;
-                build_engine(&source, muted, volume, looping, "no", &wake)
+                build_engine(&source, muted, volume, looping, "no", &shared)
                     .context("mpv init failed")?
             }
             Err(err) => return Err(err),
         };
+        let engine = Arc::new(engine);
+        let worker = worker::spawn(Arc::clone(&engine), Arc::clone(&shared))
+            .map_err(|err| anyhow!("video render thread failed: {err}"))?;
 
         Ok(Self {
             engine,
+            shared,
+            worker: Some(worker),
             source,
-            wake,
             texture: None,
             target: size(DevicePixels(0), DevicePixels(0)),
             render_size: (0, 0),
             source_size: None,
-            buffer: Vec::new(),
             error: None,
             looping,
             is_stream,
             hwdec_requested,
             hwdec_fallback_done: false,
-            frame_pending: false,
             upload_failures: 0,
+            upload_micros: 0,
             shut_down: false,
         })
     }
 
-    /// Drain mpv events and, if a frame is pending, render and upload it.
+    /// Drain mpv events and upload at most one finished frame.
     ///
     /// Returns `true` when the visible video changed, so the caller can
-    /// schedule a repaint. Playback errors are not returned here; read them
-    /// with [`take_error`](Self::take_error). Never blocks longer than one
-    /// software render.
+    /// schedule a repaint. Playback and render errors are not returned here;
+    /// read them with [`take_error`](Self::take_error). The expensive work
+    /// (decode, scaling, BGRA conversion) happens on the render worker; this
+    /// call only moves the newest finished frame into the dynamic texture.
     pub fn poll(&mut self, window: &mut Window) -> bool {
-        // The callback only signals; the queue is drained on the UI thread.
-        self.wake.swap(false, Ordering::Acquire);
-
         // Held until the drain below: a hardware-decoder failure is only
         // acted on once every queued event has been processed.
         let mut hardware_failure: Option<String> = None;
@@ -284,12 +306,7 @@ impl VideoPlayer {
                     } else {
                         // mpv's diagnostic can quote the stream URL; never
                         // let it reach the UI for a stream.
-                        self.error = Some(if self.is_stream {
-                            "video stream unavailable".to_owned()
-                        } else {
-                            message
-                        });
-                        self.frame_pending = false;
+                        self.error = Some(self.mask_stream_detail(message));
                     }
                 }
                 PlaybackEvent::Ended { .. } => {
@@ -304,7 +321,7 @@ impl VideoPlayer {
                     // callback; force the current frame through so the
                     // scrubber's target is what is on screen.
                     self.resolve_source_size(window);
-                    self.frame_pending = true;
+                    self.shared.request_force();
                 }
                 PlaybackEvent::Loaded => {
                     self.resolve_source_size(window);
@@ -328,75 +345,64 @@ impl VideoPlayer {
                 );
             }
             if !self.switch_to_software_decoding() {
-                self.error = Some(if self.is_stream {
-                    "video stream unavailable".to_owned()
-                } else {
-                    message
-                });
-                self.frame_pending = false;
+                self.error = Some(self.mask_stream_detail(message));
             }
             return false;
         }
 
+        if let Some(message) = self.shared.take_error() {
+            self.error = Some(self.mask_stream_detail(message));
+        }
+
         if self.error.is_some() {
-            self.frame_pending = false;
             return false;
         }
 
-        if self.engine.render_update() {
-            self.frame_pending = true;
-        }
-        if !self.frame_pending {
-            return false;
-        }
-
-        // `dwidth`/`dheight` may not be available at load time; retry while
-        // a frame is pending so the no-upscale cap takes effect as soon as
-        // mpv reports the decoded size (not on every idle tick).
-        if self.source_size.is_none() {
+        // A frame may be waiting even when the source size is still unknown;
+        // resolve it before judging whether the frame matches the layout.
+        // `dwidth`/`dheight` may not be available at load time, so retry
+        // while a frame is waiting instead of on every idle tick.
+        if self.source_size.is_none() && self.shared.has_ready() {
             self.resolve_source_size(window);
         }
 
-        // Layout may not have run yet. Keep the frame pending so the first
-        // poll after `set_target_size` draws it.
-        if self.render_size.0 < 2 || self.render_size.1 < 2 {
+        // At most one upload per poll: a frame that finished while the UI was
+        // busy is superseded by the newer one in the mailbox, not queued.
+        let Some(frame) = self.shared.take_frame() else {
             return false;
-        }
+        };
+        let Frame {
+            width,
+            height,
+            data,
+        } = frame;
 
-        self.frame_pending = false;
-        let (width, height) = self.render_size;
-        if let Err(err) = self
-            .engine
-            .render_sw(width as i32, height as i32, &mut self.buffer)
-        {
-            self.error = Some(if self.is_stream {
-                "video stream unavailable".to_owned()
-            } else {
-                format!("video render failed: {err}")
-            });
+        // A frame rendered for a size the layout has since left: drop it and
+        // let the forced re-render at the current size arrive. (Paint would
+        // otherwise stretch it.)
+        if (width, height) != self.render_size {
+            self.shared.recycle(data);
             return false;
         }
-
-        let expected = width as usize * height as usize * 4;
-        if self.buffer.len() != expected {
-            return false;
-        }
-        rgba_to_bgra(&mut self.buffer);
 
         let texture_size = size(DevicePixels(width as i32), DevicePixels(height as i32));
         let bytes_per_row = width * 4;
 
         let Some(texture) = self.texture else {
-            return match window.create_dynamic_texture(texture_size, &self.buffer, bytes_per_row) {
+            let started = Instant::now();
+            return match window.create_dynamic_texture(texture_size, &data, bytes_per_row) {
                 Ok(texture) => {
+                    self.upload_micros = elapsed_micros(started);
                     self.texture = Some(texture);
                     self.upload_failures = 0;
+                    self.shared.recycle(data);
                     true
                 }
                 Err(err) => {
                     // No dynamic-texture backend: permanent for this window.
                     // Do not retry every tick.
                     self.error = Some(format!("video texture unavailable: {err}"));
+                    self.shared.recycle(data);
                     false
                 }
             };
@@ -406,25 +412,41 @@ impl VideoPlayer {
             origin: point(DevicePixels(0), DevicePixels(0)),
             size: texture_size,
         };
-        match window.update_dynamic_texture(texture, bounds, &self.buffer, bytes_per_row) {
+        let started = Instant::now();
+        match window.update_dynamic_texture(texture, bounds, &data, bytes_per_row) {
             Ok(()) => {
+                self.upload_micros = elapsed_micros(started);
                 self.upload_failures = 0;
+                self.shared.recycle(data);
                 true
             }
             Err(err) => {
                 // The platform may still hold staged uploads from an
-                // undrawn frame. Keep the texture and retry next poll; give
-                // up after about a second of ticks so a real failure does
-                // not spin forever.
+                // undrawn frame. Keep the frame for the next poll; give up
+                // after about a second of ticks so a real failure does not
+                // spin forever.
                 self.upload_failures = self.upload_failures.saturating_add(1);
                 if self.upload_failures > 120 {
                     self.error = Some(format!("video upload failed: {err}"));
-                    self.frame_pending = false;
+                    self.shared.recycle(data);
                 } else {
-                    self.frame_pending = true;
+                    self.shared.requeue(Frame {
+                        width,
+                        height,
+                        data,
+                    });
                 }
                 false
             }
+        }
+    }
+
+    /// Never let an mpv diagnostic quote a stream's (possibly signed) URL.
+    fn mask_stream_detail(&self, message: String) -> String {
+        if self.is_stream {
+            "video stream unavailable".to_owned()
+        } else {
+            message
         }
     }
 
@@ -559,6 +581,7 @@ impl VideoPlayer {
     /// dynamic texture through its renderer.
     pub fn shutdown(mut self, window: &mut Window) {
         self.shut_down = true;
+        self.stop_worker();
         if let Some(texture) = self.texture.take() {
             window.remove_dynamic_texture(texture);
         }
@@ -621,12 +644,27 @@ impl VideoPlayer {
         }
         if let Some(texture) = self.texture.take() {
             window.remove_dynamic_texture(texture);
-            // A paused player gets no update callback, so ask for a
-            // re-render of the current frame at the new size.
-            self.frame_pending = true;
         }
         self.render_size = next;
+        // The worker re-renders the current frame at the new size, including
+        // while paused (mpv sends no update callback then).
+        self.shared.set_size(next);
     }
+
+    /// Stop and join the render worker. The render context must not be
+    /// detached while the worker is inside `render_sw`, so callers do this
+    /// before [`Engine::detach_render`].
+    fn stop_worker(&mut self) {
+        self.shared.request_stop();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// Elapsed time since `started` in whole microseconds, saturating.
+fn elapsed_micros(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
 impl Drop for VideoPlayer {
@@ -634,11 +672,13 @@ impl Drop for VideoPlayer {
         if self.shut_down {
             return;
         }
-        // Texture removal without a window is supported by the dynamic
-        // texture registry; the render context must be dropped before the
-        // mpv core, which `detach_render` does.
+        // Join the render worker before the render context goes away: the
+        // worker may be inside `render_sw`.
+        self.stop_worker();
         self.engine.detach_render();
         let _ = self.engine.stop();
+        // Texture removal without a window is supported by the dynamic
+        // texture registry.
         if let Some(texture) = self.texture.take() {
             texture.remove();
         }

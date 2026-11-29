@@ -8,7 +8,8 @@ use crate::error::{Error, Result, describe_code};
 #[cfg(export_backend)]
 use crate::export::{ExportOptions, ExportedFrame, ExportedRender};
 use crate::render::{
-    GlRender, GlRenderOptions, ProcAddressFn, RenderBackend, RenderKind, SwRender,
+    GlRender, GlRenderOptions, ProcAddressFn, RenderBackend, RenderKind, RenderPixelFormat,
+    SwRender,
 };
 
 /// Force `LC_NUMERIC=C` exactly once before the first `mpv_create`. mpv
@@ -1144,8 +1145,27 @@ impl Engine {
     /// [`Error::RenderBackendMismatch`] if the OpenGL backend is
     /// attached instead.
     pub fn render_sw(&self, w: i32, h: i32, buf: &mut Vec<u8>) -> Result<()> {
+        self.render_sw_with(w, h, Default::default(), buf)
+    }
+
+    /// Software render in an explicit byte order.
+    ///
+    /// [`RenderPixelFormat::Bgra`] lets a BGRA8 consumer use the frame with no
+    /// swizzle pass; [`RenderPixelFormat::Rgba`] is the historical default.
+    pub fn render_sw_with(
+        &self,
+        w: i32,
+        h: i32,
+        format: RenderPixelFormat,
+        buf: &mut Vec<u8>,
+    ) -> Result<()> {
+        use rsmpv::render::SwPixelFormat;
+        let sw = match format {
+            RenderPixelFormat::Rgba => SwPixelFormat::Rgb0,
+            RenderPixelFormat::Bgra => SwPixelFormat::Bgr0,
+        };
         match self.render.lock().as_mut() {
-            Some(RenderBackend::Sw(r)) => r.render(w, h, buf),
+            Some(RenderBackend::Sw(r)) => r.render(w, h, sw, buf),
             Some(_) => Err(Error::RenderBackendMismatch),
             None => Ok(()),
         }
