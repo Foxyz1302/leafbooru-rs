@@ -454,3 +454,31 @@ target.paint(window, bounds)?;
   `vendor/gpui-mobile/src/android/window.rs`
 - Import crate: `~/.cargo/registry/src/index.crates.io-*/wgpu-external-frame-0.4.0/src/ahardware_buffer/`
 - Bundled mpv: `android/gradle/app/src/main/jniLibs/arm64-v8a/libmpv.so`
+
+## Strategy: one texture seam, OS-specific producers (2026-11-29)
+
+Zero-copy is not one cross-platform path — wgpu has no portable external-texture
+import — so the plan is *one clean GPUI texture interface* with OS-specific
+plumbing underneath, and zero-copy only where the bottleneck is real.
+
+| Platform | Ship-today | True zero-copy |
+| --- | --- | --- |
+| Android | event-driven hardware decode + NV12 upload + WGSL YUV→RGB (1080p60 fine, dies at 4K60) | `hwdec=mediacodec` + `vo=gpu`/`gpu-context=android` → `AImageReader` → `wgpu-external-frame` → GPUI texture |
+| Windows | `hwdec=d3d11va-copy` + NV12 + WGSL | libmpv ANGLE/D3D11 shared handle → DXGI → `wgpu-external-frame` |
+| Linux | `hwdec=vaapi-copy` + NV12 + WGSL | libmpv EGL/VAAPI → DMA-BUF fd → `wgpu-external-frame` |
+
+Order of work:
+
+1. Keep the small `gpui-fast-wgpu` hook — a `wgpu::Texture` from outside must be
+   paintable, and `Rgba8Unorm` must be accepted (GPUI's own textures are
+   `Bgra8Unorm`; an imported AHB arrives `Rgba8Unorm`).
+2. Android zero-copy first (memory bandwidth and battery).
+3. Desktop stays on the CPU/NV12 upload path until a measurement says otherwise;
+   `render_sw` + full-frame upload is the same structural cost there.
+4. If `hwdec_aimagereader` fails the 3-video switch test (mpv-android#966), do
+   **not** fight libmpv 0.36: keep libmpv on desktop and replace only Android's
+   producer with `MediaCodec`/`Media3` feeding the same `AImageReader` →
+   `wgpu-external-frame` seam.
+
+Gate: Stage-1 numbers (fps/drops/`frame ms · upload ms`) decide whether the fork
+earns its maintenance; the spike decides whether libmpv can feed it at all.
