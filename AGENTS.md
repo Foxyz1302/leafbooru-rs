@@ -40,6 +40,16 @@ Engine facts that are easy to get wrong:
   `TODO(gpu-handle)`.
 - `Window::use_asset` asserts paint/prepaint; call it from render only
   (`get_asset` is the safe one from event handlers).
+- GPU access exists after all: `gpui_wgpu::wgpu_context()` returns the renderer's
+  `WgpuContext` (public `device`/`queue`), installed by `WgpuRenderer::new`. The
+  old `TODO(gpu-handle)` note was stale. The bundled arm64 `libmpv.so` is built
+  with `-Dvulkan=disabled -Dlibplacebo=disabled` (only `gl`/`egl-android`
+  contexts and `hwdec_aimagereader`), so the Android zero-copy route is
+  `--hwdec=aimagereader` into an `AImageReader` (`RGBA_8888`,
+  `GPU_SAMPLED_IMAGE`) passed as `--wid`, then `wgpu-external-frame 0.4.0`
+  imports the `AHardwareBuffer` — see `docs/25-VIDEO-ZERO-COPY.md` and the
+  fork scaffold in `vendor/gpui-fast-wgpu` (device-creation hook +
+  `register_dynamic_texture`/`replace_texture`).
 - GPU image eviction must call `Window::drop_image(arc)` before
   `AppState::remove_asset`; `remove_asset` alone only frees the CPU cache.
 
