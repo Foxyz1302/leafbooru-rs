@@ -37,6 +37,11 @@
 mod player;
 mod swizzle;
 
+/// Android zero-copy probe (see the module docs). Compiled only on Android and
+/// inert unless `zerocopy_spike::ENABLED` is true.
+#[cfg(target_os = "android")]
+mod zerocopy_spike;
+
 pub use player::{VideoPlayer, VideoSource, VideoStats};
 
 // The size math is internal, but keeping it exported for tests and future

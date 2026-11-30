@@ -148,10 +148,20 @@ fn build_engine(
         })
         .context("mpv software render attach failed")?;
 
+    apply_stream_headers(&engine, source);
+    let _ = engine.set_muted(muted);
+    let _ = engine.set_volume(f64::from(volume.min(100)));
+
+    load_source(&engine, source)?;
+    Ok(engine)
+}
+
+/// Apply the stream headers both video paths need.
+///
+/// Same user agent and host headers the HTTP media fetch sends (Gelbooru's CDN
+/// 302s to HTML without a same-site Referer; mpv would then retry/fail slowly).
+fn apply_stream_headers(engine: &Engine, source: &VideoSource) {
     if let VideoSource::Stream { headers, .. } = source {
-        // Same user agent and host headers the HTTP media fetch sends
-        // (Gelbooru's CDN 302s to HTML without a same-site Referer; mpv
-        // would then retry/fail slowly).
         let _ = engine.set_property("user-agent", "Leafbooru/0.1");
         let fields = headers
             .iter()
@@ -163,11 +173,6 @@ fn build_engine(
             let _ = engine.set_property("http-header-fields", fields);
         }
     }
-    let _ = engine.set_muted(muted);
-    let _ = engine.set_volume(f64::from(volume.min(100)));
-
-    load_source(&engine, source)?;
-    Ok(engine)
 }
 
 /// Issue the `loadfile` for `source`, mapping a stream failure to copy that
@@ -222,6 +227,15 @@ pub struct VideoPlayer {
     /// Wall time of the last successful upload, in microseconds.
     upload_micros: u64,
     shut_down: bool,
+    /// Android zero-copy probe session (see `zerocopy_spike`). `None` for the
+    /// normal software-render path; set only when the spike is enabled.
+    ///
+    /// Declared **last** on purpose: fields drop in declaration order, so the
+    /// `engine` above is destroyed (releasing mpv's video output and its
+    /// `ANativeWindow` reference) before this session releases the
+    /// `AImageReader` and the Java `Surface` global ref.
+    #[cfg(target_os = "android")]
+    spike: Option<crate::zerocopy_spike::SpikeSession>,
 }
 
 impl VideoPlayer {
@@ -234,6 +248,13 @@ impl VideoPlayer {
     /// it is created again with `hwdec=no`, so a platform where
     /// `mediacodec-copy` is unavailable still plays.
     pub fn new(source: VideoSource, muted: bool, volume: u8, looping: bool) -> Result<Self> {
+        // Android zero-copy probe: entirely separate engine path (vo=gpu into
+        // an AImageReader Surface). Inert unless the const is flipped.
+        #[cfg(target_os = "android")]
+        if crate::zerocopy_spike::ENABLED {
+            return Self::new_zerocopy_spike(source, muted, volume, looping);
+        }
+
         let is_stream = source.is_stream();
         let shared = FrameShared::new();
         let mut hwdec_requested = REQUESTED_HWDEC != "no";
@@ -281,6 +302,79 @@ impl VideoPlayer {
             upload_failures: 0,
             upload_micros: 0,
             shut_down: false,
+            #[cfg(target_os = "android")]
+            spike: None,
+        })
+    }
+
+    /// Android probe: play through libmpv's GLES `gpu` output into an
+    /// `AImageReader` Surface and log the frames that arrive.
+    ///
+    /// No software render context and no render worker: mpv owns the video
+    /// output and writes straight into the reader's `AHardwareBuffer`s. The
+    /// GPUI texture stays empty, so the app paints a black canvas; the proof
+    /// is in the `ZEROCOPY_SPIKE` logcat lines.
+    #[cfg(target_os = "android")]
+    fn new_zerocopy_spike(
+        source: VideoSource,
+        muted: bool,
+        volume: u8,
+        looping: bool,
+    ) -> Result<Self> {
+        use crate::zerocopy_spike;
+
+        let is_stream = source.is_stream();
+        let (spike, options) = zerocopy_spike::SpikeSession::create()?;
+        log::info!("ZEROCOPY_SPIKE mpv options: {options:?}");
+
+        let mut builder = mpv_engine::Engine::builder();
+        for (name, value) in &options {
+            builder = builder.property(name, value);
+        }
+        let engine = match builder.build() {
+            Ok(engine) => engine,
+            Err(err) => {
+                // mpv names the rejected option in its diagnostic. Log both
+                // the display and debug forms before surfacing the error.
+                log::error!("ZEROCOPY_SPIKE mpv init failed: {err}");
+                log::error!("ZEROCOPY_SPIKE mpv init debug: {err:?}");
+                return Err(anyhow::Error::new(err).context(
+                    "mpv zero-copy spike init failed (see the option log above)",
+                ));
+            }
+        };
+        zerocopy_spike::log_mpv_state(&engine);
+
+        apply_stream_headers(&engine, &source);
+        let _ = engine.set_muted(muted);
+        let _ = engine.set_volume(f64::from(volume.min(100)));
+        if let Err(err) = load_source(&engine, &source) {
+            log::error!("ZEROCOPY_SPIKE load failed: {err}");
+            return Err(err);
+        }
+        log::info!(
+            "ZEROCOPY_SPIKE session started ({})",
+            if is_stream { "stream" } else { "local file" },
+        );
+
+        Ok(Self {
+            engine: Arc::new(engine),
+            shared: FrameShared::new(),
+            worker: None,
+            source,
+            texture: None,
+            target: size(DevicePixels(0), DevicePixels(0)),
+            render_size: (0, 0),
+            source_size: None,
+            error: None,
+            looping,
+            is_stream,
+            hwdec_requested: false,
+            hwdec_fallback_done: true,
+            upload_failures: 0,
+            upload_micros: 0,
+            shut_down: false,
+            spike: Some(spike),
         })
     }
 
@@ -292,6 +386,41 @@ impl VideoPlayer {
     /// (decode, scaling, BGRA conversion) happens on the render worker; this
     /// call only moves the newest finished frame into the dynamic texture.
     pub fn poll(&mut self, window: &mut Window) -> bool {
+        // Android zero-copy probe: drain events, then drain the reader. No
+        // texture upload, so nothing is redrawn.
+        #[cfg(target_os = "android")]
+        if self.spike.is_some() {
+            let mut failure = None;
+            let mut loaded = false;
+            for event in self.engine.pump_events() {
+                match event {
+                    PlaybackEvent::Failed { message, .. } => {
+                        // Never log a stream diagnostic verbatim: it can quote
+                        // the (possibly signed) URL.
+                        failure = Some(if self.is_stream {
+                            "video stream unavailable".to_owned()
+                        } else {
+                            message
+                        });
+                    }
+                    PlaybackEvent::Loaded => loaded = true,
+                    _ => {}
+                }
+            }
+            if loaded {
+                log::info!("ZEROCOPY_SPIKE file loaded");
+            }
+            if let Some(message) = failure {
+                log::error!("ZEROCOPY_SPIKE playback failed: {message}");
+                self.error = Some(message);
+            }
+            let engine = Arc::clone(&self.engine);
+            if let Some(spike) = self.spike.as_mut() {
+                spike.poll(&engine);
+            }
+            return false;
+        }
+
         // Held until the drain below: a hardware-decoder failure is only
         // acted on once every queued event has been processed.
         let mut hardware_failure: Option<String> = None;
@@ -493,7 +622,14 @@ impl VideoPlayer {
     }
 
     /// Whether a frame has been uploaded and can be painted.
+    ///
+    /// In the Android zero-copy probe this means "the reader delivered at
+    /// least one image"; no GPUI texture exists, so painting stays a no-op.
     pub fn has_frame(&self) -> bool {
+        #[cfg(target_os = "android")]
+        if let Some(spike) = self.spike.as_ref() {
+            return spike.frames() > 0;
+        }
         self.texture.is_some()
     }
 
@@ -586,6 +722,9 @@ impl VideoPlayer {
             window.remove_dynamic_texture(texture);
         }
         self.engine.detach_render();
+        // The `engine` field is dropped before `spike` (declaration order), so
+        // mpv has released the video output by the time the reader and the
+        // Surface global ref go away.
         let _ = self.engine.stop();
     }
 
@@ -676,6 +815,8 @@ impl Drop for VideoPlayer {
         // worker may be inside `render_sw`.
         self.stop_worker();
         self.engine.detach_render();
+        // `engine` is declared before `spike`, so mpv is destroyed first (see
+        // the field comment).
         let _ = self.engine.stop();
         // Texture removal without a window is supported by the dynamic
         // texture registry.

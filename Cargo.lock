@@ -4020,8 +4020,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "gpui-fast",
+ "jni 0.22.4",
  "log",
  "mpv-engine",
+ "ndk",
 ]
 
 [[package]]

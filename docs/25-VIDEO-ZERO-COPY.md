@@ -455,6 +455,60 @@ target.paint(window, bounds)?;
 - Import crate: `~/.cargo/registry/src/index.crates.io-*/wgpu-external-frame-0.4.0/src/ahardware_buffer/`
 - Bundled mpv: `android/gradle/app/src/main/jniLibs/arm64-v8a/libmpv.so`
 
+---
+
+## Spike attempts
+
+### 2026-11-29 — libmpv → AImageReader probe (implemented, not yet run on the phone)
+
+This attempt was narrower than the pipeline above: prove on-device that libmpv
+hardware-decodes with `vo=gpu`/`gpu-context=android` and writes frames into an
+NDK `AImageReader` Surface, and that acquiring an `AImage` exposes an
+`AHardwareBuffer`. Nothing was wired to GPUI.
+
+Implementation (Android-only, inert unless `zerocopy_spike::ENABLED` is true):
+
+- `crates/leaf-media/src/zerocopy_spike.rs` creates
+  `AImageReader_newWithUsage(1920, 1080, AIMAGE_FORMAT_RGBA_8888,
+  GPU_COLOR_OUTPUT | GPU_SAMPLED_IMAGE, 3)`, turns its window into a Java
+  `Surface` with `ANativeWindow_toSurface`, keeps the `Surface` as a JNI
+  **global** reference, and passes the global's raw pointer as mpv `wid`.
+- It calls `av_jni_set_java_vm` (exported by the bundled `libmpv.so`, verified
+  with `nm -D`) before `mpv_initialize`, using the process `JavaVM` the host
+  already captures at `nativeStart` (`JavaVM::singleton()`).
+- `VideoPlayer::new` takes this path when enabled; mpv is built with exactly
+  `vo=gpu`, `gpu-context=android`, `gpu-api=opengl`, `hwdec=mediacodec`,
+  `wid=<Surface global>`, `keep-open=yes`, `ao=opensles`,
+  `video-timing-offset=0`, plus the usual cache options. There is no software
+  render context and no render worker.
+- Frames are drained by `AImageReader_acquireLatestImage` from the existing
+  8 ms video poll (non-blocking; `NO_BUFFER_AVAILABLE` when idle). Each image
+  is logged with dimensions, format, whether `AImage_getHardwareBuffer`
+  succeeds, and the buffer descriptor; it is dropped immediately to recycle
+  the 3-buffer ring. `hwdec-current`, `hwdec-interop`, `vo-configured` and
+  `estimated-vf-fps` are logged once a second, and every new session logs the
+  read-back of each mpv option.
+
+Plan corrections this used: `hwdec=aimagereader` is not a valid value
+(`hwdec=mediacodec` + `vo=gpu` + `gpu-context=android` selects the interop);
+`gpu-context=android` is GLES/EGL and needs no Vulkan/libplacebo;
+`av_jni_set_java_vm` must run before mpv initialises; and
+`AImageReader_newWithUsage` with `GPU_COLOR_OUTPUT` is required (plain
+`AImageReader_new` uses CPU-read flags).
+
+Built and checked without the phone: capped `cargo ndk --platform 26 -t
+arm64-v8a check -p leafbooru-android`, `cargo check -p leafbooru-app`, Gradle
+`:app:compileDebugJavaWithJavac`, the arm64 release `cargo ndk ... build` (the
+link resolves `av_jni_set_java_vm` against `libmpv.so`), and `assembleDebug`.
+APK: `android/gradle/app/build/outputs/apk/debug/app-debug.apk`.
+
+Still unverified until it runs on the phone: whether the Adreno 710 EGL can
+render into an `AImageReader` created with `RGBA_8888 + GPU_COLOR_OUTPUT`,
+whether the `aimagereader` interop initialises with this prebuilt `libmpv.so`,
+the effective `hwdec-current`/`hwdec-interop`, the `AHardwareBuffer`
+format/usage, and whether switching between 3+ videos re-initialises cleanly
+(mpv-android#966).
+
 ## Strategy: one texture seam, OS-specific producers (2026-11-29)
 
 Zero-copy is not one cross-platform path — wgpu has no portable external-texture
